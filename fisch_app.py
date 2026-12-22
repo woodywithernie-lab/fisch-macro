@@ -36,12 +36,14 @@ APP_LOG = os.path.join(HERE, "app_log.txt")
 QUESTS = os.path.join(HERE, "fisch_quests.json")
 DONE = os.path.join(HERE, "quests_done.json")
 SERVER = os.path.join(HERE, "private_server.txt")
+LAST_RUN = os.path.join(HERE, "last_run.json")
+BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
 
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
-    "speak": True, "on_top": True, "boosts": True,
+    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True,
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
 }
 KEY_NAMES = {
@@ -77,6 +79,11 @@ def write_json(path, data):
     with open(path + ".new", "w") as f:
         json.dump(data, f, indent=1)
     os.replace(path + ".new", path)
+
+
+def hours(seconds):
+    m = max(0, int(seconds // 60))
+    return "%d h %02d min" % (m // 60, m % 60) if m >= 60 else "%d min" % m
 
 
 def server_url(text):
@@ -117,6 +124,7 @@ class Status(object):
         self.doing = ""                             # what it is busy with, or waits for
         self.paused = False
         self.ready = False                          # it listens to Pause from here on
+        self.rejoin = False                         # it asks for the game to be opened anew
 
     def line(self, text):
         s = re.sub(r"^(\d{4}-\d\d-\d\d )?(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip())
@@ -139,6 +147,9 @@ class Status(object):
             self.sky = s[5:]
         elif s == "Ready.":
             self.ready = True
+        elif s == "Rejoin needed.":
+            self.rejoin = True
+            self.doing = "Opening the game again"
         elif s == "Paused.":
             self.paused = True
         elif s == "Resumed.":
@@ -158,6 +169,53 @@ class Status(object):
             self.doing = s[:90]
 
 
+class Record(object):
+    """What happened from Start to Stop, for the Last run tab."""
+    def __init__(self):
+        self.d = {"began": time.time(), "ended": 0.0, "caught": 0, "lost": 0, "rewards": 0, "quests": [],
+                  "buffs": [], "enchants": [], "reconnects": 0, "reopened": 0, "problems": []}
+
+    def line(self, text, status):
+        s, d = re.sub(r"^(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip()), self.d
+        d["caught"], d["lost"] = status.caught, status.lost
+        what = "%s: %s" % (status.rod, status.quest)
+        m = re.search(r"Rewards claimed: (\d+)", s)
+        if m:
+            d["rewards"] += int(m.group(1))
+        if (s.startswith("FINISHED") or (m and int(m.group(1)))) and what not in d["quests"]:
+            d["quests"].append(what)
+            return True
+        m = re.match(r"boosts bought: (.+)", s)
+        if m and m.group(1) != "none":
+            d["buffs"] += m.group(1).split(", ")
+        elif s.startswith("enchanted: "):
+            d["enchants"].append("%s: %s" % (status.rod, s[11:].split(" (")[0]))
+        elif s.startswith("the game disconnected"):
+            d["reconnects"] += 1
+        elif s.startswith(("Error", "couldn't")) or "skipping it" in s:
+            here = "" if s.startswith(("Error", "couldn't buy", "couldn't reconnect")) or not status.rod else what + " - "
+            if here + s not in d["problems"]:
+                d["problems"] = d["problems"][-11:] + [here + s]
+        return False
+
+
+def short_run(d):
+    return "Last run: %d quest%s, %d fish" % (len(d["quests"]), "" if len(d["quests"]) == 1 else "s", d["caught"])
+
+
+def long_run(d):
+    if not d:
+        return "Nothing yet. After each run, this page shows what it did."
+    day = lambda t: time.strftime("%b %d, %I:%M %p", time.localtime(t)).replace(" 0", " ")
+    out = ["%s to %s (%s)" % (day(d["began"]), day(d["ended"]), hours(d["ended"] - d["began"])), "",
+           "Quests finished: %d" % len(d["quests"])] + ["   " + q for q in d["quests"]]
+    out += ["Rewards claimed: %d" % d["rewards"], "Fish: %d caught, %d lost" % (d["caught"], d["lost"]),
+            "Merlin buffs bought: %s" % (", ".join(d["buffs"]) or "none"),
+            "Enchanted: %s" % (", ".join(d.get("enchants", [])[-6:]) or "nothing"),
+            "Disconnects: %d" % d["reconnects"], "Game opened again: %d" % d["reopened"], ""]
+    return "\n".join(out + (["Needs a look:"] + ["   " + p for p in d["problems"]] if d["problems"] else ["No problems."]))
+
+
 class Runner(object):
     """Starts, pauses and stops the quest runner, without ever making the window wait."""
     def __init__(self, command=None):
@@ -168,13 +226,17 @@ class Runner(object):
     def running(self):
         return self.child is not None and self.child.poll() is None
 
-    def start(self):
+    def start(self, rejoined=False):
         if self.running():
             return False
+        env = dict(os.environ)
+        env.pop("FISCH_REJOINED", None)
+        if rejoined:                                # it first waits until the game has loaded
+            env["FISCH_REJOINED"] = "1"
         for sig in (signal.SIGUSR1, signal.SIGUSR2):
             signal.signal(sig, signal.SIG_IGN)      # passed on: a pause too early mustn't end it
         # its own process group: a Ctrl-C in the terminal must reach it only once
-        self.child = subprocess.Popen(self.command, cwd=HERE, start_new_session=True,
+        self.child = subprocess.Popen(self.command, cwd=HERE, env=env, start_new_session=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.stopping, self.paused = 0.0, False
         threading.Thread(target=self._read, args=(self.child.stdout,), daemon=True).start()
@@ -437,7 +499,7 @@ def overlaps(a, b):
 
 # --------------------------------------------------------------------------- the app
 
-PW, PH = 206, 438                                   # fits beside the game on a 1440 x 900 screen
+PW, PH = 206, 510                                   # fits beside the game on a 1440 x 900 screen
 
 
 class App(F.NSObject):
@@ -459,6 +521,8 @@ class App(F.NSObject):
         self.repo = fu.info()["repo"]
         self.quests, self.recording, self.leaving = [], None, False
         self.checked = self.was_running = 0
+        self.record, self.last_run = None, read_json(LAST_RUN, None)
+        self.recover, self.reopened, self.gone, self.why_ended = None, collections.deque(maxlen=4), 0, ""
         self.message = ""
         self.voice = None
         self.build_panel()
@@ -492,28 +556,41 @@ class App(F.NSObject):
         p.setBackgroundColor_(NIGHT)
         p.setTitlebarAppearsTransparent_(True)
         v, w = p.contentView(), PW - 24
-        self.p_state = label("Stopped", 12, 412, w, 20, 14, True)
-        self.b_main = face("Start", (PW - 84) / 2, 318, 84, 84, self, "main:", "play", MINT)
-        self.b_stop = face("Stop", 156, 340, 38, 38, self, "stop:", "stop", RED)
-        self.p_stop = label("", 145, 320, 60, 16, 11, tint=SOFT)
-        self.p_main = label("", 12, 296, w, 18, 12.5, True)
-        self.p_doing = label("", 12, 262, w, 30, 11, tint=SOFT, wrap=True)
+        self.p_state = label("Stopped", 12, 484, w, 20, 14, True)
+        self.b_main = face("Start", (PW - 84) / 2, 390, 84, 84, self, "main:", "play", MINT)
+        self.b_stop = face("Stop", 156, 412, 38, 38, self, "stop:", "stop", RED)
+        self.p_stop = label("", 145, 392, 60, 16, 11, tint=SOFT)
+        self.p_main = label("", 12, 368, w, 18, 12.5, True)
+        self.p_doing = label("", 12, 334, w, 30, 11, tint=SOFT, wrap=True)
         for x in (self.p_state, self.p_stop, self.p_main, self.p_doing):
             x.setAlignment_(A.NSTextAlignmentCenter)
-        card = Card.alloc().initWithFrame_(A.NSMakeRect(10, 134, PW - 20, 122))
-        self.p_rod = label("", 22, 232, w - 20, 18, 13, True)
-        self.p_quest = label("", 22, 215, w - 20, 16, 11.5, tint=SOFT)
-        self.p_bar = bar(22, 203, w - 20, "Quest progress")
-        self.p_count = label("", 22, 181, w - 20, 16, 11.5)
-        self.p_fish = label("", 22, 163, w - 20, 16, 11.5)
-        self.p_sky = label("", 22, 142, w - 20, 16, 11, tint=SOFT)
-        self.p_total = label("", 12, 110, w, 16, 11.5, True)
-        self.p_total_bar = bar(12, 99, w, "Mastery quests finished", BLUE)
+        card = Card.alloc().initWithFrame_(A.NSMakeRect(10, 206, PW - 20, 122))
+        self.p_rod = label("", 22, 304, w - 20, 18, 13, True)
+        self.p_quest = label("", 22, 287, w - 20, 16, 11.5, tint=SOFT)
+        self.p_bar = bar(22, 275, w - 20, "Quest progress")
+        self.p_count = label("", 22, 253, w - 20, 16, 11.5)
+        self.p_fish = label("", 22, 235, w - 20, 16, 11.5)
+        self.p_sky = label("", 22, 214, w - 20, 16, 11, tint=SOFT)
+        self.p_total = label("", 12, 182, w, 16, 11.5, True)
+        self.p_total_bar = bar(12, 171, w, "Mastery quests finished", BLUE)
+        self.p_buffs = label("Merlin buffs", 12, 143, w - 44, 16, 11.5, True)
+        self.p_next = label("", 12, 126, w - 44, 16, 11, tint=SOFT)
+        self.s_buffs = A.NSSwitch.alloc().initWithFrame_(A.NSMakeRect(PW - 52, 132, 40, 24))
+        self.s_buffs.setTarget_(self)
+        self.s_buffs.setAction_("boosts:")
+        self.s_buffs.setState_(1 if self.cfg["boosts"] else 0)
+        self.s_buffs.setAccessibilityLabel_("Recharge Merlin buffs")
+        self.p_stay = label("Fish where I stand", 12, 101, w - 44, 16, 11.5, True)
+        self.s_stay = A.NSSwitch.alloc().initWithFrame_(A.NSMakeRect(PW - 52, 97, 40, 24))
+        self.s_stay.setTarget_(self)
+        self.s_stay.setAction_("stay:")
+        self.s_stay.setState_(1 if self.cfg["stay"] else 0)
+        self.s_stay.setAccessibilityLabel_("Fish where I stand, never walk")
         self.b_join = face("Join Fisch", 10, 52, PW - 20, 34, self, "join:")
         self.b_more = face("Quests and settings", 10, 12, PW - 20, 34, self, "more:")
         for x in (self.p_state, self.b_main, self.b_stop, self.p_stop, self.p_main, self.p_doing, card, self.p_rod,
                   self.p_quest, self.p_bar, self.p_count, self.p_fish, self.p_sky, self.p_total, self.p_total_bar,
-                  self.b_join, self.b_more):
+                  self.p_buffs, self.p_next, self.s_buffs, self.p_stay, self.s_stay, self.b_join, self.b_more):
             v.addSubview_(x)
         self.apply_on_top()
 
@@ -530,7 +607,7 @@ class App(F.NSObject):
         n.setTitlebarAppearsTransparent_(True)
         tabs = self.tabs = A.NSTabView.alloc().initWithFrame_(A.NSMakeRect(8, 6, 624, 458))
         n.contentView().addSubview_(tabs)
-        for name, view in (("Quests", self.quest_tab()), ("Log", self.log_tab()), ("Settings", self.settings_tab()),
+        for name, view in (("Quests", self.quest_tab()), ("Last run", self.run_tab()), ("Log", self.log_tab()), ("Settings", self.settings_tab()),
                            ("Updates", self.update_tab())):
             item = A.NSTabViewItem.alloc().initWithIdentifier_(name)
             item.setLabel_(name)
@@ -572,18 +649,28 @@ class App(F.NSObject):
         return v
 
     @objc.python_method
+    def run_tab(self):
+        v, self.run_view = self.text_page("Last run", A.NSFont.systemFontOfSize_(13))
+        return v
+
+    @objc.python_method
     def log_tab(self):
+        v, self.log_view = self.text_page("Log", A.NSFont.userFixedPitchFontOfSize_(11))
+        return v
+
+    @objc.python_method
+    def text_page(self, name, font):
         v = self.page()
         box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(8, 8, 588, 396))
-        t = self.log_view = A.NSTextView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 570, 396))
+        t = A.NSTextView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 570, 396))
         t.setEditable_(False)
-        t.setFont_(A.NSFont.userFixedPitchFontOfSize_(11))
+        t.setFont_(font)
         t.setAutoresizingMask_(A.NSViewWidthSizable)
-        t.setAccessibilityLabel_("Log")
+        t.setAccessibilityLabel_(name)
         box.setDocumentView_(t)
         box.setHasVerticalScroller_(True)
         v.addSubview_(box)
-        return v
+        return v, t
 
     @objc.python_method
     def settings_tab(self):
@@ -602,19 +689,24 @@ class App(F.NSObject):
         self.key_note = label("Click a button, then press the new keys. They work in every app.",
                               16, 218, 570, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
         v.addSubview_(self.key_note)
-        v.addSubview_(label("Options", 16, 190, 300, 20, 14, True))
-        for y, key, does, text in ((164, "speak", "speak:", "Say out loud when it starts, pauses or stops"),
-                             (140, "on_top", "onTop:", "Keep the small panel above other windows"),
-                             (116, "boosts", "boosts:", "Buy Merlin's Luck and Lure boosts when they run out")):
+        v.addSubview_(label("Options", 16, 196, 300, 20, 14, True))
+        for y, key, does, text in ((174, "speak", "speak:", "Say out loud when it starts, pauses or stops"),
+                             (152, "on_top", "onTop:", "Keep the small panel above other windows"),
+                             (130, "boosts", "boosts:", "Recharge Merlin's Luck and Lure buffs when they run out"),
+                             (108, "reopen", "reopen:", "Open Fisch again if it closes during a run"),
+                             (86, "enchant", "enchant:", "Enchant rods that need it with plain Enchant Relics, "
+                                                         "then Exalted ones")):
             b = A.NSButton.checkboxWithTitle_target_action_(text, self, does)
             b.setFrame_(A.NSMakeRect(16, y, 560, 20))
             b.setState_(1 if self.cfg[key] else 0)
+            if key == "boosts":
+                self.c_buffs = b
             v.addSubview_(b)
-        v.addSubview_(label("Private server", 16, 86, 300, 20, 14, True))
-        v.addSubview_(button("Paste the link", 12, 56, 130, 26, self, "pasteLink:"))
-        self.link_note = label("", 152, 46, 440, 34, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
+        v.addSubview_(label("Private server", 16, 62, 300, 20, 14, True))
+        v.addSubview_(button("Paste the link", 12, 34, 130, 26, self, "pasteLink:"))
+        self.link_note = label("", 152, 26, 440, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
         v.addSubview_(self.link_note)
-        self.perm = label("", 16, 4, 570, 34, 12, wrap=True)
+        self.perm = label("", 16, 0, 570, 32, 12, wrap=True)
         v.addSubview_(self.perm)
         return v
 
@@ -675,7 +767,7 @@ class App(F.NSObject):
         title = "Working on it" if self.looking else "Update now" if self.new else "Check for updates"
         if self.u_button.title() != title:
             self.u_button.setTitle_(title)
-        busy = bool(self.looking) or bool(self.new and self.runner.running())
+        busy = bool(self.looking) or bool(self.new and (self.runner.running() or self.recover))
         if bool(self.u_button.isEnabled()) == busy:
             self.u_button.setEnabled_(not busy)
         more = "Update available" if self.new else "Quests and settings"
@@ -686,7 +778,7 @@ class App(F.NSObject):
     def update_(self, _):
         if self.looking:
             return
-        if self.new and self.runner.running():
+        if self.new and (self.runner.running() or self.recover):
             set_text(self.u_note, "Stop the macro first, then update.")
         else:
             set_text(self.u_note, "Checking and installing the new version." if self.new else "Asking GitHub.")
@@ -729,6 +821,15 @@ class App(F.NSObject):
         if self.recording:
             return
         r = self.runner
+        if self.recover:
+            if what != "stop":
+                return self.say("Opening the game again. Press Stop to cancel")
+            self.recover, self.message = None, ""
+            if not r.running():
+                self.end_run()
+                self.say("Cancelled")
+                self.refresh()
+                return
         if what == "start":
             if r.running():
                 if r.paused:
@@ -745,7 +846,9 @@ class App(F.NSObject):
                 self.message = "Allow it in System Settings: " + ", ".join(missing)
                 self.refresh()
                 return
-            self.status.paused = self.status.ready = False
+            self.status.paused = self.status.ready = self.status.rejoin = False
+            self.record, self.gone, self.why_ended = Record(), 0, ""
+            self.reopened.clear()
             self.status.caught = self.status.lost = 0
             self.status.doing = "Going to the water"
             self.place_panel()
@@ -773,16 +876,26 @@ class App(F.NSObject):
             self.status.line(text)
             if self.status.paused != before:        # F8 was pressed: the macro did it by itself
                 r.paused = self.status.paused
+            if self.record and self.record.line(text, self.status):
+                self.keep_run()
             if text.strip():
                 self.log.append(text)
                 new += 1
         now = r.running()
-        if self.was_running and not now and not r.lines:
+        if now and self.status.rejoin and not self.recover:
+            self.reopen("The game needs to be joined again", 3)
+        if self.was_running and not now and not r.lines and self.status.rejoin and not self.recover:
+            self.reopen("The game needs to be joined again", 3)
+        if self.was_running and not now and not r.lines and not self.recover:
+            self.status.doing = self.why_ended or self.status.doing
+            self.end_run()
             self.say("Macro stopped" if self.status.doing[:5] not in ("Error", "Missi") else self.status.doing)
             self.status.paused = False
             self.load_quests()
         self.was_running = now
-        if self.repo and not now and time.time() - self.looked > 6 * 3600 and not self.new:
+        if self.recover:
+            self.recovering()
+        if self.repo and not now and not self.recover and time.time() - self.looked > 6 * 3600 and not self.new:
             self.look()
         self.show_update()
         if self.leaving and not now:
@@ -791,16 +904,129 @@ class App(F.NSObject):
             self.checked = time.time()
             if now:
                 self.place_panel()
+                self.watch_game()
+            self.show_buffs()
         if new and self.window.isVisible():
             self.show_log()
             if any("FINISHED" in t for t in list(self.log)[-new:]):
                 self.load_quests()
         self.refresh()
 
+    # --- the game closed by itself
+    @objc.python_method
+    def game_open(self):
+        return bool(A.NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"))
+
+    @objc.python_method
+    def quit_game(self):
+        for a in A.NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"):
+            a.terminate()
+
+    @objc.python_method
+    def watch_game(self):
+        """Every 2 seconds during a run. Paused means you are busy with it yourself."""
+        self.gone = 0 if self.game_open() or self.runner.paused else self.gone + 1
+        if self.gone >= 2 and not self.recover and not self.runner.stopping:
+            if self.cfg["reopen"] and not self.cfg["stay"]:     # it couldn't walk back to your spot
+                self.reopen("Fisch closed", 20)
+            else:
+                self.gone, self.why_ended = 0, "Error: Fisch closed"
+                self.runner.stop()
+
+    @objc.python_method
+    def reopen(self, why, wait):
+        """Stop the runner, join the private server again, and go on with the same quest."""
+        self.gone, self.status.rejoin = 0, False
+        url, now = server_url(saved_server()), time.time()
+        often = len(self.reopened) == 4 and now - self.reopened[0] < 3600
+        if not url or often:
+            self.why_ended = ("Error: Fisch keeps closing, so I stopped" if often else
+                              "Error: Fisch closed, and there is no server link to join again")
+            if self.runner.running():
+                return self.runner.stop()
+            self.status.doing = self.why_ended
+            self.end_run()
+            self.say(self.why_ended)
+            return
+        self.reopened.append(now)
+        self.recover = {"why": why, "at": now + wait, "url": url, "opened": 0.0, "seen": 0.0}
+        self.runner.stop()
+        self.say("%s. Opening it again" % why)
+
+    @objc.python_method
+    def recovering(self):
+        """One small step at a time, called from the timer."""
+        c, r, now = self.recover, self.runner, time.time()
+        self.message = "%s. Opening it again%s" % (
+            c["why"], "" if c["opened"] else " in %d s" % max(0, round(c["at"] - now)))
+        if r.running():
+            return
+        if not c["opened"]:
+            if self.game_open() and c["why"] != "Fisch closed":
+                self.quit_game()                    # it hangs on a message that has no way back
+            if now >= c["at"] and (not self.game_open() or now > c["at"] + 15):
+                self.open_url(c["url"])
+                c["opened"] = now
+        elif self.game_window():
+            c["seen"] = c["seen"] or now
+            if now - c["seen"] > 8:
+                self.recover, self.message = None, ""
+                self.status.ready = self.status.paused = self.status.rejoin = False
+                self.status.doing = "Waiting for the game to load"
+                if self.record:
+                    self.record.d["reopened"] += 1
+                r.start(rejoined=True)
+        elif now - c["opened"] > 120:
+            self.recover = None
+            self.reopen("Fisch didn't open", 30)
+
+    @objc.python_method
+    def game_window(self):
+        return fm.roblox_window()
+
+    # --- the summary, and the buffs
+    @objc.python_method
+    def keep_run(self):
+        self.record.d["ended"] = time.time()
+        self.last_run = self.record.d
+        write_json(LAST_RUN, self.last_run)
+
+    @objc.python_method
+    def end_run(self):
+        if self.record:
+            if self.status.doing.startswith("Error") and self.status.doing not in self.record.d["problems"]:
+                self.record.d["problems"].append(self.status.doing)
+            self.keep_run()
+            self.record = None
+            self.show_run()
+
+    @objc.python_method
+    def show_run(self):
+        self.run_view.setString_(long_run(self.last_run))
+        self.run_view.layoutManager().ensureLayoutForTextContainer_(self.run_view.textContainer())
+        self.run_view.scrollToBeginningOfDocument_(None)
+        self.run_view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def show_buffs(self):
+        """When it goes to Merlin next: the runner notes the time in buffs.json."""
+        saved = read_json(BUFFS, {})
+        try:
+            due = min(float(saved.get(k, 0)) for k in ("luck", "lure")) + fm.BUFF_HOURS * 3600 - time.time()
+        except (AttributeError, TypeError, ValueError):
+            due = 0
+        # In words too: a switch on a panel that isn't in front is grey either way.
+        set_text(self.p_buffs, "Merlin buffs: %s" % ("on" if self.cfg["boosts"] else "off"))
+        set_text(self.p_stay, "Fish where I stand: %s" % ("on" if self.cfg["stay"] else "off"))
+        set_text(self.p_next, "No recharging" if not self.cfg["boosts"] else "Not while it stays put" if self.cfg["stay"] else "Next in " + hours(due) if due >= 60 else
+                 "Due now" if self.runner.running() else "Checked at Start")
+
     @objc.python_method
     def refresh(self):
         r, s = self.runner, self.status
-        if r.stopping:
+        if self.recover:
+            state, tint, doing = "Reopening", AMBER, self.message
+        elif r.stopping:
             state, tint, doing = "Stopping", AMBER, "Letting go of all keys"
         elif r.running() and r.paused:
             state, tint, doing = "Paused", AMBER, "Press %s to go on" % key_text(self.cfg["hotkeys"]["pause"])
@@ -810,6 +1036,7 @@ class App(F.NSObject):
         else:
             state, tint = "Stopped", GREY
             doing = self.message if self.message.startswith(("Allow", "Error", "Joining")) else (
+                (short_run(self.last_run) + ". " if self.last_run else "") +
                 "Press %s to start" % key_text(self.cfg["hotkeys"]["start"]))
         set_text(self.p_state, "\u25cf  " + state)
         self.p_state.setTextColor_(tint)
@@ -824,7 +1051,7 @@ class App(F.NSObject):
         set_text(self.p_sky, "Sky: " + s.sky if s.sky else "")
         k = self.cfg["hotkeys"]
         if not r.running():
-            what, look, tint, key, on = "Start", "play", MINT, "start", True
+            what, look, tint, key, on = "Start", "play", MINT, "start", not self.recover
         elif r.paused:
             what, look, tint, key, on = "Resume", "play", MINT, "pause", not r.stopping
         else:
@@ -832,8 +1059,8 @@ class App(F.NSObject):
         self.b_main.wear(look, tint)
         set_text(self.p_main, "%s  \u00b7  %s" % (what, key_text(k[key])))
         set_text(self.p_stop, key_text(k["stop"]))
-        for b, text, on in ((self.b_main, what, on), (self.b_join, "Join Fisch", not r.running()),
-                            (self.b_stop, "Stop", r.running() and not r.stopping)):
+        for b, text, on in ((self.b_main, what, on), (self.b_join, "Join Fisch", not r.running() and not self.recover),
+                            (self.b_stop, "Stop", bool(self.recover) or r.running() and not r.stopping)):
             if b.title() != text:
                 b.setTitle_(text)
                 b.setAccessibilityLabel_(text)
@@ -976,7 +1203,7 @@ class App(F.NSObject):
 
     def join_(self, _):
         """Open Roblox in the private server. It loads by itself; Start comes after that."""
-        if self.runner.running():
+        if self.runner.running() or self.recover:
             return
         url = server_url(saved_server())
         if not url:
@@ -1015,6 +1242,7 @@ class App(F.NSObject):
         self.load_quests()
         self.show_link()
         self.show_log()
+        self.show_run()
         missing = fm.missing_permissions()
         self.perm.setStringValue_(
             "Permissions: all set." if not missing else
@@ -1047,6 +1275,22 @@ class App(F.NSObject):
 
     def boosts_(self, sender):
         self.cfg["boosts"] = bool(sender.state())
+        for b in (self.s_buffs, self.c_buffs):      # the panel and the settings show the same
+            b.setState_(sender.state())
+        self.save()
+        self.show_buffs()
+
+    def stay_(self, sender):
+        self.cfg["stay"] = bool(sender.state())
+        self.save()
+        self.show_buffs()
+
+    def enchant_(self, sender):
+        self.cfg["enchant"] = bool(sender.state())
+        self.save()
+
+    def reopen_(self, sender):
+        self.cfg["reopen"] = bool(sender.state())
         self.save()
 
     def onTop_(self, sender):
@@ -1082,6 +1326,7 @@ class App(F.NSObject):
         return True
 
     def applicationShouldTerminate_(self, _):
+        self.recover = None
         if self.runner.running():                   # let it put the keys down first
             self.leaving = True
             self.runner.stop()

@@ -999,6 +999,9 @@ def focus_roblox():
         pass
 
 
+BUFF_HOURS = 6.5                      # Merlin's boosts last 8 hours, bought again after this
+
+
 def standard_window():
     """Put the Roblox window at the size the menu positions were measured at. In full screen
     the game lays its menus out differently. True if the window has that size afterwards."""

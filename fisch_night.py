@@ -33,6 +33,7 @@ ROD_SEARCH, ROD_EQUIP, CROWN, BACK = (0.679, 0.230), (0.260, 0.652), (0.324, 0.3
 ROD_CARD = (0.175, 0.27, 0.17, 0.42)
 BAIT_SEARCH, BAIT_CARD = (0.805, 0.273), (0.695, 0.32, 0.13, 0.19)
 BOOK_SEARCH, BOOK_LIST, BOOK_PAGE = (0.30, 0.193), (0.085, 0.21, 0.32, 0.63), (0.41, 0.17, 0.51, 0.62)
+EQUIP = r"^\W*[a-z1]?\W*equip\W*[jl1i]?\W*$"        # its brackets can look like an L
 CLAIM = r"^\W*claim(?!\s*all|ed\b)"                  # it covers the title, whose letters stick to it
 MASTERY_LIST = (0.30, 0.27, 0.40, 0.44)
 
@@ -55,6 +56,59 @@ def note(text):
             f.write(time.strftime("%Y-%m-%d ") + line + "\n")
     except OSError:
         pass
+
+
+# Enchanting (Enchant Anywhere gamepass). These come from a plain Enchant Relic and may be replaced. Exalted,
+# Sovereign and event enchants, and names it doesn't know, stay on the rod unless the macro put them there.
+COMMON = ("Hasty", "Swift", "Lucky", "Divine", "Breezed", "Storming", "Controlled", "Resilient", "Quality",
+          "Unbreakable", "Long", "Sea King", "Steady", "Blessed", "Mutated", "Ghastly", "Noir", "Abyssal", "Insight",
+          "Clever", "Scrapper", "Wormhole", "Scavenger", "Chaotic", "Flashline", "Blood Reckoning", "Chronos",
+          "Momentum", "Hunter", "Sacrificial")
+EXALTED = ("Immortal", "Mystical", "Herculean", "Piercing", "Quantum", "Sea Overlord", "Anomalous", "Ferocious",
+           "Invincible")
+COSMIC = ("Overclocked", "Tenacity", "Tryhard", "Wise", "Sea Prince", "Glittered", "Cryogenic", "Vicious")
+MOST_RELICS = 100                                   # for one rod at a time, in case it misreads the enchants
+PLAIN_FIRST = 40                                    # then Exalted ones, if the quest wants one of theirs
+# What the box says, and the price on its label. Mutated, shiny and big relics cost more, so they are left alone.
+RELICS = {"enchant relic": r"3[,.]?500", "exalted relic": r"12[,.]?000"}
+ENCHANTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enchants.json")
+SLOT_1 = (0.19, 0.893, 0.0685, 0.1)
+RELIC_GRID = (0.19, 0.49, 0.622, 0.385)
+
+
+def rod_name(card):
+    """The rod's own name: what stands in the first brackets on its card."""
+    for name in re.findall(r"\[([^\[\]]{4,34})\]", card or ""):
+        if plain(name) not in ("more", "equip", "equipped"):
+            return name
+    return None
+
+
+def enchant_on(slot, name):
+    """The enchant on the rod, from the hotbar ("Hasty Depthseeker Rod"): "" for none, None if unsure.
+    A second, Cosmic one comes after it ("Blessed Glittered Seraphic Rod") and is left out."""
+    words, own = plain(slot), plain(name or "")
+    words = re.sub(r"^1", "", words)
+    if len(own) < 4 or not words.endswith(own):
+        return None
+    words = words[:-len(own)]
+    for second in COSMIC:
+        if words.endswith(plain(second)):
+            return words[:-len(plain(second))]
+    return words
+
+
+def plain_relics(words, kind="enchant relic"):
+    """[(x, y)] of the boxes that say just the relic's name and its weight, from the words in the inventory."""
+    out = []
+    for text, x, y in words:
+        if re.fullmatch(r"\d+\s*kg", text.strip(), re.I):
+            col = 0.2245 + round((x - 0.2445) / 0.069) * 0.069
+            box = [w for w in words if abs(w[1] - col) < 0.034 and 0.005 < y - w[2] < 0.098]
+            said = re.sub(r"x\d+", "", "".join(re.sub(r"\s", "", w[0].lower()) for w in sorted(box, key=lambda w: w[2])))
+            if re.sub(r"[^a-z]", "", said) == plain(kind):
+                out.append((col, y - 0.045))
+    return out
 
 
 def plain(text):
@@ -92,6 +146,8 @@ def pick_row(rows, q):
 class Night(ft.Traveler):
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
+    enchanting = False                              # may use plain Enchant Relics (a setting in the app)
+    stay = False                                    # fish where you stand: never walk or teleport
     lost_ways = 0                                   # trips in a row that didn't get to the deck
     disturbed = False                               # paused, or another app came in front
 
@@ -111,17 +167,46 @@ class Night(ft.Traveler):
     def home(self):
         """The way to the deck. If it fails twice in a row, stop: going round in circles all
         night helps nobody."""
+        if self.stay:
+            return self.hold_rod()
         ok = super(Night, self).home()
         if ok or self.interrupted():
             self.lost_ways = 0 if ok else self.lost_ways
             return ok
         self.lost_ways += 1
-        note("   didn't get from Merlin to the deck (%d of 2)" % self.lost_ways)
-        if self.lost_ways >= 2:
+        most = 1 if self.soft else 2
+        note("   didn't get from Merlin to the deck (%d of %d)" % (self.lost_ways, most))
+        if self.lost_ways >= most:
             self.release_all()
             self.keys.stop.set()
-            note("Error: can't find the way from Merlin to the deck, so I stopped. See the Log.")
+            note("Error: can't find the way to the deck. Stand at the water, turn on Fish where I stand, then Start")
         return ok
+
+    def wait_loaded(self, limit):
+        """Wait until the game has loaded, and click away its start screen."""
+        end = time.time() + limit
+        while time.time() < end:
+            if self.interrupted() == "stop":
+                return False
+            time.sleep(3)
+            if self.interrupted() or not self.refresh_window():
+                continue
+            if self.find(r"any key", (0.25, 0.4, 0.5, 0.3)):
+                self._click((0.5, 0.35))
+                time.sleep(8)
+            elif self.find(r"quest\s*book|equipment", (0.15, 0.82, 0.7, 0.18)) and not self.dropped():
+                time.sleep(3)
+                return True
+        return False
+
+    def dropped(self):
+        return self.find(r"disconnected|error code|reconnect", (0.25, 0.25, 0.5, 0.5))
+
+    def give_up(self, last_words):
+        """End the run with a line the app understands."""
+        self.release_all()
+        self.keys.stop.set()
+        note(last_words)
 
     # --- small things
     def type_in(self, spot, text, clear=24, box=None):
@@ -172,20 +257,28 @@ class Night(ft.Traveler):
     def rejoined(self):
         """If the game says Disconnected, press Reconnect (it goes back to the same private
         server), wait until it has loaded and go back to the fishing spot. True if it did."""
-        def dropped():
-            return self.find(r"disconnected|error code|reconnect", (0.25, 0.25, 0.5, 0.5))
-        if self.interrupted() or not dropped():
+        if self.interrupted() or not self.dropped():
             if self.fishing and not self.nav_on and not self.interrupted():
                 if not self.aim():                  # no bite: maybe it got moved off the deck
                     self.home()
             return False
         note("   the game disconnected, reconnecting")
         self.release_all()
+        missing = 0
         for attempt in range(20):                   # the internet may be away for a while
+            words = " ".join(w[0] for w in self.read((0.25, 0.25, 0.5, 0.5)))
+            if re.search(r"different device|another device|\b273\b", words, re.I):
+                self.give_up("Error: you joined Fisch on another device, so I stopped here")
+                return False                        # never throw you out of the game over there
             button = self.find(r"^\W*reconnect\W*$", (0.25, 0.25, 0.5, 0.5))
             if button:
                 self._click(button[1:])
-            end = time.time() + 90
+            else:
+                missing += self.dropped() is not None
+                if missing >= 2:                    # a message without that button: only joining anew helps
+                    self.give_up(">> Rejoin needed.")
+                    return False
+            end = time.time() + (90 if button else 15)
             while time.time() < end:
                 if self.interrupted() == "stop":
                     return False
@@ -195,12 +288,15 @@ class Night(ft.Traveler):
                 if self.find(r"any key", (0.25, 0.4, 0.5, 0.3)):
                     self._click((0.5, 0.35))
                     time.sleep(8)
-                elif self.find(r"quest\s*book|equipment", (0.15, 0.82, 0.7, 0.18)) and not dropped():
+                elif self.find(r"quest\s*book|equipment", (0.15, 0.82, 0.7, 0.18)) and not self.dropped():
                     time.sleep(3)
+                    if self.stay:
+                        self.give_up("Error: back in the game, but not at your spot. Stand at the water, then Start")
+                        return False
                     ok = self.home() or self.home()
                     note("   back in the game%s" % ("" if ok else ", but not at the fishing spot"))
                     return True
-                elif time.time() > end - 60 and dropped():
+                elif time.time() > end - 60 and self.dropped():
                     break                           # still no connection: press it again
             time.sleep(min(60, 5 * attempt))
         note("   couldn't reconnect")
@@ -288,20 +384,199 @@ class Night(ft.Traveler):
             note("%-14s %s" % (name, self.text(ROD_CARD)[:170]))
         self.put_away()
 
+    # --- enchanting
+    def see_favourites(self, show):
+        """Turn the inventory's Favourites view (starred things) on or off. Returns whether it was on, or None if it can't tell."""
+        def on():
+            x, y, w, h = self.win
+            shot, _ = self.scr.grab(x + w * 0.848, y + h * 0.479, w * 0.012, h * 0.012)
+            rgb, n = shot.rgb, shot.size.width * shot.size.height
+            r, g, b = (sum(rgb[i::3]) / float(n) for i in range(3))
+            return True if g > max(r, b) + 35 else False if max(r, g, b) - min(r, g, b) < 25 and g > 110 else None
+        was = on()
+        if was is not None and was != show:
+            self._click((0.861, 0.485))
+            time.sleep(0.8)
+            if on() != show:
+                return None
+        return was
+
+    def open_items(self):
+        """Open the inventory and make sure the Enchant Rod button is there."""
+        for _ in range(3):
+            if self.inventory_open() and self.find(r"enchant rod", (0.3, 0.33, 0.2, 0.12)):
+                return True
+            self.tap("g", 0.05)
+            time.sleep(1.5)
+        return False
+
+    def pick_relic(self, kind="enchant relic"):
+        """Take a plain relic of this kind, starred or not. The inventory stays open."""
+        price = RELICS.get(kind)
+        if not price or not self.open_items():
+            return False
+        self.see_favourites(True)                   # most of the plain ones are starred
+        self._search(kind, 0.06)
+        time.sleep(0.6)
+        self.scroll((0.5, 0.7), -60)                # the plain ones are light, so at the end
+        time.sleep(0.8)
+        for turn in range(3):
+            self.point_at((0.9, 0.75))              # off the grid: the price label hides other boxes
+            time.sleep(0.5)
+            for x, y in plain_relics(self.read(RELIC_GRID, 2), kind):
+                if self.interrupted() or not self.gate():
+                    return False
+                self.point_at((x, y))
+                time.sleep(0.5)                     # mutations can be dark on dark: the price tells
+                tip = " ".join(t for t, _, _ in self.read((x - 0.07, y - 0.15, 0.14, 0.12), 2))
+                if re.search(r"price\W*%s\b" % price, tip, re.I):
+                    self._click((x, y))
+                    time.sleep(0.9)
+                    return self.relic_held()
+            self.scroll((0.5, 0.7), 4)              # maybe it was cut off at the edge
+            time.sleep(0.6)
+        note("   no plain %s left" % kind.title())
+        return False
+
+    def point_at(self, spot):
+        if self.gate():
+            x, y, w, h = self.win
+            self.mouse.position = (x + w * spot[0], y + h * spot[1])
+            time.sleep(0.05)
+            self.mouse.move(1, 0)
+
+    def relic_held(self):
+        return self.find(r"keepers?\s*altar", (0.3, 0.815, 0.4, 0.06)) is not None
+
+    def items(self):
+        """How many items the inventory lists for this search."""
+        m = re.search(r"([\d,.]+)\s*items", self.text((0.175, 0.435, 0.21, 0.04)), re.I)
+        return int(re.sub(r"\D", "", m.group(1))) if m else None
+
+    def use_relic(self, name):
+        """Enchant the rod with the relic in hand. True once the relic is gone."""
+        had, was = self.items(), self.text(SLOT_1)
+        area = (0.3, 0.33, 0.24, 0.12)
+        button = self.find(r"^\W*enchant rod\W*$", area)
+        if not button or not 0.34 < button[1] < 0.43:       # Sell All is right next to it
+            return False
+        self._click(button[1:])
+        go = None
+        for _ in range(8):
+            time.sleep(0.4)
+            go = self.find(r"^\W*confirm\W*$", (0.5, 0.63, 0.15, 0.09))
+            if go or self.interrupted():
+                break
+        if not go or not re.search(r"your rod|must be hold", self.text((0.2, 0.55, 0.6, 0.14), 1), re.I):
+            return False
+        self._click(go[1:])
+        for turn in range(10):
+            time.sleep(0.4)
+            if self.interrupted():
+                return False
+            go = self.find(r"enchant fishing rod", (0.33, 0.6, 0.19, 0.08))
+            if go:                                  # the first time it asks once more, and names the rod
+                said = plain(self.text((0.32, 0.38, 0.36, 0.08)))      # long names take two lines
+                if "abouttoenchant" not in said or not all(plain(w) in said for w in name.split()):
+                    note("   it would enchant something else: %s" % said[:80])
+                    self.press_cancel()
+                    return False
+                self._click(go[1:])
+                time.sleep(0.8)
+                continue
+            now = self.items()
+            if had and now == had - 1 or (enchant_on(self.text(SLOT_1), name) not in (None, enchant_on(was, name))):
+                time.sleep(1.0)                     # the name on the hotbar follows a moment later
+                return True
+        self.press_cancel()
+        self.put_away()                             # the first time it can take until the bag is closed
+        for _ in range(6):
+            time.sleep(1.0)
+            if enchant_on(self.text(SLOT_1), name) not in (None, enchant_on(was, name)):
+                return True
+        return False
+
+    def press_cancel(self):
+        hit = self.find(r"^\W*cancel\W*$", (0.35, 0.6, 0.32, 0.12))
+        if hit:
+            self._click(hit[1:])
+            time.sleep(0.8)
+
+    def enchant(self, q, card):
+        """Use relics until the rod has one of the quest's enchants. Returns what is on it.
+        Plain Enchant Relics first. Exalted ones only if those don't do it and the quest wants one of theirs."""
+        name, want = rod_name(card), {plain(e) for e in q["enchant"]}
+        common, exalted = {plain(e) for e in COMMON}, {plain(e) for e in EXALTED}
+        mine = {}                                   # what this macro put on each rod: it may replace that
+        try:
+            with open(ENCHANTS_PATH) as f:
+                mine = {k: v for k, v in dict(json.load(f)).get("mine", {}).items() if isinstance(v, str)}
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        for _ in range(8):                          # the hotbar shows the last rod for a moment
+            have = enchant_on(self.text(SLOT_1), name)
+            if have is not None or self.interrupted():
+                break
+            time.sleep(0.7)
+        if have is None:
+            note("   can't read this rod's enchant on the hotbar, so no enchanting")
+        if have is None or have in want or not want & (common | exalted):
+            return have
+        if have and have not in common and have != mine.get(name):
+            note("   keeping %s on it, too good to replace" % have)
+            return have
+        if not self.open_items():
+            note("   the inventory didn't open, so no enchanting")
+            self.put_away()
+            return have
+        kinds = (["enchant relic"] if want & common else []) + (["exalted relic"] if want & exalted else [])
+        was_on, used, holding = self.see_favourites(True), 0, None
+        while kinds and used < MOST_RELICS and have is not None and have not in want and self.interrupted() != "stop":
+            if kinds[0] == "enchant relic" and len(kinds) > 1 and used >= PLAIN_FIRST:
+                kinds.pop(0)
+            if (holding != kinds[0] or not self.relic_held()) and not self.pick_relic(kinds[0]):
+                if self.interrupted() != "stop":
+                    kinds.pop(0)                    # none left of these
+                continue
+            holding = kinds[0]
+            if not self.use_relic(name):
+                note("   the enchant window didn't come up as expected, leaving it")
+                self.press_cancel()
+                break
+            before, have = have, enchant_on(self.text(SLOT_1), name)
+            if have == "" and before == "":
+                note("   the relic did nothing")
+                break
+            used += 1
+            if have:
+                mine[name] = have
+                with open(ENCHANTS_PATH, "w") as f:
+                    json.dump({"mine": mine}, f)
+            note("   enchanted: %s (%s %d)" % (have or "not readable", kinds[0], used))
+        if was_on is False:
+            self.see_favourites(False)
+        self.put_away()
+        return have
+
     def equip(self, q):
         """Put on the rod and bait. Returns the rod card's text (it names the enchant)."""
         card = self.show_rod(q)
         if card is None:
             note("   can't find the rod %s in the bag" % q["rod"])
             return None
-        go = self.find(r"^\W*equip\W*$", ROD_CARD)
-        if go:
-            self._click(go[1:])
+        for turn in range(4):                       # the card says [Equipped] once it is on
+            if self.find(r"equipped", ROD_CARD) or self.interrupted():
+                break
+            self._click((self.find(EQUIP, ROD_CARD) or (0,) + ROD_EQUIP)[1:])
             time.sleep(1.2)
+        else:
+            note("   couldn't put on the %s" % q["rod"])
+            self.put_away()
+            return None
         bait = q.get("bait")
         if bait and self.type_in(BAIT_SEARCH, bait):
             if plain(bait) in plain(self.text(BAIT_CARD)):
-                go = self.find(r"^\W*equip\W*$", BAIT_CARD)
+                go = self.find(EQUIP, BAIT_CARD)
                 if go:
                     self._click(go[1:])
                     time.sleep(1.0)
@@ -401,12 +676,17 @@ class Night(ft.Traveler):
     def to_water(self):
         """Go to the fishing spot, unless it is already on the deck."""
         self.ready()
+        if self.stay:
+            return self.hold_rod()
         self.set_zoom()
         return self.to_railing() or self.home()
 
     def aim(self):
         """Back to the spot at the railing if something moved it. True if it stands there."""
-        return self.to_railing()
+        return self.stay or self.to_railing()
+
+    def buffs_due(self):
+        return not self.stay and super(Night, self).buffs_due()
 
     def fish(self, q, catches):
         c = self.cfg
@@ -441,14 +721,24 @@ class Night(ft.Traveler):
             return "skipped"
         note("   at %d/%d. Rod: %s" % (now[0], now[1], re.sub(r"\s+", " ", card)[:60]))
         if q.get("enchant") and not any(plain(e) in plain(card) for e in q["enchant"]):
-            note("   better enchant for this: %s" % " or ".join(q["enchant"]))
+            if self.enchanting:
+                self.enchant(q, card)
+                if self.interrupted() == "stop":
+                    return "stopped"
+            else:
+                note("   better enchant for this: %s" % " or ".join(q["enchant"]))
         if q.get("place"):
+            if self.stay:
+                note("   it needs another place, and you want to stay here, skipping it")
+                return "skipped"
             if not self.go(q["place"]):
                 note("   couldn't get to %s, skipping it" % (q["place"],))
                 return "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
         first, total, idle, gained = now[0], 0, 0, 0
         while True:
+            if self.buffs_due() and not q.get("place"):
+                self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due() and not q.get("place"):
                 note("   topping up the boosts at Merlin")
                 self.home()
@@ -608,11 +898,28 @@ def main(argv):
     cfg["return_after_idle"] = 180
     n = Night(cfg)
     n.halted = False
+    try:
+        with open(ft.SETTINGS_PATH) as f:
+            chosen = json.load(f)
+        n.stay, n.enchanting = bool(chosen.get("stay")), bool(chosen.get("enchant", True))
+    except (OSError, ValueError, AttributeError):
+        pass
     n.keys.reset = lambda: None                     # a stop or pause pressed in a menu must count
     signal.signal(signal.SIGUSR1, lambda *_: n.set_pause(True))
     signal.signal(signal.SIGUSR2, lambda *_: n.set_pause(False))
     print(">> Ready.", flush=True)
     fm.focus_roblox()
+    again = bool(os.environ.get("FISCH_REJOINED"))  # the app has just opened the game anew
+    if again:
+        end = time.time() + 90
+        while time.time() < end and n.interrupted() != "stop" and not (fm.standard_window() and n.refresh_window()):
+            time.sleep(3)
+            fm.focus_roblox()
+        if not n.refresh_window() or not n.wait_loaded(300):
+            if n.interrupted() != "stop":
+                n.give_up(">> Rejoin needed.")
+            return
+        note("   back in the game")
     if not fm.standard_window() or not n.refresh_window():
         print("Error: no Roblox window of the right size")
         return
@@ -622,6 +929,10 @@ def main(argv):
         if what == "rods":
             n.rods(quests)
             quests = []
+        if what == "run" and n.stay:
+            note("   staying where you stand: no walking, no Merlin")
+        elif what == "run":
+            n.check_buffs()
         if what == "run" and not n.to_water():
             note("   couldn't get to the fishing spot, trying from here")
         if what == "check":

@@ -97,8 +97,14 @@ Double-click it. A small panel opens beside the game and shows the rod, the ques
 They work in every app, and the game doesn't get them. On the panel, the big round button starts, pauses and goes on, and the small red one stops. **Quests and settings** opens a bigger window:
 
 - **Quests:** untick a quest to leave it out, or move it up or down. Changes count from the next Start.
+- **Last run:** quests finished, fish caught, rewards, buffs bought, new enchants, and anything that went wrong.
 - **Log:** what the macro has been doing.
-- **Settings:** other hotkeys, the voice, and whether the panel stays on top.
+- **Settings:** other hotkeys, the voice, whether the panel stays on top, whether it opens Fisch again when the game closes during a run, and whether it may enchant rods.
+
+Two switches on the panel:
+
+- **Merlin buffs:** buys Merlin's Luck and Lure when they run out. At every Start it looks which ones are still on, and shows when it goes there next.
+- **Fish where I stand:** stand at the water yourself, turn this on and press Start. It never walks, teleports or goes to Merlin. Use it when it can't find the way.
 
 The macro reads the screen, so the panel moves aside if it covers the game. While another app is in front, the macro waits by itself and sends no keys or clicks. It goes on when you click Roblox, or by itself once nobody has touched the keyboard or mouse for 3 minutes.
 
@@ -128,8 +134,16 @@ Goes through the mastery quests listed in `fisch_quests.json`: checks the count 
 
 - `list` shows the queue with each quest's setup, `check` reads every count, `rods` reads every rod's stats and enchant.
 - `run "Tempest"` does only the quests with that word in the rod or quest name.
-- Results are kept in `night_log.txt`. It never sells, buys, trades or uses relics.
+- Results are kept in `night_log.txt`. It never sells or trades. The only things it uses up are bait, totems, Merlin's buffs, and relics (see below).
 - It waits while another app is in front, so you can use the Mac and click back on Roblox later.
+
+### Enchanting
+
+Needs the Enchant Anywhere gamepass; switch it off in **Settings** if you don't want it. When a quest goes better with another enchant, the macro uses relics until the rod has one of the wanted ones, however many that takes (it gives up after 100 on one rod).
+
+- It takes plain Enchant Relics, **starred ones too**. Mutated, shiny and big ones are left alone.
+- Exalted Relics only come after 40 plain ones, or when those run out, and only if the quest wants an Exalted enchant. It never uses Cosmic Relics.
+- It keeps Exalted, Sovereign and event enchants you put on a rod, and checks the rod's name when the game shows it.
 
 Finished quests are kept in `quests_done.json`, so a restart skips them. Progress comes from the tracked quests at the top left of the game.
 

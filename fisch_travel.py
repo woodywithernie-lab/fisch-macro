@@ -37,7 +37,9 @@ RAILING = (-913.5, -1100.5)                # where it stands to fish
 HOME_FACING = 168                          # looks over the railing at the water
 HOME_TRAIL = [(-955, -1040), (-938, -1078), (-918, -1117)]     # Merlin -> harbour deck (seen)
 BUFFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buffs.json")
-BUFF_HOURS = 6.5                           # they last 8 hours
+BUFF_HOURS = fm.BUFF_HOURS                  # when to buy again; they last 8 hours
+BUFF_ICONS = (0.0, 0.70, 0.185, 0.27)      # bottom left: "Lucky V" and "Lure IV" are Merlin's
+BUFF_NAMES = {"luck": r"l[uv]c[kr]y\s*v\b", "lure": r"l[uv]re\s*[il1|]v\b"}
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
 MERLIN_TALK = (0.3, 0.15, 0.55, 0.55)       # his words and the answers
 BOOST_WORDS = {"luck": r"[li1|]uck", "lure": r"[li1|]ure"}
@@ -133,6 +135,31 @@ def route(start, goal, bumps):
     return out[:-1] + [tuple(goal)]
 
 
+def time_left(text):
+    """Seconds from the timer under a buff icon, or None if it isn't clear. The colons are often
+    read as digits or dashes: 6:37222 is 6:37:22, and 4326:52 is 4:26:52."""
+    t = re.sub(r"\s", "", text).upper().replace("S", "5").replace("O", "0")
+    m = (re.match(r"(\d)[:;.,\-=](\d\d)", t) or re.fullmatch(r"(\d)\d(\d\d)[:;.,\-=]\d\d", t)
+         or re.fullmatch(r"(\d)\d(\d\d)\d\d\d", t))
+    if m and int(m.group(2)) < 60 and len(re.sub(r"\D", "", t)) >= 5:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60
+    m = re.fullmatch(r"(\d\d)[:;.,\-=](\d\d)", t)
+    return int(m.group(1)) * 60 + int(m.group(2)) if m and int(m.group(1)) < 60 else None
+
+
+def buffs_in(words):
+    """{"luck": [seconds, ...], "lure": [...]} from the words around the buff icons; an icon
+    whose timer can't be read counts as None. The result is None if no icons are to be seen."""
+    if not any(re.search(r"invite|[il1|]v\b|season|insight|" + BUFF_NAMES["luck"], t, re.I) for t, _, _ in words):
+        return None
+    out = {}
+    for name, pattern in BUFF_NAMES.items():
+        out[name] = [next((time_left(t) for t, tx, ty in words
+                           if abs(tx - x) < 0.02 and 0.03 < ty - y < 0.07 and re.search(r"\d\D?\d", t)), None)
+                     for label, x, y in words if re.search(pattern, label, re.I)]
+    return out
+
+
 def is_offer(text, name):
     """Is this Merlin's offer for the boost `name`? True, False (another offer) or None (no offer)."""
     if not re.search(r"\bdeal\b", text, re.I):
@@ -199,11 +226,11 @@ def numbers(text):
     return out
 
 
-def best_position(texts, last, reach=40, low=110, high=235):
+def best_position(texts, last, box=None, low=110, high=235):
     """(x, y, z) that fits several unsure readings of the GPS line best, near `last`. A single
     reading of small print has wrong digits, but not the same ones each time. None if unsure."""
-    spans = [range(int(last[0] - reach), int(last[0] + reach) + 1), range(low, high + 1),
-             range(int(last[2] - reach), int(last[2] + reach) + 1)]
+    box = box or (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
+    spans = [range(int(box[0]), int(box[1]) + 1), range(low, high + 1), range(int(box[2]), int(box[3]) + 1)]
     MISS, sums, seen = 1.6, [dict.fromkeys(s, 0.0) for s in spans], [0, 0, 0]
     for text in texts:
         found = numbers(text)
@@ -235,7 +262,8 @@ def best_position(texts, last, reach=40, low=110, high=235):
         if not seen[k]:
             out.append(last[k])
             continue
-        mid = last[k]
+        span = spans[k]
+        mid, reach = (span[0] + span[-1]) / 2.0, max(1.0, (span[-1] - span[0]) / 2.0)
         v = min(s, key=lambda v: s[v] / seen[k] + (0.25 * abs(v - mid) / reach if k != 1 else 0))
         if s[v] / seen[k] > (0.75 if k != 1 else 0.95):
             return None
@@ -254,6 +282,7 @@ def turn_error(want, have):
 
 
 class Traveler(fm.Macro):
+    here = None                                     # where the last walk ended
     soft = False                                    # an ordinary screen, half as sharp as Retina
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
@@ -543,24 +572,27 @@ class Traveler(fm.Macro):
                 return False
         return False
 
-    def soft_gps(self, last, low=110, high=235):
-        """GPS on an ordinary screen: two looks that agree, or what fits all looks best."""
+    def soft_gps(self, last, low=110, high=235, box=None):
+        """GPS on an ordinary screen: two looks that agree, or what fits all looks best. `box` is
+        (x from, x to, z from, z to), where it can be at all; anything else is misread."""
         texts, sure = [], []
+        if last and not box:
+            box = (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
         for area, zoom in GPS_SOFT:
             texts.append(" ".join(t for t, _, _ in self.read(area, zoom)))
             pos = parse_gps(texts[-1])
-            if pos and (last is None or math.hypot(pos[0] - last[0], pos[2] - last[2]) < 45):
+            if pos and (not box or (box[0] <= pos[0] <= box[1] and box[2] <= pos[2] <= box[3])):
                 for other in sure:
                     if math.hypot(pos[0] - other[0], pos[2] - other[2]) < 3:
                         return pos
                 sure.append(pos)
         self.unread = " // ".join(texts)
-        return best_position(texts, last, low=low, high=high) if last else None
+        return best_position(texts, last, box, low, high) if last else None
 
-    def near_gps(self, last, low=110, high=235):
+    def near_gps(self, last, low=110, high=235, box=None):
         """GPS, but a sudden far jump (a misread digit) only counts when it is read twice."""
         if self.soft:
-            return self.soft_gps(last, low, high)
+            return self.soft_gps(last, low, high, box)
         for area, zoom in GPS_LOOKS:
             pos = parse_gps(" ".join(t for t, _, _ in self.read(area, zoom)))
             if not pos:
@@ -573,19 +605,34 @@ class Traveler(fm.Macro):
             self.far = pos
         return None
 
+    @staticmethod
+    def can_reach(last, way, seconds, spare):
+        """The box it must be in after walking `seconds` toward `way` degrees: anywhere between
+        not moving at all and the fastest it goes, with some room to spare around it."""
+        far = 40.0 * seconds                        # it walks 27 to 37 studs a second
+        x = last[0] + far * math.sin(math.radians(way))
+        z = last[2] - far * math.cos(math.radians(way))
+        return min(last[0], x) - spare, max(last[0], x) + spare, min(last[2], z) - spare, max(last[2], z) + spare
+
     def walk(self, points, near=5, limit=240, start=None):
         """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
         self.walked says whether it got to the last point. `start`: where it stands now, if known."""
         trail, self.walked, last, blind, stuck, side = [], False, start, 0, 0, "a"
         if not self.gps() and not self.take("gps"):
             return trail
-        end = time.time() + limit
+        end = time.time() + limit * (1.5 if self.soft else 1)     # reading takes longer on an older Mac
+        way, took = 0, 0.0                          # the last stretch it walked
         for n, (tx, tz) in enumerate(points):
             final = n == len(points) - 1
             while True:
                 if self.interrupted() == "stop" or time.time() > end:
                     return trail
-                pos = self.near_gps(last)
+                if self.soft and start and not trail:
+                    pos = start                     # just teleported: no need to read it
+                elif self.soft and last:
+                    pos = self.near_gps(last, box=self.can_reach(last, way, took, min(40, 8 + 4 * blind)))
+                else:
+                    pos = self.near_gps(last)
                 if pos is None:                     # labels or bright sand behind the numbers
                     blind += 1                      # look elsewhere, but never walk without it
                     if blind > (24 if self.soft else 12):
@@ -600,23 +647,25 @@ class Traveler(fm.Macro):
                     continue
                 blind = 0
                 went = math.hypot(pos[0] - last[0], pos[2] - last[2]) if last and trail else 99
-                stuck = stuck + 1 if went < 2 else 0
+                stuck = stuck + 1 if went < (3 if self.soft else 2) else 0
                 last = pos
                 trail.append(tuple(round(v) for v in pos[:3]))
                 dist = math.hypot(tx - pos[0], tz - pos[2])
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
                 if dist < ((8 if self.soft else near) if final else 14):
                     break
-                self.face(bearing(tx - pos[0], tz - pos[2]))
+                way = bearing(tx - pos[0], tz - pos[2])
+                self.face(way)
                 if pos[1] < SWIM_BELOW:             # swim up first, or it dives under the deck
                     self.press("space", 1.0)
                 if stuck >= 2:                      # around it, left and right in turn
                     self.together((side, "space"), 0.3 * stuck)
                     side = "d" if side == "a" else "a"
                 jump = dist > 15 or stuck or pos[1] < SWIM_BELOW
-                self.together(("w", "space") if jump else ("w",), max(0.08, min(0.9, dist / 27.0)))
+                took = max(0.08, min(0.9, dist / 27.0))
+                self.together(("w", "space") if jump else ("w",), took)
                 time.sleep(0.35)
-        self.walked = True
+        self.walked, self.here = True, last
         return trail
 
     def together(self, names, seconds):
@@ -664,10 +713,7 @@ class Traveler(fm.Macro):
                 step = self.buy_boost(name)
                 if step is None:
                     done.append(name)
-                    times = self.buff_times()
-                    times[name] = time.time()
-                    with open(BUFFS_PATH, "w") as f:
-                        json.dump(times, f)
+                    self.save_buff(name, time.time())
                     break
                 seen = " | ".join(t for t, _, _ in self.read(MERLIN_TALK))
                 print("   %s boost: no '%s' in: %s" % (name, step, seen[:300]), flush=True)
@@ -718,14 +764,16 @@ class Traveler(fm.Macro):
     def to_railing(self):
         """Stand on one spot just behind the railing, looking at the water. Further back a short
         cast lands on the planks; walking on without the GPS can end in the sea."""
-        good = False
+        good, here, self.here = False, self.here, None
         if self.hold_slot("gps") or self.take("gps"):
-            last, unread, far = (RAILING[0], 131, RAILING[1]), 0, 0
+            last, unread, far = (here if self.soft and here else (RAILING[0], 131, RAILING[1])), 0, 0
+            way, took = 0, 0.0
             for _ in range(16):
                 if self.interrupted() == "stop":
                     return False
                 time.sleep(0.25)
-                pos = self.near_gps(last, 110, 150)
+                box = self.can_reach(last, way, took, min(40, 8 + 4 * unread)) if self.soft and here else None
+                pos = self.near_gps(last, 110, 150, box)
                 if pos is None:
                     unread += 1
                     if unread > (8 if self.soft else 4):
@@ -743,8 +791,9 @@ class Traveler(fm.Macro):
                 if dist < (4 if self.soft else 2):
                     good = True
                     break
-                self.face(bearing(dx, dz))
-                self.press("w", max(0.04, min(0.4, (dist - 0.5) / 27.0)))
+                way, took = bearing(dx, dz), max(0.04, min(0.4, (dist - 0.5) / 27.0))
+                self.face(way)
+                self.press("w", took)
         self.face(HOME_FACING)
         self.press("w", 0.05)                       # the character only turns when it steps
         self.hold_rod()
@@ -770,17 +819,67 @@ class Traveler(fm.Macro):
         times = self.buff_times()
         return [k for k in ("luck", "lure") if time.time() - times[k] > BUFF_HOURS * 3600]
 
+    def save_buff(self, name, when):
+        times = self.buff_times()
+        times[name] = when
+        with open(BUFFS_PATH, "w") as f:
+            json.dump(times, f)
+
+    def check_buffs(self):
+        """Look at the icons at the bottom left which of Merlin's boosts are on and how long they
+        last, also ones bought by hand or on another Mac, and set the timer for the next visit.
+        If the icons can't be read, what it remembers stays."""
+        seen, icon, looks = {"luck": [], "lure": []}, {"luck": 0, "lure": 0}, 0
+        for turn in range(4):
+            if self.interrupted() == "stop":
+                return
+            if turn:
+                time.sleep(0.7)
+            got = buffs_in(self.read(BUFF_ICONS, 2))
+            if got is None:
+                continue
+            looks += 1
+            hints = {k: [t + 8 * 3600 - time.time()] for k, t in self.buff_times().items()}
+            hints["lure"] += got["luck"]            # both are usually bought together
+            for name, times in got.items():
+                icon[name] += bool(times)
+                times = [t for t in times if t is not None]
+                if times:                           # a potion can show the same icon: which is Merlin's?
+                    near = [t for h in hints[name] for t in times if h is not None and abs(t - h) < 1200]
+                    seen[name].append(near[0] if near else max(times))
+            if looks >= 3:
+                break
+        if looks < 2:
+            print("   buff icons not readable, going by the last purchase", flush=True)
+            return
+        said = []
+        for name in ("luck", "lure"):
+            if seen[name]:
+                left = sorted(seen[name])[len(seen[name]) // 2]
+                self.save_buff(name, time.time() - (8 * 3600 - left))
+                said.append("%s %d h %02d min left" % (name, left // 3600, left % 3600 // 60))
+            elif icon[name]:                        # it is on, but the time isn't clear: look again later
+                again = time.time() - BUFF_HOURS * 3600 + 1800
+                self.save_buff(name, max(self.buff_times()[name], again))
+                said.append("%s is on" % name)
+            else:
+                self.save_buff(name, 0.0)
+                said.append("%s is off" % name)
+        print("   Merlin buffs: " + ", ".join(said), flush=True)
+
     def buffs_due(self):
         return time.time() > self.boost_rest and bool(self.buffs_wanted())
 
     def home(self):
         """To Merlin with the Mystic Mirror (refilling the boosts when due), then down to the
         harbour deck, facing the water, rod in hand."""
-        for again in range(3):
+        for again in range(2 if self.soft else 3):
             if again:
                 self.press("space", 1.5)            # the mirror doesn't work under water
             if not self.mystic():
                 continue
+            if self.buffs_due():
+                self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due():
                 print("   boosts bought: %s" % (", ".join(self.merlin()) or "none"), flush=True)
             self.set_zoom()

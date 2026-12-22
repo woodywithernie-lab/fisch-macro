@@ -1,5 +1,5 @@
 {
- "version": 4,
+ "version": 5,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Finds its way from Merlin to the deck on Macs without a Retina screen. Stops with a message if it gets lost twice in a row."
+ "notes": "Enchants rods that need it, with starred relics too. Checks that the right rod is really on. Finds the way to the harbour deck better. Checks which Merlin buffs are still on. Opens Fisch again if it closes. New: Last run tab, Merlin buffs switch and Fish where I stand."
 }
