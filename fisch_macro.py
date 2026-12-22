@@ -1104,6 +1104,8 @@ class Macro(object):
         while True:
             self.in_front, self.last_front_check = roblox_in_front(), time.time()
             if self.in_front and not self.keys.paused:
+                if told:
+                    print("   going on", flush=True)
                 return True
             if self.keys.stop.is_set():
                 return False

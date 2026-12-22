@@ -148,6 +148,8 @@ class Night(ft.Traveler):
     fishing = False                                 # on the harbour deck, in the fishing loop
     enchanting = False                              # may use plain Enchant Relics (a setting in the app)
     stay = False                                    # fish where you stand: never walk or teleport
+    on_deck = False                                 # it went to the deck and nothing took it away since
+    checked = False                                 # and it has lined itself up there
     lost_ways = 0                                   # trips in a row that didn't get to the deck
     disturbed = False                               # paused, or another app came in front
 
@@ -169,7 +171,9 @@ class Night(ft.Traveler):
         night helps nobody."""
         if self.stay:
             return self.hold_rod()
+        self.on_deck = self.checked = False
         ok = super(Night, self).home()
+        self.on_deck = ok
         if ok or self.interrupted():
             self.lost_ways = 0 if ok else self.lost_ways
             return ok
@@ -259,10 +263,12 @@ class Night(ft.Traveler):
         server), wait until it has loaded and go back to the fishing spot. True if it did."""
         if self.interrupted() or not self.dropped():
             if self.fishing and not self.nav_on and not self.interrupted():
+                self.checked = False
                 if not self.aim():                  # no bite: maybe it got moved off the deck
                     self.home()
             return False
         note("   the game disconnected, reconnecting")
+        self.on_deck = self.checked = False
         self.release_all()
         missing = 0
         for attempt in range(20):                   # the internet may be away for a while
@@ -679,11 +685,30 @@ class Night(ft.Traveler):
         if self.stay:
             return self.hold_rod()
         self.set_zoom()
-        return self.to_railing() or self.home()
+        self.on_deck = self.checked = self.to_railing()
+        return self.on_deck or self.home()
 
     def aim(self):
-        """Back to the spot at the railing if something moved it. True if it stands there."""
-        return self.stay or self.to_railing()
+        """Back to the spot at the railing if something moved it. True if it stands there.
+        On an ordinary screen the GPS is often unreadable there. Then it counts as standing
+        there if that is where it went last: walking all the way from Merlin again would be
+        no surer. If the place is wrong nothing bites, and that does send it back."""
+        if self.stay:
+            return True
+        if self.soft and self.on_deck:
+            if self.checked and self.blurry:        # nothing moves it while it fishes
+                self.face(ft.HOME_FACING)
+                return self.hold_rod()
+            self.here = (ft.RAILING[0], 131, ft.RAILING[1])     # look for numbers near there
+        ok = self.to_railing()
+        if ok:
+            self.on_deck = self.checked = True
+        elif self.soft and self.on_deck and not self.astray:
+            note("   can't read the last steps to the railing, fishing from here")
+            self.checked = ok = True
+        else:
+            self.on_deck = self.checked = False
+        return ok
 
     def buffs_due(self):
         return not self.stay and super(Night, self).buffs_due()
@@ -787,6 +812,7 @@ class Night(ft.Traveler):
 
     def go(self, place):
         """["drive:grand reef", "whistle:Atlantis:Poseidon"] and so on, one after the other."""
+        self.on_deck = self.checked = False
         for step in place:
             kind, _, rest = step.partition(":")
             if kind == "drive":

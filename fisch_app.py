@@ -122,6 +122,7 @@ class Status(object):
         self.caught = self.lost = 0
         self.sky = ""
         self.doing = ""                             # what it is busy with, or waits for
+        self.before_wait = ""                       # what it goes back to after waiting
         self.paused = False
         self.ready = False                          # it listens to Pause from here on
         self.rejoin = False                         # it asks for the game to be opened anew
@@ -158,7 +159,12 @@ class Status(object):
             self.have = self.need
             self.doing = "Quest finished"
         elif s.startswith(("Roblox isn't in front", "waiting until Roblox")) or re.match(r"waiting: .* in front", s):
+            if not self.doing.startswith("Waiting"):
+                self.before_wait = self.doing
             self.doing = "Waiting for Roblox to be in front"
+        elif s.startswith("going on"):
+            if self.doing.startswith("Waiting"):
+                self.doing = self.before_wait or "Going to the water"
         elif s.startswith(("Fishing.", "Roblox is back", "bite after")):
             self.doing = "Fishing"
         elif s.startswith("topping up the boosts"):

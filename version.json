@@ -1,5 +1,5 @@
 {
- "version": 5,
+ "version": 6,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Enchants rods that need it, with starred relics too. Checks that the right rod is really on. Finds the way to the harbour deck better. Checks which Merlin buffs are still on. Opens Fisch again if it closes. New: Last run tab, Merlin buffs switch and Fish where I stand."
+ "notes": "On the MacBook Air: reads the GPS dot by dot, so it finds the railing and stays there instead of going back to Merlin. The panel no longer says Waiting after it has gone on."
 }

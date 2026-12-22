@@ -281,9 +281,187 @@ def turn_error(want, have):
     return (want - have + 180) % 360 - 180
 
 
+# --------------------------------------------------------------------------- the GPS, dot by dot
+
+# The GPS line on an ordinary (non-Retina) screen. Its characters are only 5 dots high there, too
+# small for the Mac's text reader, but always drawn the same way: 4 dots apart, in the middle of the
+# game. So this compares the dots with those of each character, learned from the MacBook Air.
+DOT_WIDE, DOT_HIGH, DOT_STEP = 5, 7, 4      # dots compared per character; from one to the next
+DOT_ROW = 565                               # the first of them, in a game 1000 x 665 points big
+# Each dot, row by row, as two times two hex digits: how bright it is on black, and how much of
+# the brightness behind it (in hundredths) shows through. White numbers with a dark edge can be
+# read on white sand, too, that way.
+DOT_CHARS = {
+    ",": ("20231b2b1f3520361f386316202a1d361d361e35600d21231e331f3320324c111e1e1f30"
+          "1d31203240161b1c2b2a17261f2f301a291980132b1f1f311b21321a7b15271e2131"),
+    "-": ("223b1d3e1e3c1d3b1c36213b1b39193a1a371a311f351c292522251e212025362f2f8116"
+          "89105d1c23331a2c2821251e231d233a1c3a1c3b1b391d39223b213d1f3e1e3d1d38"),
+    ".": ("1f241b2f1e3a1e3b1d37621a23281d391f381f315b161f271d371e371e2d4f141c1f2032"
+          "1d301c264e131e1f3e2624241f222d222625771946232528172718262a2b1c28182c"),
+    "0": ("1f1c1823271f2b1c221b35112a1b820e8f09651236094b0e81096a087f08310b670c9306"
+          "8d077c0a320c6a0c75087c045d0b28185415910b860c37171d211e1e281a27191a1a"),
+    "1": ("20291c2d1e262a251b21242425265d1587102a192b19281e60109c09290f4216201e4312"
+          "830c231223201c2353166d132216222e232d5e1c591d232220331931232f202b182a"),
+    "2": ("1f221b20271b291c1f1c34243c19830c930b57163b1e4212540d6f0c660c292422134612"
+          "7e0a3d132817450f8709520e260e37178c0ba509870d4419161f271b251627181c1c"),
+    "3": ("1e261627232527211f23422232208111910d66184e1730144d0e670c760d3b1a2b1b5d0f"
+          "9c09511334154413420d7a0a540f3221621b8f0c8610371c1a222021261d24211824"),
+    "4": ("1b30183117282a222221551c1c252e1c850e65135117271e680d9f08570e4d114f117d06"
+          "9905420c411b850e9f07b8045c0c271e251c3e11880c2f15152c1b3019242f281821"),
+    "5": ("290a1f0931072e072f08590a37049d03aa037d04650a5103a4029d024b06461530043e03"
+          "71035e053a115b064e047a055a0646006204900389033808220926092f092d09230a"),
+    "6": ("1542133720292929163123311d28601a7819372c2e214a19890d611029172a1d74118b0a"
+          "8b0b541734167410610b740a531622285123900e84103521122e152a21221f251229"),
+    "7": ("23191c1d261721142b194d0e4f1a8a0c9f09900a53022314300d74075a0d4f021d183f15"
+          "7d0c2e193c092917780f4f131f19311c43177711291c192618211e20272218221e29"),
+    "8": ("1c2b1724241f281c1b23391e2d1c870f930a5e193f1743118d077407700d51074e10a706"
+          "a6064a173614770c6a0882094d142b1d6619930c890f371f18281d24261d22201529"),
+    "9": ("1839162a212327211b2530263c2287118c0e4c1e3f155e11790971086d0e4126491c9309"
+          "a6076f0d2b1820164a109609481029333f288212651a23211c351d282e261e261a26"),
+    ":": ("2c1e12271c361f3a1d39a10c33202027262e192a5e11221f4923811a2b2d281e10262723"
+          "39231d2620181d203b232b23202b57222d2b761e4e2325341f241b242e2a1d2b212e"),
+    "X": ("1c381e2c2e2c17202d2927383f238f125214960e1b343119a9099a09640f1f302719960a"
+          "ab0630121f2a5617aa07af0a3c13352d8a1658158212541a1e2b302c1f2124282328"),
+    "Y": ("2e271c20272a191f2b25970e620f85153d148b13640f320fa608740b740d30121e139a0a"
+          "9d0a35183c131d16800f69102215541a301f7d184e1e312024281a242a2d1e291324"),
+    "Z": ("2b251f1c281c25182c1f8b136516930dae0aa20c740d29103d0f8b0a5e11351823176512"
+          "6c11291e2215570f900a470f2018311f9b0eaf0a910d57221323281f2c16241c1f24"),
+    "|": ("1c3e193e16362a3717351641173c292b5528212b193d19362e245e2120261a3c1a304022"
+          "4b221a2d163d1b2b571e36241534163c1d26681b26251739193e232c5f25202d163f"),
+}
+
+
+def dot_flat(v):
+    """The same dots without the background's brightness and contrast."""
+    m = sum(v) / float(len(v))
+    v = [a - m for a in v]
+    size = math.sqrt(sum(a * a for a in v))
+    return [a / size for a in v] if size > 1e-6 else [0.0] * len(v)
+
+
+def dot_fit(v, w):
+    """1 for the same dots, 0 or less for others."""
+    return 1 - sum(n * (a - b) * (a - b) for n, a, b in zip(DOT_COUNTS, v, w)) / 2.0
+
+
+# how much each dot counts: those between two characters say little
+DOT_COUNTS = [0.4, 0.7, 0.9, 0.9, 0.8,
+              0.2, 1.0, 1.2, 0.9, 1.2,
+              0.2, 1.6, 1.3, 1.0, 1.5,
+              0.2, 1.4, 1.5, 1.1, 1.4,
+              0.4, 1.5, 1.4, 1.3, 1.2,
+              0.7, 1.1, 1.9, 1.5, 0.9,
+              0.5, 0.8, 1.0, 0.8, 0.7]
+DOT_LEVEL = 16                              # steps of brightness behind it
+
+
+def dot_shapes():
+    """[{character: dots}, ...], one for each brightness behind it."""
+    pairs = {c: [(int(s[i:i + 2], 16), int(s[i + 2:i + 4], 16) / 100.0) for i in range(0, len(s), 4)]
+             for c, s in DOT_CHARS.items()}
+    return [{c: dot_flat([a + m * b for a, m in p]) for c, p in pairs.items()} for b in range(0, 257, DOT_LEVEL)]
+
+
+DOT_SHAPES = dot_shapes()
+
+
+def dot_cell(rows, x, y):
+    """The dots of the character at x, y, and the shapes to compare them with."""
+    behind = sorted(rows[r][x + c] for r in (y - 3, y - 2, y - 1, y + 8) for c in range(DOT_WIDE))[4:-4]
+    v = dot_flat([rows[y + r][x + c] for r in range(DOT_HIGH) for c in range(DOT_WIDE)])
+    return v, DOT_SHAPES[int(sum(behind) / len(behind) / DOT_LEVEL + 0.5)]
+
+
+def dot_rows(img):
+    """rows[y][x] of a picture's brightness, or None."""
+    if img is None:
+        return None
+    w, h, line = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img), Quartz.CGImageGetBytesPerRow(img)
+    b = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))      # blue, green, red, nothing
+    b = bytes(b) if b is not None else b""
+    if len(b) < line * h or Quartz.CGImageGetBitsPerPixel(img) != 32:
+        return None
+    return [[(b[k] + 6 * b[k + 1] + 3 * b[k + 2]) / 10.0 for k in range(y * line, y * line + 4 * w, 4)] for y in range(h)]
+
+
+def dot_layouts():
+    """{length: [layout, ...]} of all lines there can be, d for a digit."""
+    out = {}
+    for sx in ("-", ""):
+        for nx in (1, 2, 3, 4):
+            for ny in (2, 3):
+                for sz in ("-", ""):
+                    for nz in (1, 2, 3, 4):
+                        s = sx + "d" * nx + ".d, " + "d" * ny + ".d, " + sz + "d" * nz + ".d | dd.d"
+                        out.setdefault(len(s), []).append(s)
+    return out
+
+
+DOT_LAYOUTS = dot_layouts()
+
+
+def read_dots(rows, middle, top=3, at=None):
+    """rows: brightness of the dots, rows[y][x], with the numbers' first row at `top`, give or take
+    3; middle: the game's middle in them; at: where it was last time, looked at first. Returns
+    ((x, y, z), how well it fits, least lead of a digit that matters over the next best one,
+    where), or None if there is no such line."""
+    if at:
+        got = read_dots_at(rows, middle, [at[0]], [at[1]])
+        if got and got[1] > 0.6 and got[2] > 0.02:
+            return got
+    return read_dots_at(rows, middle, range(max(3, top - 3), min(len(rows) - 9, top + 3) + 1), (-1, 0, 1))
+
+
+def read_dots_at(rows, middle, ys, dxs):
+    found = []
+    for y in ys:
+        for n in DOT_LAYOUTS:
+            for dx in dxs:
+                x = middle - 2 * n + 11 + dx
+                if x < 25 or x + DOT_STEP * n + 1 > len(rows[0]):
+                    continue
+                near = 0.0
+                for i, c in enumerate("XYZ:"):
+                    v, shapes = dot_cell(rows, x - 24 + DOT_STEP * i, y)
+                    near += dot_fit(v, shapes[c]) / 4
+                found.append((near, y, x, n, dx))
+    best = (0, None, 0, None)
+    for near, y, x, n, dx in sorted(found, reverse=True)[:3]:
+        if near < 0.45:
+            break
+        fits = []
+        for i in range(n):
+            v, shapes = dot_cell(rows, x + DOT_STEP * i, y)
+            fits.append({c: dot_fit(v, s) for c, s in shapes.items()})
+        for s in DOT_LAYOUTS[n]:
+            total, count, text, lead = 0.0, 0, "", 9.0
+            for i, c in enumerate(s[:-7]):          # without the speed at the end
+                if c == " ":
+                    text += c
+                    continue
+                if c == "d":
+                    two = sorted(((fits[i][d], d) for d in "0123456789"), reverse=True)[:2]
+                    value, d = two[0]
+                    text += d
+                    if s[i - 1] != "." or i == 0:   # tenths don't matter
+                        lead = min(lead, two[0][0] - two[1][0])
+                else:
+                    value = fits[i][c]
+                    text += c
+                total += value
+                count += 1
+            if total / count > best[0]:
+                best = (total / count, text, lead, (y, dx))
+    if not best[1]:
+        return None
+    return tuple(float(p) for p in best[1].split(", ")), best[0], best[2], best[3]
+
+
 class Traveler(fm.Macro):
     here = None                                     # where the last walk ended
     soft = False                                    # an ordinary screen, half as sharp as Retina
+    dots_ok = False                                 # the GPS could be read dot by dot there (read_dots)
+    dots_at = None                                  # where in the picture
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
         self.down = set()
@@ -573,8 +751,12 @@ class Traveler(fm.Macro):
         return False
 
     def soft_gps(self, last, low=110, high=235, box=None):
-        """GPS on an ordinary screen: two looks that agree, or what fits all looks best. `box` is
-        (x from, x to, z from, z to), where it can be at all; anything else is misread."""
+        """GPS on an ordinary screen: dot by dot, or else two looks of the Mac's text reader that
+        agree, or what fits all looks best. `box` is (x from, x to, z from, z to), where it can be
+        at all; anything else is misread."""
+        pos = self.dots_gps(last, low, high, box)
+        if pos or self.dots_ok:                     # what it can't read, the text reader can't either
+            return pos
         texts, sure = [], []
         if last and not box:
             box = (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
@@ -588,6 +770,37 @@ class Traveler(fm.Macro):
                 sure.append(pos)
         self.unread = " // ".join(texts)
         return best_position(texts, last, box, low, high) if last else None
+
+    def dots_gps(self, last, low, high, box=None):
+        x, y, w, h = self.win
+        self.unread = "dots"
+        if abs(w - 1000) > 2 or abs(h - 665) > 3:
+            return None
+        img = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectMake(round(x + w / 2.0) - 200, round(y) + DOT_ROW - 6, 400, 19),
+            Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageNominalResolution)
+        rows = dot_rows(img)
+        got = read_dots(rows, 200, 6, self.dots_at) if rows and len(rows[0]) == 400 else None
+        if not got:
+            return None
+        pos, fits, lead, at = got
+        self.unread = "%s fit %.2f lead %.2f" % (pos, fits, lead)
+        if not low <= pos[1] <= high or lead < 0.02 or fits < 0.45:
+            return None
+        if last and not box:
+            box = (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
+        inside = not box or (box[0] <= pos[0] <= box[1] and box[2] <= pos[2] <= box[3])
+        if not (inside and last) and (fits < 0.8 or lead < 0.03):
+            return None                             # somewhere unexpected: only if it's very clear
+        if fits > 0.8 and not self.dots_ok:
+            print("   reading the GPS dot by dot", flush=True)
+        self.dots_ok, self.dots_at = self.dots_ok or fits > 0.8, at
+        return pos
+
+    @property
+    def blurry(self):
+        """The GPS can only be read roughly here."""
+        return self.soft and not self.dots_ok
 
     def near_gps(self, last, low=110, high=235, box=None):
         """GPS, but a sudden far jump (a misread digit) only counts when it is read twice."""
@@ -652,7 +865,7 @@ class Traveler(fm.Macro):
                 trail.append(tuple(round(v) for v in pos[:3]))
                 dist = math.hypot(tx - pos[0], tz - pos[2])
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
-                if dist < ((8 if self.soft else near) if final else 14):
+                if dist < ((8 if self.blurry else near) if final else 14):
                     break
                 way = bearing(tx - pos[0], tz - pos[2])
                 self.face(way)
@@ -763,12 +976,14 @@ class Traveler(fm.Macro):
 
     def to_railing(self):
         """Stand on one spot just behind the railing, looking at the water. Further back a short
-        cast lands on the planks; walking on without the GPS can end in the sea."""
+        cast lands on the planks; walking on without the GPS can end in the sea.
+        self.astray says whether the GPS clearly showed another place (not just unreadable)."""
         good, here, self.here = False, self.here, None
+        self.astray = False
         if self.hold_slot("gps") or self.take("gps"):
             last, unread, far = (here if self.soft and here else (RAILING[0], 131, RAILING[1])), 0, 0
-            way, took = 0, 0.0
-            for _ in range(16):
+            way, took, was, still = 0, 0.0, None, 0
+            for _ in range(24 if self.dots_ok else 16):
                 if self.interrupted() == "stop":
                     return False
                 time.sleep(0.25)
@@ -785,12 +1000,19 @@ class Traveler(fm.Macro):
                 if pos[1] < SWIM_BELOW or dist > 40:
                     far += 1                        # in the water, somewhere else, or misread
                     if far > 2:
+                        self.astray = True
                         break
                     continue
                 last = pos
-                if dist < (4 if self.soft else 2):
+                if self.soft:
+                    print("   at the railing: (%d, %d, %d), %d studs off" % (pos[0], pos[1], pos[2], dist), flush=True)
+                if dist < (4 if self.blurry else 2):
                     good = True
                     break
+                still = still + 1 if was and math.hypot(pos[0] - was[0], pos[2] - was[2]) < 0.7 else 0
+                was = pos
+                if still >= 2:                      # a crate or a chair in the way: around it, no jumping
+                    self.press("a" if still % 2 else "d", 0.25)
                 way, took = bearing(dx, dz), max(0.04, min(0.4, (dist - 0.5) / 27.0))
                 self.face(way)
                 self.press("w", took)
