@@ -90,6 +90,8 @@ def enchant_on(slot, name):
     A second, Cosmic one comes after it ("Blessed Glittered Seraphic Rod") and is left out."""
     words, own = plain(slot), plain(name or "")
     words = re.sub(r"^1", "", words)
+    if len(own) > 9 and not words.endswith(own):    # the last letter can stick out of the slot
+        own = own[:-1]
     if len(own) < 4 or not words.endswith(own):
         return None
     words = words[:-len(own)]
@@ -133,14 +135,30 @@ def count_in(text):
     return (have, need) if 0 <= have <= need and need else None
 
 
+def rod_key(q):
+    """Enough of the rod's name to know it by. Many begin with "Rod Of The"."""
+    name = plain(q["rod"])
+    return name[:13 if name.startswith("rodofthe") else 8]
+
+
+def without_rod(q, text):
+    """The text without the rod's name: "The Exalted One" is a quest, and also part of its rod's name."""
+    text, rod = re.sub(r"r[o0]d[o0]f", "rodof", plain(text)), plain(q["rod"])
+    return text if rod in plain(q["quest"]) else text.replace(rod, "|")      # "Requiem: Requiem of the Husk"
+
+
 def pick_row(rows, q):
     """The Quest Book row of this quest. Long names wrap onto a second line, and the tracked
     quests behind the book shine through, so look for the rod's name and all the words."""
-    words = [plain(w) for w in q["quest"].split() if plain(w)]
-    for i, row in enumerate(rows):
-        both = plain(" ".join(r[0] for r in rows[i:i + 2]))
-        if plain(q["rod"])[:8] in plain(row[0]) and words[0] in plain(row[0]) and all(w in both for w in words):
-            return row
+    whole, words = plain(q["quest"]), [plain(w) for w in q["quest"].split() if plain(w)]
+    mine = [(i, without_rod(q, row[0])) for i, row in enumerate(rows) if rod_key(q) in plain(row[0])]
+    for i, text in mine:                            # the full name on one line is the surest
+        if whole in text:
+            return rows[i]
+    for i, text in mine:
+        after = without_rod(q, rows[i + 1][0]) if i + 1 < len(rows) and rod_key(q) not in plain(rows[i + 1][0]) else ""
+        if words[0] in text and all(w in text + after for w in words):
+            return rows[i]
     return None
 
 
@@ -692,7 +710,7 @@ class Night(ft.Traveler):
             return have
         kinds = (["enchant relic"] if want & common else []) + (["exalted relic"] if want & exalted else [])
         was_on, used, holding = self.see_favourites(True), 0, None
-        while kinds and used < MOST_RELICS and have is not None and have not in want and self.interrupted() != "stop":
+        while kinds and used < q.get("relics", MOST_RELICS) and have is not None and have not in want and self.interrupted() != "stop":
             if kinds[0] == "enchant relic" and len(kinds) > 1 and used >= PLAIN_FIRST:
                 kinds.pop(0)
             if (holding != kinds[0] or not self.relic_held()) and not self.pick_relic(kinds[0]):
@@ -755,7 +773,7 @@ class Night(ft.Traveler):
         while not self.interrupted():
             lines = [w[0] for w in sorted(self.read(TRACKER, 2), key=lambda w: w[2])]
             for i, line in enumerate(lines):
-                if plain(q["quest"])[:12] in plain(line) and plain(q["rod"])[:8] in plain(line):
+                if plain(q["quest"])[:12] in without_rod(q, line) and rod_key(q) in plain(line):
                     got = count_in(" ".join(lines[i + 1:i + 3]))
                     if got:
                         return got
@@ -787,7 +805,7 @@ class Night(ft.Traveler):
             time.sleep(1.0)
             for _ in range(3):
                 page = self.text(BOOK_PAGE)
-                if name[:10] in plain(page) and plain(q["rod"])[:8] in plain(page):
+                if name[:10] in without_rod(q, page) and rod_key(q) in plain(page):
                     got = count_in(page)
                     if got:
                         break
@@ -963,7 +981,7 @@ class Night(ft.Traveler):
             note("   %d/%d after %d catches (lost %d this round)" % (now[0], now[1], total, lost))
             if now[0] != before[0]:
                 gained = total
-            if total - gained >= (300 if gained else 60):
+            if total - gained >= (q.get("patience") or (300 if gained else 60)):    # relics are rare
                 note("   no progress in %d catches, skipping it for now" % (total - gained))
                 return "skipped"
 

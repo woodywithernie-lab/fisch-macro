@@ -309,17 +309,23 @@ def slate_marker(rows, scale):
     return hits[0] if len(hits) == 1 else None
 
 
-def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w):
+def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w, known=None):
     """
     rgb: strip covering the reel track (w px wide, h px tall).
     rows: [above, centre, below] pixel rows through the bar; prog_row: progress-bar row.
+    known: how wide the bar was before. Dreambreaker draws black slashes across it, which
+    leave two white pieces: together they are the bar if they span that width.
     Returns Reading(fish_x, (bar_left, bar_right), progress 0..1) in screen points.
     """
     mid = _row(rgb, w, rows[1])
     bar = None
-    run = _largest_run(_bright_hits(mid, bright), 12 * scale)
+    hits = _bright_hits(mid, bright)
+    run = _largest_run(hits, 12 * scale)
     if run:
         run = _past_arrows(mid, run, bright, scale)
+        if known and (run[1] - run[0]) / scale < 0.93 * known and \
+                abs((hits[-1] - hits[0]) / scale - known) <= 0.04 * known:
+            run = (hits[0], hits[-1])
         width = (run[1] - run[0]) / scale
         if 0.07 * track_w <= width <= 0.92 * track_w:
             bar = (left + run[0] / scale, left + run[1] / scale)
@@ -672,6 +678,9 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
     return bar_v < 0
 
 
+FLIPPING = ("Dreambreaker",)                        # rods whose bar turns against you partway through
+
+
 class AdaptiveController(object):
     """
     Keeps the bar on the fish by predicting the bar's motion.
@@ -687,8 +696,10 @@ class AdaptiveController(object):
     BOUNCE = 0.6
     DT = 0.02
 
-    def __init__(self, left, right, horizon=0.6):
+    def __init__(self, left, right, horizon=0.6, flips=False):
         self.left, self.right = float(left), float(right)
+        self.flips = flips                # Dreambreaker: partway through, holding pushes it left
+        self.push, self.stuck = None, None
         self.span = self.right - self.left
         self.horizon = max(0.5, horizon)
         self.accel, self.delay = 1.6, 0.085
@@ -716,6 +727,55 @@ class AdaptiveController(object):
         self.accel = min(self.ACCELS, key=lambda a: abs(a - accel))
         for key in self.errs:
             self.errs[key] = 0.0 if key == (self.accel, self.delay) else 2e-5
+
+    def _measure(self):
+        """For a rod that flips: how hard holding pushes the bar right now (negative = left).
+        Fitted to the last frames away from the walls. At a wall, not coming off it tells."""
+        t, x = self.hist[-1][:2]
+        lo, hi = self.half + 0.008, 1.0 - self.half - 0.008
+        delay = 0.08
+        if not lo < x < hi:
+            act = self._held(t - delay)
+            if self.stuck is None or self.stuck[1:] != (act, x <= lo):
+                self.stuck = (t, act, x <= lo)
+            elif t - self.stuck[0] >= 0.4:          # resting at this wall under a steady command:
+                sign = -1 if act == (x <= lo) else 1            # that command pushes it there
+                if (self.push or 0.01) * sign <= 0 or self.push is None:
+                    self.push = 0.8 * sign
+            return
+        self.stuck = None
+        use = []
+        for p in reversed(self.hist[-9:]):
+            if not lo < p[1] < hi or t - p[0] > 1.4:
+                break
+            use.insert(0, p)
+        if len(use) < 6:
+            return
+        # x = x0 + v t + push * s(t), where s is the path of a unit push under the given commands
+        rows, v, s, at = [], 0.0, 0.0, use[0][0]
+        for p in use:
+            while at < p[0] - 1e-9:
+                h = min(0.01, p[0] - at)
+                v += (1 if self._held(at + 0.5 * h - delay) else -1) * h
+                s += v * h
+                at += h
+            rows.append((p[0] - use[0][0], s, p[1]))
+        n = float(len(rows))
+        mt, ms, mx = (sum(q[i] for q in rows) / n for i in range(3))
+        tt = sum((q[0] - mt) ** 2 for q in rows)
+        ts = sum((q[0] - mt) * (q[1] - ms) for q in rows)
+        ss = sum((q[1] - ms) ** 2 for q in rows)
+        tx = sum((q[0] - mt) * (q[2] - mx) for q in rows)
+        sx = sum((q[1] - ms) * (q[2] - mx) for q in rows)
+        left = ss - ts * ts / tt if tt > 0 else 0.0
+        if left <= 1e-7:
+            return
+        push = (sx - ts * tx / tt) / left
+        slope = (tx - push * ts) / tt
+        off = sum((q[2] - mx - slope * (q[0] - mt) - push * (q[1] - ms)) ** 2 for q in rows)
+        sure = math.sqrt((off / (n - 3) + 1e-6) / left)
+        if abs(push) > 2 * sure and abs(push) > 0.05:
+            self.push = push
 
     def _held(self, t):
         for when, act in reversed(self.cmds):
@@ -818,6 +878,10 @@ class AdaptiveController(object):
                 self.accel, self.delay = best
 
         acc, dly = self.accel, self.delay
+        if self.flips:
+            self._measure()
+            push = 0.4 if self.push is None else self.push
+            acc, dly = math.copysign(min(2.0, max(0.3, abs(push))), push), 0.08
         x0, v0 = self._state(self.hist[-6:], acc, dly) if self.moving else (x, 0.0)
         x0, v0 = self._advance(x0, v0, t, now + dly, acc, dly)
 
@@ -1072,6 +1136,7 @@ class Macro(object):
         self.style = None
         self.sky = {"event": None, "weather": None, "time": None}
         self.trace = None
+        self.bar_known = None                       # the bar's width in this reel
         self.halted = False
         self.click_time = 0.13                      # menus miss shorter clicks when the game is slow
         self.last_totem = 0.0
@@ -1215,7 +1280,7 @@ class Macro(object):
         rd = None
         if self.style != "red":
             rd = analyze_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog,
-                               self.cfg["bar_min_bright"], tw)
+                               self.cfg["bar_min_bright"], tw, self.bar_known)
             if rd.bar is not None and rd.fish is not None:
                 self.style = "white"
         if self.style != "white":
@@ -1317,7 +1382,7 @@ class Macro(object):
         """Play the reel minigame. Returns (result, stats)."""
         c = self.cfg
         left, right = self.geom[0], self.geom[1]
-        ctl = AdaptiveController(left, right, c["horizon_seconds"])
+        ctl = AdaptiveController(left, right, c["horizon_seconds"], c.get("rod_name") in FLIPPING)
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned)
         start = last_seen = time.time()
@@ -1327,6 +1392,7 @@ class Macro(object):
         fish_v = bar_v = 0.0
         prev = last_fish = None
         bar_w = None                      # width of the bar while it was bright
+        self.bar_known, widths = None, []
         while True:
             r = self.interrupted()
             if r:
@@ -1338,6 +1404,9 @@ class Macro(object):
             frames += 1
             if rd.bar is not None:
                 bar_w = rd.bar[1] - rd.bar[0]
+                if len(widths) < 5:
+                    widths.append(bar_w)
+                    self.bar_known = sorted(widths)[len(widths) // 2] if len(widths) > 2 else None
             elif rd.dim is not None and bar_w and abs(rd.dim[1] - rd.dim[0] - bar_w) <= 0.15 * bar_w:
                 rd.bar = rd.dim           # same bar, just dimmed: the fish is outside it
             if rd.bar is None:

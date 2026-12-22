@@ -60,6 +60,7 @@ The macro pauses on its own whenever Roblox isn't the app in front, and says so.
 **What it does for you:**
 - **Finds the reel bar.** The first time a fish bites, it finds the reel bar and remembers where it is. If you resize the Roblox window, it finds the bar again.
 - **Tells catches from lost fish.** It reads the progress bar under the reel. Every result goes into `catch_log.csv`, with the time, the rod, how long the reel took and how well it played.
+- **Handles Dreambreaker.** Partway through a reel its bar starts doing the opposite of what you press, and black slashes cover it. The macro notices and steers the other way. In the first test the fish stayed inside the bar the whole time in 15 of 16 reels.
 - **Shakes when needed.** In `auto`, if no bite comes after a few seconds, it turns on Roblox UI navigation (the `\` key) and presses Enter whenever the Shake button is selected. On rods that skip shaking, it stops trying after two casts. When you stop the macro, it turns navigation back off.
 - **Warns you about missed bites.** After 2 casts in a row with no bite, it tells you to check your rod and that you're facing water.
 
@@ -126,7 +127,7 @@ To publish one: `.venv/bin/python prepare_release.py "What changed"` fills the f
 
 ## Quests by themselves (`fisch_night.py`)
 
-Goes through the mastery quests listed in `fisch_quests.json`: checks the count in the Quest Book, tracks the quest, puts on the rod, calls the right weather, fishes, claims the reward and starts the next one. If the game disconnects, it presses Reconnect (which goes back to your private server) and returns to the fishing spot. A quest that makes no progress or loses too many fish is skipped.
+Goes through the mastery quests listed in `fisch_quests.json`: checks the count in the Quest Book, tracks the quest, puts on the rod, calls the right weather, fishes, claims the reward and starts the next one. If the game disconnects, it presses Reconnect (which goes back to your private server) and returns to the fishing spot. A quest that makes no progress or loses too many fish is skipped; the relic quests get far more catches before that, because relics are rare.
 
 ```bash
 .venv/bin/python fisch_night.py run
@@ -139,7 +140,7 @@ Goes through the mastery quests listed in `fisch_quests.json`: checks the count 
 
 ### Enchanting
 
-Needs the Enchant Anywhere gamepass; switch it off in **Settings** if you don't want it. When a quest goes better with another enchant, the macro uses relics until the rod has one of the wanted ones, however many that takes (it gives up after 100 on one rod).
+Needs the Enchant Anywhere gamepass; switch it off in **Settings** if you don't want it. When a quest goes better with another enchant, the macro uses relics until the rod has one of the wanted ones, however many that takes (it gives up after 100 on one rod, or 200 for the relic quests, which need Scavenger).
 
 - It takes plain Enchant Relics, **starred ones too**. Mutated, shiny and big ones are left alone.
 - Exalted Relics only come after 40 plain ones, or when those run out, and only if the quest wants an Exalted enchant. It never uses Cosmic Relics.

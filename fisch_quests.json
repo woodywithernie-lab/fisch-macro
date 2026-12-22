@@ -462,5 +462,157 @@
   "sky": "",
   "find": "depthseeker",
   "book": "deepest"
+ },
+ {
+  "rod": "Seraphic Rod",
+  "quest": "Perfection of the Skies",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "seraphic",
+  "book": "perfection of the skies"
+ },
+ {
+  "rod": "Spiritbinder",
+  "quest": "Perfection of Spirits",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "spiritbinder",
+  "book": "perfection of spirits"
+ },
+ {
+  "rod": "Ethereal Prism Rod",
+  "quest": "Ethereal Mutations",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "ethereal prism",
+  "book": "ethereal mut",
+  "patience": 300
+ },
+ {
+  "rod": "Dreambreaker",
+  "quest": "Nightmare Hunter",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming",
+   "Controlled",
+   "Herculean"
+  ],
+  "sky": "aurora",
+  "find": "dreambreaker",
+  "book": "nightmare",
+  "patience": 500
+ },
+ {
+  "rod": "Rod Of The Exalted One",
+  "quest": "Exalted Greatness",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "exalted one",
+  "book": "exalted greatness",
+  "patience": 2500,
+  "relics": 200
+ },
+ {
+  "rod": "Rod Of The Exalted One",
+  "quest": "Exalted Glory",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "exalted one",
+  "book": "exalted glory",
+  "patience": 2500,
+  "relics": 200
+ },
+ {
+  "rod": "Rod Of The Exalted One",
+  "quest": "Supreme Exaltations",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "exalted one",
+  "book": "supreme exaltations",
+  "patience": 2500,
+  "relics": 200
+ },
+ {
+  "rod": "Rod Of The Exalted One",
+  "quest": "The Exalted One",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "exalted one",
+  "book": "the exalted one",
+  "patience": 2500,
+  "relics": 200
+ },
+ {
+  "rod": "Rod Of The Depths",
+  "quest": "Plunge into Darkness",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "of the depths",
+  "book": "plunge",
+  "patience": 1500,
+  "relics": 200
+ },
+ {
+  "rod": "Onirifalx",
+  "quest": "The Finale...",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "onirifalx",
+  "book": "finale"
+ },
+ {
+  "rod": "Tryhard Rod",
+  "quest": "a lot of fish...",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "tryhard",
+  "book": "a lot of fish",
+  "off": true
  }
 ]

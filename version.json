@@ -1,5 +1,5 @@
 {
- "version": 7,
+ "version": 8,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Every Start puts the hotbar in order by itself. Joining again leaves the game first, a loading screen that hangs is skipped, and the daily reward is claimed."
+ "notes": "11 more quests, enough to reach 98: Perfect Catches, relics with the Scavenger enchant, and Onirifalx last. Dreambreaker's bar that turns against you is handled now."
 }
