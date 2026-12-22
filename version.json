@@ -1,5 +1,5 @@
 {
- "version": 3,
+ "version": 4,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Merlin: waits for his list to settle and only takes the Luck and Lure offers. New switch in Settings to skip the boosts."
+ "notes": "Finds its way from Merlin to the deck on Macs without a Retina screen. Stops with a message if it gets lost twice in a row."
 }

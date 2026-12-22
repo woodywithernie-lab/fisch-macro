@@ -14,6 +14,7 @@ Mac's built-in text recognition, so it can move the character without anybody st
 Add --focus to bring Roblox to the front first. F10 or Ctrl-C stops it.
 """
 import heapq
+import functools
 import json
 import math
 import os
@@ -46,6 +47,10 @@ KEY = {"left": 123, "right": 124, "a": 0, "s": 1, "d": 2, "g": 5, "w": 13, "e": 
 GPS_BAND = (0.36, 0.830, 0.28, 0.062)      # where the XYZ line is, as part of the game area
 GPS_LINE = (0.36, 0.8455, 0.28, 0.0217)    # just that line, without "Press (G) To Open"
 GPS_LOOKS = ((GPS_LINE, 2), (GPS_BAND, 1), (GPS_LINE, 3))
+# On an ordinary (non-Retina) screen the numbers are only 7 dots high: several looks, compared.
+GPS_WIDE = (0.30, 0.80, 0.40, 0.10)
+GPS_SOFT = (((0.36, 0.838, 0.28, 0.036), 2), (GPS_WIDE, 1.5), (GPS_WIDE, 3), (GPS_LINE, 1.5))
+MERLIN = (-950, 222, -985)                 # where the Mystic Mirror lands
 
 # X, Z. From guides (droidgamers.com, stealthygaming.com), except those marked "seen".
 PLACES = {
@@ -157,6 +162,87 @@ def parse_gps(text):
     return tuple(n) if len(n) == 3 and -3000 < n[1] < 3000 else None
 
 
+# letters the reader sees in small digits (the \u04.. ones are Cyrillic)
+LOOKS_LIKE = str.maketrans({
+    "O": "0", "o": "0", "\u041e": "0", "\u043e": "0", "D": "0", "d": "0", "Q": "0", "\u0417": "3",
+    "\u0437": "3", "\u0412": "8", "\u0432": "8", "B": "8", "\u0411": "6", "\u0431": "6", "S": "5", "s":
+    "5", "I": "1", "l": "1", "|": " ", "/": " ", "\u0442": "1", "\u0422": "7", "\u041b": "7", "\u042b":
+    "3", "\u044b": "3", "\u0439": "3", "\u044c": "6", "\u042c": "6", ":": ".", "\xf7": ".", "%": "7",
+    "$": "9", "\u0433": "1", "L": "1", "E": "6", "\u0415": "6", "\u2014": "-", "\u2013": "-", "\u2212":
+    "-", "~": "-"})
+ALIKE = {frozenset(p) for p in "59 08 38 17 56 68 25 27 09 06 35 89 69 58 49".split()}
+
+
+@functools.lru_cache(maxsize=20000)
+def differ(a, b):
+    """How unlike two rows of digits are. Digits that look alike in small print count half."""
+    row = [0.9 * j for j in range(len(b) + 1)]
+    for i, x in enumerate(a, 1):
+        new = [0.9 * i]
+        for j, y in enumerate(b, 1):
+            swap = 0 if x == y else 0.5 if frozenset((x, y)) in ALIKE else 1
+            new.append(min(row[j - 1] + swap, row[j] + 0.9, new[j - 1] + 0.9))
+        row = new
+    return row[-1]
+
+
+def numbers(text):
+    """The whole parts of all numbers in a GPS line, as digits without a sign."""
+    text = re.sub(r"press.*", "", text, flags=re.I).translate(LOOKS_LIKE)
+    text = re.sub(r"(\d)\s*\.\s*(\d)(?!\d)", r"\1.\2", text)
+    out = []
+    for t in re.findall(r"\d[\d.\-]*", text):
+        whole = re.sub(r"[.\-]+\d?$", "", t) if re.search(r"[.\-]\d?$", t) else t
+        whole = re.sub(r"\D", "", whole)
+        if 2 <= len(whole) <= 6:
+            out.append(whole)
+    return out
+
+
+def best_position(texts, last, reach=40, low=110, high=235):
+    """(x, y, z) that fits several unsure readings of the GPS line best, near `last`. A single
+    reading of small print has wrong digits, but not the same ones each time. None if unsure."""
+    spans = [range(int(last[0] - reach), int(last[0] + reach) + 1), range(low, high + 1),
+             range(int(last[2] - reach), int(last[2] + reach) + 1)]
+    MISS, sums, seen = 1.6, [dict.fromkeys(s, 0.0) for s in spans], [0, 0, 0]
+    for text in texts:
+        found = numbers(text)
+        if not found:
+            continue
+        costs = [[{v: min(differ(w, str(abs(v))), differ(w[1:], str(abs(v))) + (0.2 if v < 0 else 0.9)) for v in s}
+                  for w in found] for s in spans]
+        least = [[min(c.values()) for c in cs] for cs in costs]
+        best = (9e9, None)
+        idx = [None] + list(range(len(found)))
+        for a in idx:                               # which number is which: they keep their order
+            for b in idx:
+                for c in idx:
+                    order = [i for i in (a, b, c) if i is not None]
+                    if order != sorted(set(order)):
+                        continue
+                    total = sum(MISS if i is None else least[k][i] for k, i in enumerate((a, b, c)))
+                    if total < best[0]:
+                        best = (total, (a, b, c))
+        for k, i in enumerate(best[1]):
+            if i is not None and least[k][i] < 1.3:
+                seen[k] += 1
+                for v in spans[k]:
+                    sums[k][v] += min(costs[k][i][v], MISS)
+    if seen[0] < 2 or seen[2] < 2:
+        return None
+    out = []
+    for k, s in enumerate(sums):
+        if not seen[k]:
+            out.append(last[k])
+            continue
+        mid = last[k]
+        v = min(s, key=lambda v: s[v] / seen[k] + (0.25 * abs(v - mid) / reach if k != 1 else 0))
+        if s[v] / seen[k] > (0.75 if k != 1 else 0.95):
+            return None
+        out.append(float(v))
+    return tuple(out)
+
+
 def bearing(dx, dz):
     """Degrees clockwise from north (north is -Z), so D raises it and A lowers it."""
     return math.degrees(math.atan2(dx, -dz)) % 360
@@ -168,12 +254,14 @@ def turn_error(want, have):
 
 
 class Traveler(fm.Macro):
+    soft = False                                    # an ordinary screen, half as sharp as Retina
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
         self.down = set()
         self.far = None                             # a far-off GPS reading, waiting to be confirmed
         self.slots = {}                             # hotbar slot -> item last seen there
         self.known_slots = {}
+        self.unread = ""
         self.boost_rest = 0.0                       # no boosts are bought before this time
 
     # --- reading
@@ -186,6 +274,7 @@ class Traveler(fm.Macro):
             Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageBestResolution)
         if img is not None and Quartz.CGImageGetWidth(img) < 1.5 * w * area[2]:
             zoom *= 2                               # an ordinary screen (MacBook Air): half as sharp
+            self.soft = True
         return self.read_image(img, area, zoom, fast)
 
     @staticmethod
@@ -196,9 +285,10 @@ class Traveler(fm.Macro):
         space = Quartz.CGColorSpaceCreateDeviceRGB()
         info = Quartz.kCGImageAlphaNoneSkipFirst | Quartz.kCGBitmapByteOrder32Little
         if zoom > 1:
-            ctx = Quartz.CGBitmapContextCreate(None, iw * zoom, ih * zoom, 8, 0, space, info)
+            iw, ih = int(iw * zoom), int(ih * zoom)
+            ctx = Quartz.CGBitmapContextCreate(None, iw, ih, 8, 0, space, info)
             Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
-            Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, iw * zoom, ih * zoom), img)
+            Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, iw, ih), img)
             img = Quartz.CGBitmapContextCreateImage(ctx)
         req = _ns["VNRecognizeTextRequest"].alloc().init()
         req.setRecognitionLevel_(1 if fast else 0)
@@ -453,8 +543,24 @@ class Traveler(fm.Macro):
                 return False
         return False
 
-    def near_gps(self, last):
+    def soft_gps(self, last, low=110, high=235):
+        """GPS on an ordinary screen: two looks that agree, or what fits all looks best."""
+        texts, sure = [], []
+        for area, zoom in GPS_SOFT:
+            texts.append(" ".join(t for t, _, _ in self.read(area, zoom)))
+            pos = parse_gps(texts[-1])
+            if pos and (last is None or math.hypot(pos[0] - last[0], pos[2] - last[2]) < 45):
+                for other in sure:
+                    if math.hypot(pos[0] - other[0], pos[2] - other[2]) < 3:
+                        return pos
+                sure.append(pos)
+        self.unread = " // ".join(texts)
+        return best_position(texts, last, low=low, high=high) if last else None
+
+    def near_gps(self, last, low=110, high=235):
         """GPS, but a sudden far jump (a misread digit) only counts when it is read twice."""
+        if self.soft:
+            return self.soft_gps(last, low, high)
         for area, zoom in GPS_LOOKS:
             pos = parse_gps(" ".join(t for t, _, _ in self.read(area, zoom)))
             if not pos:
@@ -467,10 +573,10 @@ class Traveler(fm.Macro):
             self.far = pos
         return None
 
-    def walk(self, points, near=5, limit=240):
+    def walk(self, points, near=5, limit=240, start=None):
         """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
-        self.walked says whether it got to the last point."""
-        trail, self.walked, last, blind, stuck, side = [], False, None, 0, 0, "a"
+        self.walked says whether it got to the last point. `start`: where it stands now, if known."""
+        trail, self.walked, last, blind, stuck, side = [], False, start, 0, 0, "a"
         if not self.gps() and not self.take("gps"):
             return trail
         end = time.time() + limit
@@ -482,22 +588,24 @@ class Traveler(fm.Macro):
                 pos = self.near_gps(last)
                 if pos is None:                     # labels or bright sand behind the numbers
                     blind += 1                      # look elsewhere, but never walk without it
-                    if blind > 12:
+                    if blind > (24 if self.soft else 12):
+                        print("   can't read the GPS: %s" % self.unread[:200], flush=True)
                         return trail
-                    self.press("space", 0.4)        # up for air, in case it is in the water
+                    if last is None or last[1] < SWIM_BELOW + 3:
+                        self.press("space", 0.4)    # up for air, in case it is in the water
                     if not any(self.rod_held(k) for k in self.slots) and blind % 4 == 3:
                         self.take("gps")
                     self.press("right", 0.15)
                     time.sleep(0.4)
                     continue
                 blind = 0
-                went = math.hypot(pos[0] - last[0], pos[2] - last[2]) if last else 99
+                went = math.hypot(pos[0] - last[0], pos[2] - last[2]) if last and trail else 99
                 stuck = stuck + 1 if went < 2 else 0
                 last = pos
                 trail.append(tuple(round(v) for v in pos[:3]))
                 dist = math.hypot(tx - pos[0], tz - pos[2])
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
-                if dist < (near if final else 14):
+                if dist < ((8 if self.soft else near) if final else 14):
                     break
                 self.face(bearing(tx - pos[0], tz - pos[2]))
                 if pos[1] < SWIM_BELOW:             # swim up first, or it dives under the deck
@@ -617,10 +725,10 @@ class Traveler(fm.Macro):
                 if self.interrupted() == "stop":
                     return False
                 time.sleep(0.25)
-                pos = self.near_gps(last)
+                pos = self.near_gps(last, 110, 150)
                 if pos is None:
                     unread += 1
-                    if unread > 4:
+                    if unread > (8 if self.soft else 4):
                         break
                     self.press("right", 0.12)
                     continue
@@ -632,7 +740,7 @@ class Traveler(fm.Macro):
                         break
                     continue
                 last = pos
-                if dist < 2:
+                if dist < (4 if self.soft else 2):
                     good = True
                     break
                 self.face(bearing(dx, dz))
@@ -676,12 +784,15 @@ class Traveler(fm.Macro):
             if self.buffs_due():
                 print("   boosts bought: %s" % (", ".join(self.merlin()) or "none"), flush=True)
             self.set_zoom()
-            trail = self.walk(HOME_TRAIL)
+            trail = self.walk(HOME_TRAIL, start=MERLIN)
             if self.walked:
-                if trail and trail[-1][1] < SWIM_BELOW and again < 2 and self.interrupted() != "stop":
+                if trail and trail[-1][1] < SWIM_BELOW - (4 if self.soft else 0) and again < 2 and self.interrupted() != "stop":
                     print("   landed in the water next to the deck, going again", flush=True)
                     continue
                 ok = self.to_railing()
+                if not ok and self.soft:            # the last steps can't be measured there, but
+                    low = [p[1] for p in trail[-3:]]        # the deck is far below Merlin's hill
+                    ok = len(low) == 3 and sorted(low)[1] < 150
                 held = self.hold_rod() or self.hold_rod()
                 if not (ok and held):
                     print("   facing %s, rod out: %s" % (self.heading(), held), flush=True)

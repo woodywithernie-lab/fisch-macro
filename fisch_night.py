@@ -92,6 +92,7 @@ def pick_row(rows, q):
 class Night(ft.Traveler):
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
+    lost_ways = 0                                   # trips in a row that didn't get to the deck
     disturbed = False                               # paused, or another app came in front
 
     def interrupted(self):
@@ -106,6 +107,21 @@ class Night(ft.Traveler):
             self.keys.paused = on
             self.keys.pause_pressed.set()
             print("\n>> " + ("Paused." if on else "Resumed."), flush=True)
+
+    def home(self):
+        """The way to the deck. If it fails twice in a row, stop: going round in circles all
+        night helps nobody."""
+        ok = super(Night, self).home()
+        if ok or self.interrupted():
+            self.lost_ways = 0 if ok else self.lost_ways
+            return ok
+        self.lost_ways += 1
+        note("   didn't get from Merlin to the deck (%d of 2)" % self.lost_ways)
+        if self.lost_ways >= 2:
+            self.release_all()
+            self.keys.stop.set()
+            note("Error: can't find the way from Merlin to the deck, so I stopped. See the Log.")
+        return ok
 
     # --- small things
     def type_in(self, spot, text, clear=24, box=None):
