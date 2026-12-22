@@ -37,6 +37,7 @@ QUESTS = os.path.join(HERE, "fisch_quests.json")
 DONE = os.path.join(HERE, "quests_done.json")
 SERVER = os.path.join(HERE, "private_server.txt")
 LAST_RUN = os.path.join(HERE, "last_run.json")
+LEFT = 6.0                                          # seconds between leaving the game and joining it again
 BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
 
@@ -167,6 +168,10 @@ class Status(object):
                 self.doing = self.before_wait or "Going to the water"
         elif s.startswith(("Fishing.", "Roblox is back", "bite after")):
             self.doing = "Fishing"
+        elif s.startswith("putting back in the hotbar"):
+            self.doing = "Setting up the hotbar"
+        elif s.startswith("the hotbar is ready"):
+            self.doing = "Going to the water"
         elif s.startswith("topping up the boosts"):
             self.doing = "Buying boosts at Merlin"
         elif s.startswith("the game disconnected"):
@@ -528,6 +533,7 @@ class App(F.NSObject):
         self.quests, self.recording, self.leaving = [], None, False
         self.checked = self.was_running = 0
         self.record, self.last_run = None, read_json(LAST_RUN, None)
+        self.joining = None
         self.recover, self.reopened, self.gone, self.why_ended = None, collections.deque(maxlen=4), 0, ""
         self.message = ""
         self.voice = None
@@ -899,6 +905,8 @@ class App(F.NSObject):
             self.status.paused = False
             self.load_quests()
         self.was_running = now
+        if self.joining:
+            self.join_step()
         if self.recover:
             self.recovering()
         if self.repo and not now and not self.recover and time.time() - self.looked > 6 * 3600 and not self.new:
@@ -921,12 +929,33 @@ class App(F.NSObject):
     # --- the game closed by itself
     @objc.python_method
     def game_open(self):
-        return bool(A.NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"))
+        """Is there a Roblox window, also minimized or on another desktop? The program itself says
+        nothing: after closing it starts again by itself as a small thing in the menu bar."""
+        for w in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []:
+            b = w.get("kCGWindowBounds") or {}
+            if str(w.get("kCGWindowOwnerName", "")) == "Roblox" and w.get("kCGWindowLayer", 1) == 0 \
+                    and b.get("Width", 0) >= 400 and b.get("Height", 0) >= 300:
+                return True
+        return False
 
     @objc.python_method
-    def quit_game(self):
+    def quit_game(self, force=False):
         for a in A.NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"):
-            a.terminate()
+            a.forceTerminate() if force else a.terminate()
+
+    @objc.python_method
+    def left_game(self, c):
+        """Leave the game completely: joining a server straight from the same one can end in a black
+        screen. True once it has been closed for a moment. Remembers in `c` what it has done."""
+        now = time.time()
+        if self.game_open():
+            c["closed"] = 0
+            if now - c.get("asked", 0) > 30:        # closing can take 15 seconds
+                self.quit_game("asked" in c)
+                c["asked"] = now
+            return False
+        c["closed"] = c.get("closed") or now
+        return now - c["closed"] >= LEFT
 
     @objc.python_method
     def watch_game(self):
@@ -968,9 +997,11 @@ class App(F.NSObject):
         if r.running():
             return
         if not c["opened"]:
-            if self.game_open() and c["why"] != "Fisch closed":
-                self.quit_game()                    # it hangs on a message that has no way back
-            if now >= c["at"] and (not self.game_open() or now > c["at"] + 15):
+            if c["why"] == "Fisch closed":
+                gone = not self.game_open() or now > c["at"] + 15
+            else:                                   # it hangs on a message that has no way back
+                gone = self.left_game(c)
+            if now >= c["at"] and gone:
                 self.open_url(c["url"])
                 c["opened"] = now
         elif self.game_window():
@@ -1041,7 +1072,7 @@ class App(F.NSObject):
             state, tint, doing = "Waiting" if waits else "Running", AMBER if waits else GREEN, s.doing
         else:
             state, tint = "Stopped", GREY
-            doing = self.message if self.message.startswith(("Allow", "Error", "Joining")) else (
+            doing = self.message if self.message.startswith(("Allow", "Error", "Joining", "Leaving")) else (
                 (short_run(self.last_run) + ". " if self.last_run else "") +
                 "Press %s to start" % key_text(self.cfg["hotkeys"]["start"]))
         set_text(self.p_state, "\u25cf  " + state)
@@ -1216,6 +1247,22 @@ class App(F.NSObject):
             self.more_(None)
             self.tabs.selectTabViewItemWithIdentifier_("Settings")
             return
+        self.joining = {"url": url}
+        self.message = "Leaving the game first, then joining"
+        self.join_step()
+        self.refresh()
+
+    @objc.python_method
+    def join_step(self):
+        """Called from the timer until the game is closed and joined again."""
+        if self.runner.running() or self.recover:
+            self.joining = None
+            return
+        if self.joining.get("asked") is None and not self.game_open():
+            self.joining["closed"] = 1              # nothing to leave
+        if not self.left_game(self.joining):
+            return
+        url, self.joining = self.joining["url"], None
         opened = self.open_url(url)
         self.message = ("Joining. Press %s once you are standing in the game" % key_text(self.cfg["hotkeys"]["start"])
                         if opened else "Error: Roblox isn't installed on this Mac")

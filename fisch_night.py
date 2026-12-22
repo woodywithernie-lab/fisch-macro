@@ -6,6 +6,7 @@ enchant, fishes, reads the real count from the Quest Book, claims the reward, ne
   python fisch_night.py list            show the queue and each quest's setup
   python fisch_night.py check           read every queued quest's count, without fishing
   python fisch_night.py rods            read every queued rod's card (stats and enchant)
+  python fisch_night.py hotbar          only put the macro's things back in the hotbar
   python fisch_night.py run             work through the queue (F10 or Ctrl-C stops it)
   python fisch_night.py run "Heaven's"  only quests whose rod or name contains this
 
@@ -143,6 +144,23 @@ def pick_row(rows, q):
     return None
 
 
+# Where the macro expects its things. Slot 1 is the rod; 6 and 9 are yours and never touched.
+HOTBAR = {2: "equipment bag", 3: "quest book", 4: "gps", 5: "aurora totem", 7: "sundial totem", 8: "mystic mirror"}
+
+
+LOOKALIKE = str.maketrans("\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u043c\u0442\u043a\u0456", "aeopcyxmtki")   # Cyrillic
+
+
+def has_name(text, name):
+    text = re.sub(r"\W", "", text.lower().translate(LOOKALIKE))
+    return all(re.sub(r"\W", "", part) in text for part in name.lower().split())
+
+
+def no_rod(text):
+    """Is slot 1 empty, or taken by one of the macro's other things?"""
+    return len(re.sub(r"\W", "", text)) < 4 or any(has_name(text, name) for name in HOTBAR.values())
+
+
 class Night(ft.Traveler):
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
@@ -188,7 +206,8 @@ class Night(ft.Traveler):
 
     def wait_loaded(self, limit):
         """Wait until the game has loaded, and click away its start screen."""
-        end = time.time() + limit
+        began = time.time()
+        end = began + limit
         while time.time() < end:
             if self.interrupted() == "stop":
                 return False
@@ -201,6 +220,12 @@ class Night(ft.Traveler):
             elif self.find(r"quest\s*book|equipment", (0.15, 0.82, 0.7, 0.18)) and not self.dropped():
                 time.sleep(3)
                 return True
+            elif time.time() - began > 45:          # it can hang on a black screen
+                skip = self.find(r"to+\s*long\W|to\s*skip", (0, 0.8, 0.4, 0.15))
+                if skip:
+                    note("   the loading screen hangs, skipping it")
+                    self._click(skip[1:])
+                    time.sleep(3)
         return False
 
     def dropped(self):
@@ -299,6 +324,7 @@ class Night(ft.Traveler):
                     if self.stay:
                         self.give_up("Error: back in the game, but not at your spot. Stand at the water, then Start")
                         return False
+                    self.daily_reward()
                     ok = self.home() or self.home()
                     note("   back in the game%s" % ("" if ok else ", but not at the fishing spot"))
                     return True
@@ -343,6 +369,25 @@ class Night(ft.Traveler):
         if hit:
             self._click(hit[1:])
             time.sleep(0.8)
+
+    def daily_reward(self):
+        """The first time you join each day, a window with a free reward covers the game. Claim it."""
+        for _ in range(3):
+            words = self.read((0.27, 0.2, 0.47, 0.55), 2)
+            if self.interrupted() or not any(re.search(r"daily\s*reward", t, re.I) for t, _, _ in words):
+                return
+            free = [(x, y) for t, x, y in words if re.fullmatch(r"\W*claim\W*[jl1i]?\W*", t, re.I)]
+            if not free:
+                return
+            note("   claiming the daily reward")
+            at = min(free, key=lambda p: (p[1] > 0.6, p))       # day 14 has a grey button of its own
+            self.point_at(at)
+            time.sleep(0.3)
+            if self.gate():
+                self.hold(True)
+                time.sleep(0.2)
+                self.hold(False)
+            time.sleep(2.0)
 
     def open_bag(self):
         self.ready()
@@ -442,6 +487,116 @@ class Night(ft.Traveler):
             self.scroll((0.5, 0.7), 4)              # maybe it was cut off at the edge
             time.sleep(0.6)
         note("   no plain %s left" % kind.title())
+        return False
+
+    # --- the hotbar
+    def drag(self, a, b):
+        """Drag something from one spot to another. If it is interrupted, it goes back."""
+        if not self.gate():
+            return False
+        x, y, w, h = self.win
+        def to(spot):
+            self.mouse.position = (x + w * spot[0], y + h * spot[1])
+            time.sleep(0.03)
+            self.mouse.move(1, 0)
+        to(a)
+        time.sleep(0.3)
+        self.hold(True)
+        time.sleep(0.3)
+        ok = self.holding
+        for i in range(1, 9):
+            ok = ok and not self.interrupted()
+            to([p + (q - p) * i / 8.0 for p, q in zip(a, b)] if ok else a)
+            time.sleep(0.04)
+        time.sleep(0.4)
+        self.hold(False)
+        time.sleep(0.8)
+        return ok
+
+    @staticmethod
+    def slot_spot(slot):
+        return fm.ROD_SLOT[0] + (slot - 0.5) * fm.SLOT_STEP, 0.945
+
+    def slot_texts(self):
+        """{slot: words}, the whole hotbar in one look. Only words in the middle of a slot count: with
+        a slot empty and the inventory closed, the game moves the others together, half a slot over."""
+        out = dict.fromkeys(range(1, 10), "")
+        for t, x, _ in self.read((0.187, 0.905, 9 * fm.SLOT_STEP, 0.09), 2):
+            at = (x - fm.ROD_SLOT[0]) / fm.SLOT_STEP + 0.5
+            slot = int(round(at))
+            if slot in out and abs(at - slot) < 0.27:
+                out[slot] += " " + t
+        return out
+
+    def misplaced(self, rod=None):
+        """The hotbar slots that don't hold what the macro expects there. A slot counts only if it
+        reads wrong several times, because fish and bright water behind it can spoil a look."""
+        def bad(slot, name, text):
+            return no_rod(text) if slot == 1 else not has_name(text, name)
+        wrong, end = dict(HOTBAR), time.time() + 6
+        if rod:
+            wrong[1] = rod
+        while wrong and not self.interrupted():
+            texts = self.slot_texts()
+            wrong = {s: name for s, name in wrong.items() if bad(s, name, texts[s])}
+            if not wrong or sum(len(t) > 3 for t in texts.values()) >= 5 or time.time() > end:
+                break
+            time.sleep(0.5)                         # it is hidden while a fish is on the line
+        for look in range(2):
+            if wrong and look:
+                time.sleep(0.5)
+            wrong = {s: name for s, name in wrong.items() if not has_name(self.slot_text(s), name)}
+        return wrong
+
+    def set_hotbar(self, rod=None):
+        """Put the macro's things back in their places in the hotbar. True if all are there.
+        `rod` is looked for only if there is no rod in slot 1."""
+        self.ready()
+        self.daily_reward()
+        if not self.misplaced(rod) or self.interrupted():
+            return not self.interrupted()
+        self.leave_seat()
+        for _ in range(3):
+            if self.inventory_open() or self.interrupted():
+                break
+            self.tap("g", 0.05)
+            time.sleep(1.5)
+        if not self.inventory_open():
+            note("   the inventory didn't open, so the hotbar stays as it is")
+            return False
+        wrong = self.misplaced(rod)                 # the hotbar is always in sight now
+        if wrong:
+            note("   putting back in the hotbar: %s" % ", ".join("%s (%d)" % (wrong[s], s) for s in sorted(wrong)))
+            self.see_favourites(True)               # starred things are hidden otherwise
+        for _ in range(3):
+            for slot, name in sorted(wrong.items()):
+                if self.interrupted():
+                    break
+                texts = self.slot_texts()
+                if has_name(texts[slot], name):
+                    continue
+                at = next((s for s in texts if s != slot and has_name(texts[s], name)), None)
+                if at:                              # the two change places
+                    self.drag(self.slot_spot(at), self.slot_spot(slot))
+                elif self.find_tile(name):
+                    self.drag(fm.FIRST_ITEM, self.slot_spot(slot))
+                elif slot == 1:                     # another rod is on: the quest's rod is put on later
+                    rod = None
+            if not wrong or self.interrupted():
+                break
+            wrong = self.misplaced(rod)
+        self.slots, self.known_slots = {}, {}
+        self.put_away()
+        note("   the hotbar is ready" if not wrong else
+             "   couldn't put in the hotbar: %s" % ", ".join("%s (%d)" % (wrong[s], s) for s in sorted(wrong)))
+        return not wrong
+
+    def find_tile(self, name):
+        """Search the open inventory for an item. True if the first box is it."""
+        for hold in (0.05, 0.11):
+            self._search(name, hold)
+            if has_name(" ".join(w[0] for w in self.read((0.185, 0.485, 0.082, 0.115), 2)), name):
+                return True
         return False
 
     def point_at(self, spot):
@@ -589,6 +744,8 @@ class Night(ft.Traveler):
             else:
                 note("   no %s bait, keeping the current one" % bait)
         self.put_away()
+        if no_rod(self.slot_texts()[1]) and not self.interrupted():
+            self.set_hotbar(q.get("find", q["rod"]))
         return card
 
     def tracked(self, q, seconds=5):
@@ -902,7 +1059,7 @@ def run_all(n, quests):
 
 def main(argv):
     what = argv[1] if len(argv) > 1 else ""
-    quests = load_queue(argv[2] if len(argv) > 2 else None) if what in ("list", "check", "rods", "run") else []
+    quests = load_queue(argv[2] if len(argv) > 2 else None) if what in ("list", "check", "rods", "run", "hotbar") else []
     if what != "check":
         finished = done_quests()
         quests = [q for q in quests if [q["rod"], q["quest"]] not in finished]
@@ -955,6 +1112,8 @@ def main(argv):
         if what == "rods":
             n.rods(quests)
             quests = []
+        if what in ("run", "hotbar"):
+            n.set_hotbar(quests[0].get("find", quests[0]["rod"]))
         if what == "run" and n.stay:
             note("   staying where you stand: no walking, no Merlin")
         elif what == "run":

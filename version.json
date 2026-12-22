@@ -1,5 +1,5 @@
 {
- "version": 6,
+ "version": 7,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "On the MacBook Air: reads the GPS dot by dot, so it finds the railing and stays there instead of going back to Merlin. The panel no longer says Waiting after it has gone on."
+ "notes": "Every Start puts the hotbar in order by itself. Joining again leaves the game first, a loading screen that hangs is skipped, and the daily reward is claimed."
 }

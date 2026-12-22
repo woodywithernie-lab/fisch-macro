@@ -92,7 +92,7 @@ Double-click it. A small panel opens beside the game and shows the rod, the ques
 | **Option + 2** | Pause, and press it again to go on |
 | **Option + 3** | Stop |
 
-**Join Fisch** on the panel opens Roblox in your private server. Do this once on each Mac: copy the server link, open **Quests and settings**, then **Settings**, and click **Paste the link**. The link is kept in `private_server.txt`, which only your account can read. Once you are standing in the game, press Start.
+**Join Fisch** on the panel opens Roblox in your private server. Do this once on each Mac: copy the server link, open **Quests and settings**, then **Settings**, and click **Paste the link**. The link is kept in `private_server.txt`, which only your account can read. Once you are standing in the game, press Start. If Roblox is already open, it closes it first and then joins, because joining the same server straight from the game can end in a black screen.
 
 They work in every app, and the game doesn't get them. On the panel, the big round button starts, pauses and goes on, and the small red one stops. **Quests and settings** opens a bigger window:
 
@@ -108,7 +108,7 @@ Two switches on the panel:
 
 The macro reads the screen, so the panel moves aside if it covers the game. While another app is in front, the macro waits by itself and sends no keys or clicks. It goes on when you click Roblox, or by itself once nobody has touched the keyboard or mouse for 3 minutes.
 
-Hotbar the runner uses: 1 rod, 2 Equipment Bag, 3 Quest Book, 4 GPS, 5 Aurora Totem, 7 Sundial Totem, 8 Mystic Mirror. If GPS or a totem isn't there, it looks in the inventory.
+Hotbar the runner uses: 1 rod, 2 Equipment Bag, 3 Quest Book, 4 GPS, 5 Aurora Totem, 7 Sundial Totem, 8 Mystic Mirror. Every Start checks these slots and puts anything that is missing or in the wrong place back by itself. Slots 6 and 9 are yours: it never moves anything into them on purpose, though something that sat in one of the macro's slots can end up there.
 
 `fisch_hotkeys.py` is the older version without a window.
 

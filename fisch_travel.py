@@ -586,6 +586,10 @@ class Traveler(fm.Macro):
                 break
         return found
 
+    def slot_text(self, slot):
+        return " ".join(t for t, _, _ in self.read(
+            (0.190 + (slot - 1) * fm.SLOT_STEP, 0.905, fm.SLOT_STEP - 0.002, 0.09), 3)).lower()
+
     def slot_of(self, name):
         """The hotbar slot (2 to 9) that holds this item, or None."""
         want = [re.sub(r"\W", "", part) for part in name.lower().split()]
@@ -596,9 +600,7 @@ class Traveler(fm.Macro):
         else:
             order = range(2, 10)
         for slot in order:
-            text = " ".join(t for t, _, _ in self.read(
-                (0.190 + (slot - 1) * fm.SLOT_STEP, 0.905, fm.SLOT_STEP - 0.002, 0.09), 3)).lower()
-            if all(part in re.sub(r"\W", "", text) for part in want):
+            if all(part in re.sub(r"\W", "", self.slot_text(slot)) for part in want):
                 self.slots[slot] = want
                 return slot
         self.slots = {k: v for k, v in self.slots.items() if v != want}

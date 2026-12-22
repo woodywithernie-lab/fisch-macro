@@ -1595,8 +1595,10 @@ class Macro(object):
         shot, _ = self.scr.grab(x + w * (CLOSE_BTN[0] - 0.02), y + h * (CLOSE_BTN[1] - 0.025),
                                 w * 0.04, h * 0.05)
         rgb, n = shot.rgb, shot.size.width * shot.size.height
-        red = sum(1 for i in range(0, 3 * n, 3)
-                  if rgb[i] - max(rgb[i + 1], rgb[i + 2]) > 40)
+        red = 0
+        for i in range(0, 3 * n, 3):
+            other = max(rgb[i + 1], rgb[i + 2])
+            red += rgb[i] - other > 40 and rgb[i] > 1.8 * other     # real red, not brown wood
         return 0.03 * n <= red <= 0.35 * n          # a thin outline and an X, not a red sky
 
     def _slot_filled(self, spot):
