@@ -1,0 +1,1977 @@
+#!/usr/bin/env python3
+"""
+Fisch auto-fishing macro for macOS (built for a 2017 MacBook Air).
+
+It only looks at the screen and sends ordinary mouse/keyboard input, the same
+as you would. It finds the Roblox window and the reel bar by itself, so it works
+with any rod and any window size without setup.
+
+Every prompt is printed AND spoken aloud (turn voice off from the menu).
+
+Run with no arguments for the menu, or directly:
+    python3 fisch_macro.py run                 fish until you stop it
+    python3 fisch_macro.py run --goal 50       stop after 50 catches (masteries)
+    python3 fisch_macro.py run --rod "Flimsy"  label catches in the log
+    python3 fisch_macro.py appraise --goal 50  appraise the held fish 50 times (costs C$;
+                                               needs the gamepass and an open inventory)
+    python3 fisch_macro.py test                live detection readout, no clicking
+
+Hotkeys (change them in fisch_config.json):
+    F8   pause / resume
+    F10  stop
+    Moving the mouse into the TOP-LEFT corner of the screen also stops it.
+It also pauses by itself whenever Roblox is not the app in front.
+
+On a MacBook the F-keys need the fn key held, unless you turn on
+System Settings > Keyboard > "Use F1, F2, etc. keys as standard function keys".
+"""
+
+import csv
+import faulthandler
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    import mss
+    import Quartz  # comes with pynput
+    from pynput import keyboard, mouse
+    _IMPORT_ERROR = None
+except ImportError as exc:  # handled in main() so the pure functions stay importable
+    _IMPORT_ERROR = exc
+
+import fisch_sky
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "fisch_config.json")
+LOG_PATH = os.path.join(HERE, "catch_log.csv")
+
+DEFAULTS = {
+    # Accessibility
+    "speak": True,                 # read prompts and status aloud with macOS "say"
+    "voice_rate": 190,             # words per minute
+    "announce_each_catch": True,
+
+    # Hotkeys: names like "f8", or a single character like "]"
+    "hotkey_capture": "f6",
+    "hotkey_pause": "f8",
+    "hotkey_stop": "f10",
+    "return_after_idle": 0,          # seconds; see come_back()
+
+    # Casting
+    "cast_hold_seconds": 0.2,      # how long to hold the mouse to charge the cast
+    "bite_timeout_seconds": 40,    # recast if no reel appears in this time (less once it knows
+                                   #   how fast this rod gets bites)
+    "after_catch_wait_seconds": 0.5,   # grows by itself if casts right after a catch don't take
+    "give_up_after_no_bites": 12,  # stop after this many casts in a row with no bite
+
+    # Shaking. "auto": turn on Roblox UI navigation when a rod needs shaking and press
+    #   Enter only while the Shake button is selected. "off": never shake.
+    "shake_mode": "auto",
+    "shake_toggle_after_seconds": 3.5,  # no reel and no Shake button seen this long -> toggle navigation
+    "shake_interval_seconds": 0.15,
+
+    # Reel minigame
+    "bar_min_bright": 236,         # your bar's brightest channel is above this; tracks stay below
+    "controller": "adaptive",      # "adaptive" (learns each rod) or "simple"
+    "horizon_seconds": 0.35,       # how far ahead the adaptive controller plans
+    "lookahead_seconds": 0.15,     # simple controller only
+    "deadzone_px": 8,              # simple controller only
+    "reel_lost_seconds": 0.7,      # reel is over once the bar is gone this long
+    "reel_unsure_seconds": 2.5,    # ...or this long if it vanished with the progress bar part-full
+    "catch_progress": 0.5,         # progress-bar fill at the end that counts as a catch
+
+    # Stopping
+    "goal": 0,                     # stop after this many catches (0 = never)
+    "keep_sky": "",                # "aurora", "night" or "day": use totems to keep it that way
+    "rod_name": "",                # label written to catch_log.csv
+
+    # Found automatically and remembered (relative to the Roblox window)
+    "reel_rel": None,
+    "reel_proved": None,           # the same, once a fish was caught there: never searched for again
+}
+
+MAC_KEYCODES = {"enter": 36, "return": 36, "\\": 42, "1": 18, "space": 49, "delete": 51}  # US-layout virtual keycodes
+MAC_KEYCODES.update(zip("asdfhgzxcvbqweryt", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17)))
+MAC_KEYCODES.update({"2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, "'": 39})
+MAC_KEYCODES.update(zip("oupljknmi", (31, 32, 35, 37, 38, 40, 45, 46, 34)))
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH) as f:
+                saved = json.load(f)
+            cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
+        except (OSError, ValueError) as exc:
+            print("Could not read %s (%s); using defaults." % (CONFIG_PATH, exc))
+    return cfg
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w") as f:
+        json.dump({k: v for k, v in cfg.items() if not k.startswith("_")}, f, indent=2)
+
+
+# --------------------------------------------------------------------------- speech
+
+_voice = None
+
+
+def say(cfg, text):
+    """Print a message and, if voice is on, speak it (interrupting older speech)."""
+    global _voice
+    print("\n>> " + text, flush=True)
+    if not cfg.get("speak"):
+        return
+    if _voice is not None and _voice.poll() is None:
+        _voice.terminate()
+    try:
+        _voice = subprocess.Popen(
+            ["say", "-r", str(cfg.get("voice_rate", 190)), text],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def key_label(name):
+    return name.upper() if len(name) > 1 else '"%s"' % name
+
+
+# --------------------------------------------------------------------------- pure logic
+#
+# The Fisch reel, measured on two rods with different reel styles:
+#   light style  track light grey/cyan (<= ~232), bar cream->white->cyan (>= 240),
+#                fish marker = 4 px white core with a grey outline
+#   dark style   track near-black, bar f1f1f1,
+#                fish marker = 4 px slate core with a light outline
+# Shared: the bar is the only very bright run on the row; the fish marker is a
+# narrow uniform core with a contrasting outline that sits at the same x on every
+# row of the bar; the progress bar is centred ~0.072 track-widths below.
+
+ROW_OFF = 0.015      # marker rows above/below the centre row, in track widths
+PROG_OFF = 0.072     # progress-bar row below the centre row, in track widths
+PROG_HALF = 0.24     # half-width of the progress bar that is sampled, in track widths
+
+
+def _largest_run(hits, gap):
+    """Group sorted indexes into runs (gaps <= gap); return the widest (start, end)."""
+    if not hits:
+        return None
+    best = None
+    start = prev = hits[0]
+    for i in hits[1:]:
+        if i - prev > gap:
+            if best is None or prev - start > best[1] - best[0]:
+                best = (start, prev)
+            start = i
+        prev = i
+    if best is None or prev - start > best[1] - best[0]:
+        best = (start, prev)
+    return best
+
+
+def _px(rgb, w, x, y):
+    k = (y * w + x) * 3
+    return rgb[k], rgb[k + 1], rgb[k + 2]
+
+
+def _row(rgb, w, y, x0=0, x1=None):
+    x1 = w if x1 is None else x1
+    base = (y * w) * 3
+    return [(rgb[base + 3 * i], rgb[base + 3 * i + 1], rgb[base + 3 * i + 2]) for i in range(x0, x1)]
+
+
+def _bright_hits(row, thresh):
+    return [i for i, (r, g, b) in enumerate(row) if r >= thresh or g >= thresh or b >= thresh]
+
+
+def _diff(a, b):
+    return abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2])
+
+
+def marker_candidates(row, scale):
+    """
+    Narrow uniform cores (2-7 px at 1x) with a contrasting outline on both sides.
+    Returns [(centre_index, core_colour)].
+    """
+    out = []
+    n = len(row)
+    lo, hi = 2 * scale, 7.5 * scale
+    reach = max(2, int(round(3 * scale)))
+    i = 1
+    while i < n - 1:
+        c0 = row[i]
+        j = i
+        while j + 1 < n and _diff(row[j + 1], c0) <= 24:
+            j += 1
+        width = j - i + 1
+        if lo <= width <= hi and i - 1 - reach >= 0 and j + 1 + reach < n:
+            core = sum(c0)
+            fl, fr = row[i - 1], row[j + 1]
+            dl, dr = sum(fl) - core, sum(fr) - core
+            if abs(dl) >= 45 and abs(dr) >= 45 and (dl > 0) == (dr > 0):
+                # the outline must be narrow: something different within `reach` px beyond it
+                ok_l = any(_diff(row[i - 1 - k], fl) >= 30 for k in range(1, reach + 1))
+                ok_r = any(_diff(row[j + 1 + k], fr) >= 30 for k in range(1, reach + 1))
+                if ok_l and ok_r:
+                    out.append(((i + j) / 2.0, c0))
+        i = j + 1
+    return out
+
+
+def find_marker(rows, scale):
+    """rows: 3 pixel rows through the bar. The fish marker is the candidate found at
+    the same x (and same core colour) on every row. Returns the index or None."""
+    cands = [marker_candidates(r, scale) for r in rows]
+    tol = 2.5 * scale
+    best = None
+    for x0, col0 in cands[1]:              # the middle row is the reference
+        ok = True
+        for other in (cands[0], cands[2]):
+            if not any(abs(x - x0) <= tol and _diff(col, col0) <= 60 for x, col in other):
+                ok = False
+                break
+        if ok:
+            best = x0 if best is None else best
+    return best
+
+
+class Reading(object):
+    __slots__ = ("fish", "bar", "progress", "dim")
+
+    def __init__(self, fish, bar, progress, dim=None):
+        self.fish, self.bar, self.progress = fish, bar, progress
+        self.dim = dim       # bar edges while it is dimmed, see dim_bar()
+
+
+def dim_bar(row, scale, track_w):
+    """
+    Dark style only: while the fish is outside your bar, the bar turns from white to a
+    dim red..green on the near-black, slightly blue track. Returns (start, end) or None.
+    """
+    warm = [i for i, (r, g, b) in enumerate(row) if 60 <= max(r, g) <= 200 and max(r, g) - b >= 10]
+    run = _largest_run(warm, 12 * scale)
+    if run is None or not 0.07 * track_w <= (run[1] - run[0]) / scale <= 0.92 * track_w:
+        return None
+    if len(warm) < 0.7 * (run[1] - run[0]):          # must be solid, apart from the arrows
+        return None
+    rest = row[:run[0]] + row[run[1] + 1:]
+    dark = sum(1 for c in rest if max(c) <= 80)
+    return run if rest and dark >= 0.6 * len(rest) else None
+
+
+def _past_arrows(row, run, bright, scale):
+    """The arrow drawn on the bar can cut its bright run short. Extend the run over it:
+    another bright piece close by belongs to the bar if there is no dark track between."""
+    reach = int(30 * scale)
+
+    def grow(edge, step):
+        while True:
+            hit = None
+            for k in range(1, reach):
+                x = edge + step * k
+                if not 0 <= x < len(row) or max(row[x]) <= 50:
+                    break
+                if min(row[x]) >= bright:
+                    hit = x
+            if hit is None:
+                return edge
+            edge = hit
+
+    return grow(run[0], -1), grow(run[1], 1)
+
+
+def slate_marker(rows, scale):
+    """The fish marker by its own colour: a thin blue-grey line, visible on the white bar,
+    the dimmed bar and the empty track alike. Same x on every row. Index or None."""
+    def lines(row):
+        out, start = [], None
+        for i, (r, g, b) in enumerate(row + [(0, 0, 0)]):
+            on = 45 <= r <= 95 and 12 <= b - r <= 40 and r <= g <= b
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                if 2 * scale <= i - start <= 10 * scale:
+                    out.append((start + i - 1) / 2.0)
+                start = None
+        return out
+
+    found = [lines(r) for r in rows]
+    hits = [x for x in found[0] if all(any(abs(x - y) <= 2.5 * scale for y in f) for f in found[1:])]
+    return hits[0] if len(hits) == 1 else None
+
+
+def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w):
+    """
+    rgb: strip covering the reel track (w px wide, h px tall).
+    rows: [above, centre, below] pixel rows through the bar; prog_row: progress-bar row.
+    Returns Reading(fish_x, (bar_left, bar_right), progress 0..1) in screen points.
+    """
+    mid = _row(rgb, w, rows[1])
+    bar = None
+    run = _largest_run(_bright_hits(mid, bright), 12 * scale)
+    if run:
+        run = _past_arrows(mid, run, bright, scale)
+        width = (run[1] - run[0]) / scale
+        if 0.07 * track_w <= width <= 0.92 * track_w:
+            bar = (left + run[0] / scale, left + run[1] / scale)
+
+    dim = None
+    if bar is None:
+        run = dim_bar(mid, scale, track_w)
+        if run:
+            dim = (left + run[0] / scale, left + run[1] / scale)
+
+    fish = None
+    above, below = _row(rgb, w, rows[0]), _row(rgb, w, rows[2])
+    idx = find_marker([above, mid, below], scale)
+    if idx is None:
+        idx = slate_marker([above, below], scale)     # the arrow can hide it on the middle row
+    if idx is not None:
+        fish = left + idx / scale
+
+    progress = None
+    if 0 <= prog_row < h:
+        cx = w / 2.0
+        x0, x1 = int(cx - PROG_HALF * track_w * scale), int(cx + PROG_HALF * track_w * scale)
+        prow = _row(rgb, w, prog_row, max(0, x0), min(w, x1))
+        if prow:
+            progress = len(_bright_hits(prow, bright)) / float(len(prow))
+            if progress < 0.05:                     # some rods (Evil Pitchfork) fill it in dark red
+                progress = max(progress, sum(1 for p in prow if p[0] >= 100 and p[0] >= 3 * p[1]
+                                             and p[0] >= 3 * p[2]) / float(len(prow)))
+    return Reading(fish, bar, progress, dim)
+
+
+def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
+    """
+    Red style (Tryhard Rod): a dark brown track, the bar bright red with the fish inside and
+    dark red without it, the fish marker a thin line of the darkest red. Read above and below
+    the middle, where there are no arrows. Reading, or None if this isn't such a reel.
+    """
+    def red(p):
+        return p[0] >= 2.1 * p[1] and p[0] - p[1] >= 32 and p[0] - p[2] >= 32
+
+    def runs(row, test):
+        out, start = [], None
+        for i in range(len(row) + 1):
+            on = i < len(row) and test(row[i])
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                out.append((start, i - 1))
+                start = None
+        return out
+
+    found = []
+    for y in (rows[0], rows[2]):
+        row = _row(rgb, w, y)
+        pieces = runs(row, red)
+        joined = []
+        for a, b in pieces:                         # the marker's outline cuts the lit bar
+            lit = 2.5 * sum(1 for p in row[a:b + 1] if p[0] >= 125) >= b - a + 1
+            if joined and a - joined[-1][1] <= 4 * scale and lit and joined[-1][2]:
+                joined[-1] = (joined[-1][0], b, True)
+            else:
+                joined.append((a, b, lit))
+        if not joined:
+            return None
+        a, b, lit = max(joined, key=lambda r: r[1] - r[0])
+        if not 0.07 * track_w <= (b - a) / scale <= 0.92 * track_w:
+            return None
+        rest = row[:a] + row[b + 1:]
+        if sum(1 for p in rest if max(p) <= 100) < 0.75 * len(rest):
+            return None
+        if lit:
+            marks = runs(row[a:b + 1], lambda p: p[0] <= 118)
+            marks = [(m + a, n + a) for m, n in marks]
+        else:
+            marks = [(m, n) for m, n, _ in joined if (m, n) != (a, b)]
+        marks = [(m + n) / 2.0 for m, n in marks if 2 * scale <= n - m + 1 <= 13 * scale]
+        found.append((a, b, lit, marks))
+    (a, b, lit, up), (a2, b2, lit2, down) = found
+    if abs(a - a2) > 4 * scale or abs(b - b2) > 4 * scale or lit != lit2:
+        return None
+    same = [m for m in up if any(abs(m - n) <= 2.5 * scale for n in down)]
+    fish = left + same[0] / scale if len(same) == 1 else None
+    edges = (left + a / scale, left + b / scale)
+    progress = None
+    if 0 <= prog_row < h:
+        cx = w / 2.0
+        x0, x1 = max(0, int(cx - PROG_HALF * track_w * scale)), min(w, int(cx + PROG_HALF * track_w * scale))
+        for y in range(max(0, prog_row - int(2 * scale)), prog_row + 1):       # it is only a few px high
+            prow = _row(rgb, w, y, x0, x1)
+            full = sum(1 for p in prow if p[0] >= 130 and p[0] - p[1] >= 80) / float(max(1, len(prow)))
+            progress = max(progress or 0.0, full)
+    return Reading(fish, edges if lit else None, progress, None if lit else edges)
+
+
+_BRIGHT_TABLE = None
+
+
+def locate_reel(rgb, w, h, scale, bright=236):
+    """
+    Find the reel in a capture of the Roblox window (only works while a reel is showing).
+    Returns (left, right, y) in capture pixels, or None.
+    """
+    global _BRIGHT_TABLE
+    if _BRIGHT_TABLE is None:
+        _BRIGHT_TABLE = bytes(1 if v >= bright else 0 for v in range(256))
+    need = int(0.05 * w)                   # bar is at least ~5% of the window wide
+    step = max(1, int(scale))
+    runs = {}
+    for y in range(int(h * 0.45), h - 1, step):
+        seg = rgb[y * w * 3:(y + 1) * w * 3]
+        if sum(seg.translate(_BRIGHT_TABLE)) < need:     # fast pre-filter
+            continue
+        run = _largest_run(_bright_hits(_row(rgb, w, y), bright), 12 * scale)
+        if run and 0.05 * w <= run[1] - run[0] <= 0.6 * w:
+            runs[y] = run
+    # The bar is a solid rectangle: consecutive rows with the same left and right edge.
+    # (Rows through the arrow glyphs only show the inner part, so a run that sits
+    # inside the rectangle also counts.)
+    bands, cur, ref = [], [], None
+    for y in sorted(runs):
+        r = runs[y]
+        tol = 3 * scale
+        if cur and y - cur[-1] <= 2 * step and (
+                (abs(r[0] - ref[0]) <= tol and abs(r[1] - ref[1]) <= tol) or
+                (r[0] >= ref[0] - tol and r[1] <= ref[1] + tol
+                 and r[1] - r[0] >= 0.4 * (ref[1] - ref[0]))):
+            cur.append(y)
+        else:
+            if cur:
+                bands.append((cur, ref))
+            cur, ref = [y], r
+    if cur:
+        bands.append((cur, ref))
+    cx = w / 2.0
+    for band, run in sorted(bands, key=lambda b: len(b[0]), reverse=True):
+        height = band[-1] - band[0]
+        if height < 6 * scale or height > 0.15 * h:
+            continue
+        y = int(round((band[0] + band[-1]) / 2.0))
+        off = max(2, height // 3)
+        if find_marker([_row(rgb, w, y - off), _row(rgb, w, y), _row(rgb, w, y + off)], scale) is None:
+            continue
+        ends = _track_ends(_row(rgb, w, y), run, scale)
+        if ends is None:
+            continue
+        lft, rgt = ends
+        if abs((lft + rgt) / 2.0 - cx) > 0.08 * w and not (lft < cx < rgt):
+            continue
+        # the reel is centred in the window: trust the side that stopped first
+        half = min(cx - lft, rgt - cx) if lft < cx < rgt else (rgt - lft) / 2.0
+        lft, rgt = cx - half, cx + half
+        if rgt - lft < 0.2 * w or run[0] < lft - 4 * scale or run[1] > rgt + 4 * scale:
+            continue
+        return lft, rgt, y
+    return None
+
+
+def _track_ends(row, run, scale):
+    """Walk outwards from the bar along the track until a real edge (the end of the
+    track). Short interruptions, like the fish marker, are stepped over."""
+    w = len(row)
+    skip = int(4 * scale)
+    look = int(14 * scale)
+
+    def walk(x, step):
+        x += step * skip                     # past the bar's own outline
+        if not (0 <= x < w):
+            return None
+        last = row[x]
+        while 0 <= x + step < w:
+            nxt = row[x + step]
+            if _diff(nxt, last) <= 40:
+                last = nxt
+                x += step
+                continue
+            # an edge: is it just something thin on the track (the fish marker)?
+            resume = None
+            for k in range(2, look):
+                xx = x + step * k
+                if not (0 <= xx < w):
+                    break
+                if _diff(row[xx], last) <= 40:
+                    resume = xx
+                    break
+            if resume is None:
+                return x
+            x = resume
+        return x
+
+    lft, rgt = walk(run[0], -1), walk(run[1], 1)
+    if lft is None or rgt is None:
+        return None
+    return lft, rgt
+
+
+def _is_ring_blue(r, g, b):
+    return b >= 190 and b - r >= 60 and g >= r
+
+
+def find_shake(rgb, w, h, scale):
+    """
+    Find Fisch's Shake button anywhere in a capture of the Roblox window. With Roblox
+    UI navigation on, the button carries a light-blue selection ring (about 0.1-0.2 of
+    the window height across) around a dark disc, wherever the button is placed.
+    Returns (x, y, radius) in capture pixels, or None.
+    """
+    step = max(2, int(3 * scale))
+    cell = int(24 * scale)
+    cells = {}
+    for y in range(int(h * 0.12), int(h * 0.97), step):
+        base = y * w * 3
+        for x in range(0, w, step):
+            k = base + x * 3
+            if _is_ring_blue(rgb[k], rgb[k + 1], rgb[k + 2]):
+                cells.setdefault((x // cell, y // cell), []).append((x, y))
+    seen, best = set(), None
+    rmin, rmax = 0.045 * h, 0.1 * h
+    for key in cells:
+        if key in seen:
+            continue
+        stack, pts = [key], []
+        seen.add(key)
+        while stack:
+            cx, cy = stack.pop()
+            pts.extend(cells[(cx, cy)])
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    nb = (cx + dx, cy + dy)
+                    if nb in cells and nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+        if len(pts) < 30:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        if max(xs) - min(xs) < 2 * rmin or max(ys) - min(ys) < 2 * rmin:
+            continue
+        if max(xs) - min(xs) > 3 * rmax or max(ys) - min(ys) > 3 * rmax or len(pts) > 1500:
+            # Blue water or sky, not just a ring. The full fit below would take many
+            # seconds on it, long enough to miss a bite, so probe it cheaply instead.
+            hit = _ring_in_blue(rgb, w, h, scale, min(xs), min(ys), max(xs), max(ys), rmin, rmax)
+            if hit and (best is None or hit[0] > best[0]):
+                best = hit
+            continue
+        # coarse circle fit: the centre/radius whose ring covers most of the circumference
+        gs = max(2, int(4 * scale))
+        for my in range(min(ys) + int(rmin), max(ys) - int(rmin) + 1, gs):
+            for mx in range(min(xs) + int(rmin), max(xs) - int(rmin) + 1, gs):
+                hist = {}
+                for x, y in pts:
+                    d = int(math.hypot(x - mx, y - my) / (3 * scale))
+                    hist.setdefault(d, []).append((x, y))
+                for d, ring in hist.items():
+                    rad = (d + 0.5) * 3 * scale
+                    if not (rmin <= rad <= rmax) or len(ring) < 20:
+                        continue
+                    ring = ring + hist.get(d + 1, [])
+                    bins = set(int((math.atan2(y - my, x - mx) + math.pi) / (2 * math.pi) * 24) % 24
+                               for x, y in ring)
+                    if len(bins) >= 16 and (best is None or len(bins) > best[0]):
+                        best = (len(bins), mx, my, rad)
+    if best is None:
+        return None
+    _, mx, my, rad = best
+    if not _dark_inside(rgb, w, h, mx, my, rad):
+        return None
+    return mx, my, rad
+
+
+_RING_DIRS = [(math.cos(a * math.pi / 12), math.sin(a * math.pi / 12)) for a in range(24)]
+_RING_DIRS = [_RING_DIRS[a] for a in (0, 6, 12, 18)] + [
+    _RING_DIRS[a] for a in range(24) if a % 6]        # the four compass points first
+
+
+def _ring_in_blue(rgb, w, h, scale, x0, y0, x1, y1, rmin, rmax):
+    """Look for a thin blue ring around a dark disc inside a big blue area.
+    Returns (score, x, y, radius) or None. Gives up after a quarter of a second."""
+    def blue(x, y):
+        if not (0 <= x < w and 0 <= y < h):
+            return False
+        k = (int(y) * w + int(x)) * 3
+        return _is_ring_blue(rgb[k], rgb[k + 1], rgb[k + 2])
+
+    deadline = time.time() + 0.25
+    grid, rstep = max(2, int(4 * scale)), max(2.0, 3 * scale)
+    best = None
+    for my in range(int(y0 + rmin), int(y1 - rmin) + 1, grid):
+        if time.time() > deadline:
+            break
+        for mx in range(int(x0 + rmin), int(x1 - rmin) + 1, grid):
+            k = (my * w + mx) * 3
+            if rgb[k] + rgb[k + 1] + rgb[k + 2] >= 330 and blue(mx, my):
+                continue                                # open water: no dark disc here
+            rad = rmin
+            while rad <= rmax:
+                score = 0
+                for n, (cx, cy) in enumerate(_RING_DIRS):
+                    if blue(mx + rad * cx, my + rad * cy) and not blue(mx + 0.75 * rad * cx, my + 0.75 * rad * cy):
+                        score += 1
+                    if n == 3 and score < 3:
+                        break
+                if score >= 16 and (best is None or score > best[0]) and _dark_inside(rgb, w, h, mx, my, rad):
+                    best = (score, mx, my, rad)
+                rad += rstep
+    return best
+
+
+def _dark_inside(rgb, w, h, mx, my, rad):
+    dark = 0
+    for fx, fy in ((-.45, -.45), (.45, -.45), (-.45, .45), (.45, .45), (0, -.6), (0, .6)):
+        x, y = int(mx + fx * rad), int(my + fy * rad)
+        if 0 <= x < w and 0 <= y < h:
+            k = (y * w + x) * 3
+            if rgb[k] + rgb[k + 1] + rgb[k + 2] < 330:
+                dark += 1
+    return dark >= 4
+
+
+def shake_still_there(rgb, w, h, mx, my, rad):
+    """Cheap re-check of a Shake button found before (it stays put while selected)."""
+    hits = 0
+    for a in range(24):
+        ang = a * math.pi / 12
+        for dr in (-3, 0, 3):
+            x = int(mx + (rad + dr) * math.cos(ang))
+            y = int(my + (rad + dr) * math.sin(ang))
+            if 0 <= x < w and 0 <= y < h:
+                k = (y * w + x) * 3
+                if _is_ring_blue(rgb[k], rgb[k + 1], rgb[k + 2]):
+                    hits += 1
+                    break
+    return hits >= 14 and _dark_inside(rgb, w, h, mx, my, rad)
+
+
+# --------------------------------------------------------------------------- controllers
+
+def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, deadzone):
+    """Simple controller. True = hold the mouse (bar moves right)."""
+    edge = (track_right - track_left) * 0.06
+    if fish <= track_left + edge:
+        return False
+    if fish >= track_right - edge:
+        return True
+    center = (bar[0] + bar[1]) / 2.0
+    err = (fish + fish_v * lookahead) - (center + bar_v * lookahead)
+    if err > deadzone:
+        return True
+    if err < -deadzone:
+        return False
+    return bar_v < 0
+
+
+class AdaptiveController(object):
+    """
+    Keeps the bar on the fish by predicting the bar's motion.
+
+    Measured in the game: the bar speeds up to the right while the mouse is held and
+    equally fast to the left while released (about 1.6 track widths/s^2), bounces off
+    the ends at about 0.6 of its speed, and reacts about 0.08 s after a click. The
+    acceleration and delay are checked against every frame and re-chosen from ACCELS
+    and DELAYS, so rods that behave differently need no tuning.
+    """
+    ACCELS = (0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.2, 4.0)
+    DELAYS = (0.05, 0.085, 0.12)
+    BOUNCE = 0.6
+    DT = 0.02
+
+    def __init__(self, left, right, horizon=0.6):
+        self.left, self.right = float(left), float(right)
+        self.span = self.right - self.left
+        self.horizon = max(0.5, horizon)
+        self.accel, self.delay = 1.6, 0.085
+        self.errs = dict(((a, d), 0.0 if (a, d) == (1.6, 0.085) else 2e-5)
+                         for a in self.ACCELS for d in self.DELAYS)
+        self.samples = 0
+        self.hist = []                    # (time, bar centre, fish), in track widths
+        self.cmds = [(-1e9, False)]       # (time, held)
+        self.first = None
+        self.moving = False
+        self.v_start = 0.0
+        self.half = 0.1
+        self.action = False
+
+    # what the rest of the program reports and remembers between reels
+    @property
+    def a_hold(self):
+        return self.accel * self.span
+
+    @property
+    def a_rel(self):
+        return -self.accel * self.span
+
+    def remember(self, accel):
+        self.accel = min(self.ACCELS, key=lambda a: abs(a - accel))
+        for key in self.errs:
+            self.errs[key] = 0.0 if key == (self.accel, self.delay) else 2e-5
+
+    def _held(self, t):
+        for when, act in reversed(self.cmds):
+            if when <= t:
+                return act
+        return False
+
+    def _advance(self, x, v, t0, t1, accel, delay):
+        """Move the bar from t0 to t1 under the commands already given."""
+        lo, hi = self.half, 1.0 - self.half
+        while t1 - t0 > 1e-6:
+            h = min(self.DT, t1 - t0)
+            v += (accel if self._held(t0 + 0.5 * h - delay) else -accel) * h
+            x += v * h
+            if x < lo:
+                x, v = lo, -self.BOUNCE * v
+            elif x > hi:
+                x, v = hi, -self.BOUNCE * v
+            t0 += h
+        return x, v
+
+    def _state(self, pts, accel, delay):
+        """Position and speed at the last of these points (least squares, with the known
+        acceleration taken out). Points before a wall contact are ignored."""
+        lo, hi = self.half + 0.004, 1.0 - self.half - 0.004
+        use = [pts[-1]]
+        for p in reversed(pts[:-1]):
+            if not lo < p[1] < hi or not lo < use[0][1] < hi:
+                break
+            use.insert(0, p)
+        x1 = use[-1][1]
+        if len(use) < 2:
+            if len(pts) < 2:
+                return x1, self.v_start
+            if pts[-1][0] - pts[-2][0] <= 0:
+                return x1, 0.0
+            return x1, (x1 - pts[-2][1]) / (pts[-1][0] - pts[-2][0])
+        # shift[i] = how far the known acceleration alone moves the bar between point i and the end
+        t1 = use[-1][0]
+        ts, xs = [], []
+        dv = dx = 0.0
+        ts.append(0.0)
+        xs.append(x1)
+        for i in range(len(use) - 2, -1, -1):
+            h = use[i + 1][0] - use[i][0]
+            a = accel if self._held(0.5 * (use[i][0] + use[i + 1][0]) - delay) else -accel
+            # going back in time from a state with speed v: x(t-h) = x - v h + a h^2 / 2
+            dx = dx - dv * h + 0.5 * a * h * h
+            dv -= a * h
+            ts.append(use[i][0] - t1)
+            xs.append(use[i][1] - dx)
+        n = float(len(ts))
+        mt, mx = sum(ts) / n, sum(xs) / n
+        var = sum((t - mt) ** 2 for t in ts)
+        v = sum((t - mt) * (x - mx) for t, x in zip(ts, xs)) / var if var > 0 else 0.0
+        return mx - v * mt, v
+
+    def update(self, t, fish, bar, now=None):
+        """t: when the frame was captured, now: when the decision takes effect."""
+        now = t if now is None else now
+        x = ((bar[0] + bar[1]) / 2.0 - self.left) / self.span
+        f = (fish - self.left) / self.span
+        half = (bar[1] - bar[0]) / 2.0 / self.span
+        self.half = min(0.48, max(0.02, half))
+        if self.first is None:
+            self.first = x
+        if not self.moving:               # the bar stands still for the first second or two
+            if abs(x - self.first) < 0.012:
+                # Alternate, so that it doesn't shoot off to one side when it's let go.
+                self.hist = [(t, x, f)]
+                if abs(f - x) > 0.03:
+                    self.action = f > x
+                else:
+                    self.action = not self.action
+                self.cmds.append((now, self.action))
+                del self.cmds[:-40]
+                return self.action
+            else:
+                self.moving = True        # it has been speeding up from a standstill
+                d = x - self.first
+                self.v_start = math.copysign(math.sqrt(2 * self.accel * abs(d)), d)
+                self.hist = []
+        if self.hist and t <= self.hist[-1][0]:
+            return self.action
+        if self.hist and t - self.hist[-1][0] > 0.25:
+            self.hist, self.v_start = [], 0.0
+        self.hist.append((t, x, f))
+        del self.hist[:-16]
+
+        # which acceleration and delay explain the last few frames best?
+        if self.moving and len(self.hist) >= 12:
+            past = self.hist[-12:-6]
+            for (a, d), old in self.errs.items():
+                px, pv = self._state(past[-5:], a, d)
+                px, _ = self._advance(px, pv, past[-1][0], t, a, d)
+                self.errs[(a, d)] = 0.97 * old + min(0.01, (px - x) ** 2)
+            self.samples += 1
+            best = min(self.errs, key=self.errs.get)
+            if self.errs[best] < 0.85 * self.errs[(self.accel, self.delay)]:
+                self.accel, self.delay = best
+
+        acc, dly = self.accel, self.delay
+        x0, v0 = self._state(self.hist[-6:], acc, dly) if self.moving else (x, 0.0)
+        x0, v0 = self._advance(x0, v0, t, now + dly, acc, dly)
+
+        # where is the fish heading?
+        pts = self.hist[-6:]
+        fv = 0.0
+        if len(pts) >= 3:
+            n = float(len(pts))
+            mt, mf = sum(p[0] for p in pts) / n, sum(p[2] for p in pts) / n
+            var = sum((p[0] - mt) ** 2 for p in pts)
+            fv = sum((p[0] - mt) * (p[2] - mf) for p in pts) / var if var > 0 else 0.0
+        lead = now + dly - t
+
+        # try "this now, then the other from time s on" for several s, both ways round
+        lo, hi = self.half, 1.0 - self.half
+        steps = int(self.horizon / self.DT)
+        best = None
+        for first in (True, False):
+            for switch in (2, 4, 7, 11, 16, 22, steps):
+                if switch > steps:
+                    continue
+                px, pv, cost = x0, v0, 0.0
+                for k in range(steps):
+                    pv += (acc if (first == (k < switch)) else -acc) * self.DT
+                    px += pv * self.DT
+                    if px < lo:
+                        px, pv = lo, -self.BOUNCE * pv
+                    elif px > hi:
+                        px, pv = hi, -self.BOUNCE * pv
+                    ft = min(1.0, max(0.0, f + fv * min(lead + k * self.DT, 0.3)))
+                    err = abs(px - ft)
+                    over = err - 0.6 * self.half
+                    cost += err * err + (25.0 * over * over if over > 0 else 0.0)
+                cost += 0.3 * pv * pv      # don't end up racing past the fish
+                if best is None or cost < best[0]:
+                    best = (cost, first)
+        self.action = best[1]
+        if self.cmds[-1][1] != self.action:
+            self.cmds.append((now, self.action))
+            del self.cmds[:-40]
+        return self.action
+
+
+# --------------------------------------------------------------------------- I/O helpers
+
+def _parse_key(name):
+    name = name.strip()
+    if len(name) > 1 and hasattr(keyboard.Key, name.lower()):
+        return getattr(keyboard.Key, name.lower())
+    return keyboard.KeyCode.from_char(name)
+
+
+class Hotkeys(object):
+    def __init__(self, cfg):
+        self.capture_key = _parse_key(cfg["hotkey_capture"])
+        self.pause_key = _parse_key(cfg["hotkey_pause"])
+        self.stop_key = _parse_key(cfg["hotkey_stop"])
+        self.capture = threading.Event()
+        self.pause_pressed = threading.Event()
+        self.stop = threading.Event()
+        self.paused = False
+        listener = keyboard.Listener(on_press=self._on_press)
+        listener.daemon = True
+        listener.start()
+        # The listener reads the keyboard layout while starting. macOS 14+ kills the
+        # program if another thread does the same at once, so wait for it to finish.
+        listener.wait()
+
+    def _on_press(self, key):
+        if key == self.capture_key:
+            self.capture.set()
+        elif key == self.pause_key:
+            self.paused = not self.paused
+            self.pause_pressed.set()
+        elif key == self.stop_key:
+            self.stop.set()
+
+    def reset(self):
+        self.capture.clear()
+        self.pause_pressed.clear()
+        self.stop.clear()
+        self.paused = False
+
+
+class Screen(object):
+    def __init__(self):
+        # mss >= 10 renamed the class; older versions (Python 3.8) only have mss.mss
+        self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+
+    def grab(self, left, top, width, height):
+        region = {"left": int(round(left)), "top": int(round(top)),
+                  "width": max(1, int(round(width))), "height": max(1, int(round(height)))}
+        shot = self.sct.grab(region)
+        return shot, shot.size.width / float(region["width"])  # scale > 1 on Retina
+
+
+# Inventory buttons, as fractions of the Roblox game area (Appraise Anywhere gamepass).
+APPRAISE_BTN = (0.236, 0.388)
+CONFIRM_BTN = (0.574, 0.676)
+CONFIRM_HALF = (0.070, 0.036)
+SEARCH_END = (0.764, 0.453)           # right end of the inventory search box
+ROD_SLOT = (0.186, 0.930, 0.008, 0.045)  # a piece of the first hotbar slot's left edge
+SLOT_STEP = 0.0690                    # from one hotbar slot to the next
+FIRST_ITEM = (0.224, 0.543)
+SECOND_ITEM = (0.293, 0.543)
+CLOSE_BTN = (0.811, 0.388)
+OPEN_WATER = (0.62, 0.35)
+
+
+def confirm_visible(rgb, w, h):
+    """True if this crop of the Confirm button shows its green text and border."""
+    total = green = 0
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            r, g, b = _px(rgb, w, x, y)
+            total += 1
+            if g > 150 and g - r > 30 and g - b > 30:
+                green += 1
+    return total > 0 and green >= 0.008 * total
+
+
+def roblox_window():
+    """(x, y, w, h) of the Roblox game area in screen points, or None."""
+    try:
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID)
+    except Exception:
+        return None
+    best = None
+    for w in wins:
+        if str(w.get("kCGWindowOwnerName", "")) != "Roblox" or w.get("kCGWindowLayer", 1) != 0:
+            continue
+        b = w["kCGWindowBounds"]
+        x, y, ww, hh = float(b["X"]), float(b["Y"]), float(b["Width"]), float(b["Height"])
+        if best is None or ww * hh > best[2] * best[3]:
+            best = (x, y, ww, hh)
+    if best is None:
+        return None
+    x, y, ww, hh = best
+    disp = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+    if hh < disp.size.height - 2:          # windowed: skip the title bar
+        y, hh = y + 28, hh - 28
+    return x, y, ww, hh
+
+
+def keep_awake():
+    """Stop the Mac and its screen from idle-sleeping while the macro runs."""
+    try:
+        return subprocess.Popen(["/usr/bin/caffeinate", "-di", "-w", str(os.getpid())])
+    except OSError:
+        return None
+
+
+def front_window_owner():
+    """Name of the app that owns the frontmost normal window, or None."""
+    try:
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID)
+    except Exception:
+        return None
+    for w in wins or []:                   # listed front to back
+        b = w.get("kCGWindowBounds") or {}
+        if (w.get("kCGWindowLayer", 1) == 0 and w.get("kCGWindowAlpha", 1) > 0
+                and b.get("Width", 0) >= 100 and b.get("Height", 0) >= 100):
+            return str(w.get("kCGWindowOwnerName", ""))
+    return None
+
+
+def focus_roblox():
+    """Bring Roblox to the front (only used when asked for with --focus)."""
+    try:
+        from AppKit import NSRunningApplication
+        for app in NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"):
+            app.activateWithOptions_(2)
+            time.sleep(1.0)
+    except Exception:
+        pass
+
+
+def standard_window():
+    """Put the Roblox window at the size the menu positions were measured at. In full screen
+    the game lays its menus out differently. True if the window has that size afterwards."""
+    try:
+        import ApplicationServices as AS
+        from AppKit import NSRunningApplication
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer")
+        if not apps:
+            return False
+        app = AS.AXUIElementCreateApplication(apps[0].processIdentifier())
+        for _ in range(3):
+            win = roblox_window()
+            if win and abs(win[2] - 1000) < 2 and abs(win[3] - 665) < 2:
+                return True
+            err, wins = AS.AXUIElementCopyAttributeValue(app, "AXWindows", None)
+            if err or not wins:
+                return False
+            err, full = AS.AXUIElementCopyAttributeValue(wins[0], "AXFullScreen", None)
+            if not err and full:
+                AS.AXUIElementSetAttributeValue(wins[0], "AXFullScreen", False)
+                time.sleep(2.5)
+            size = AS.AXValueCreate(AS.kAXValueCGSizeType, Quartz.CGSizeMake(1000, 693))
+            spot = AS.AXValueCreate(AS.kAXValueCGPointType, Quartz.CGPointMake(222, 152))
+            AS.AXUIElementSetAttributeValue(wins[0], "AXPosition", spot)
+            AS.AXUIElementSetAttributeValue(wins[0], "AXSize", size)
+            time.sleep(1.0)
+        win = roblox_window()
+        return bool(win) and abs(win[2] - 1000) < 2 and abs(win[3] - 665) < 2
+    except Exception as exc:
+        print("   could not resize the Roblox window: %s" % exc, flush=True)
+        return False
+
+
+def roblox_in_front():
+    # Ask for the window order first. NSWorkspace only refreshes while an event loop
+    # runs, so in a script like this it can keep giving an old answer.
+    owner = front_window_owner()
+    if owner is not None:
+        return owner == "Roblox"
+    try:
+        from AppKit import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        return "roblox" in str(app.bundleIdentifier()).lower()
+    except Exception:
+        return True   # if we cannot tell, do not block
+
+
+# --------------------------------------------------------------------------- the macro
+
+class Macro(object):
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.scr = Screen()
+        self.keys = Hotkeys(cfg)
+        self.mouse = mouse.Controller()
+        self.holding = False
+        self.win = None
+        self.geom = None             # (left, right, y) in screen points
+        self.pending = None          # a reel position seen once, waiting to be confirmed
+        self.nav_on = False          # did WE turn Roblox UI navigation on
+        self.nav_unconfirmed = 0     # toggles that never showed a Shake button
+        self.nav_confirmed = False   # a selected Shake button has been seen
+        self.shake_spot = None       # where the Shake button was last found
+        self.learned = None          # (a_hold, a_release) per track width, carried between reels
+        self.last_front_check = 0.0
+        self.in_front = True
+        self.icons = fisch_sky.load_icons()
+        self.style = None
+        self.sky = {"event": None, "weather": None, "time": None}
+        self.trace = None
+        self.halted = False
+        self.click_time = 0.13                      # menus miss shorter clicks when the game is slow
+        self.last_totem = 0.0
+        self.last_return = 0.0       # when Roblox was last brought back to the front
+        self.aurora_on = False       # an aurora was seen this night
+        self.totem_tries = 0         # totems used in a row without the sky changing
+        self.bites = []              # how long the last bites took, to notice a failed cast early
+        self.wait = float(cfg["after_catch_wait_seconds"])
+        self.after_catch = False     # is this the first cast after a catch
+
+    # --- input
+    def come_back(self):
+        """For runs nobody is watching: bring Roblox to the front again once the keyboard and
+        mouse have been left alone for "return_after_idle" seconds (0 = never)."""
+        limit = float(self.cfg.get("return_after_idle") or 0)
+        if not limit or self.keys.paused or self.keys.stop.is_set():
+            return
+        idle = Quartz.CGEventSourceSecondsSinceLastEventType(
+            Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGAnyInputEventType)
+        if idle >= limit and time.time() - self.last_return > 60:
+            self.last_return = time.time()
+            print("   nobody is using the Mac, bringing Roblox back to the front", flush=True)
+            focus_roblox()
+
+    def gate(self):
+        """Every key and click waits here while another app is in front or the macro is
+        paused, so nothing ever lands in what you are doing. False if it was stopped."""
+        faulthandler.dump_traceback_later(150)      # if it hangs: show where, in the log
+        since, told = time.time(), False
+        while True:
+            self.in_front, self.last_front_check = roblox_in_front(), time.time()
+            if self.in_front and not self.keys.paused:
+                return True
+            if self.keys.stop.is_set():
+                return False
+            if not self.in_front:
+                self.come_back()
+            if not told and time.time() - since > 10:
+                told = True
+                print("   waiting: %s" % ("paused" if self.in_front else "%s is in front" % front_window_owner()),
+                      flush=True)
+            time.sleep(0.25)
+
+    def hold(self, down):
+        if down and not self.holding:
+            if time.time() - self.last_front_check > 0.15:
+                self.in_front, self.last_front_check = roblox_in_front(), time.time()
+            if not self.in_front:
+                return
+            self.mouse.press(mouse.Button.left)
+        elif not down and self.holding:
+            self.mouse.release(mouse.Button.left)
+        self.holding = down
+
+    def tap(self, key, hold=0.02):
+        """Press a key by name ("enter", "\\") or Mac virtual keycode, via Quartz.
+        (pynput's keyboard controller is avoided: it crashes alongside the listener.)"""
+        code = MAC_KEYCODES.get(key, key) if isinstance(key, str) else key
+        if not self.gate():
+            return
+        for down in (True, False):
+            event = Quartz.CGEventCreateKeyboardEvent(None, int(code), down)
+            Quartz.CGEventSetFlags(event, 0)        # never combine with a held Cmd, Fn, ...
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+            time.sleep(hold)
+
+    def interrupted(self):
+        """Return 'stop', 'pause' or None. Announces pause/resume."""
+        if self.keys.stop.is_set():
+            return "stop"
+        x, y = self.mouse.position
+        if x <= 2 and y <= 2:
+            self.keys.stop.set()
+            return "stop"
+        if self.keys.pause_pressed.is_set():
+            self.keys.pause_pressed.clear()
+            say(self.cfg, "Paused." if self.keys.paused else "Resumed.")
+        if self.keys.paused:
+            return "pause"
+        now = time.time()
+        if now - self.last_front_check > 0.15:
+            self.last_front_check = now
+            self.in_front = roblox_in_front()
+            if not self.in_front:
+                self.come_back()
+        return None if self.in_front else "background"
+
+    # --- finding things
+    def refresh_window(self):
+        win = roblox_window()
+        if win is None:
+            return False
+        if self.win is None or any(abs(a - b) > 1 for a, b in zip(win, self.win)):
+            self.win = win
+            rel = self.cfg.get("reel_proved") or self.cfg.get("reel_rel")
+            if rel and (abs(rel[3] - win[2]) >= 1 or abs(rel[4] - win[3]) >= 1):
+                rel = self.cfg.get("reel_rel")      # the window has another size now
+            if rel and abs(rel[3] - win[2]) < 1 and abs(rel[4] - win[3]) < 1:
+                x, y = win[0], win[1]
+                self.geom = (x + rel[0], x + rel[1], y + rel[2])
+            else:
+                self.geom = None
+        return True
+
+    def try_locate(self):
+        x, y, w, h = self.win
+        shot, scale = self.scr.grab(x, y, w, h)
+        found = locate_reel(shot.rgb, shot.size.width, shot.size.height, scale,
+                            self.cfg["bar_min_bright"])
+        if not found:
+            self.pending = None
+            return False
+        lft, rgt, yy = found
+        geom = (x + lft / scale, x + rgt / scale, y + yy / scale)
+        # The reel slides in from below; only accept a position seen twice in a row.
+        prev, self.pending = self.pending, geom
+        if prev is None or any(abs(a - b) > 3 for a, b in zip(prev, geom)):
+            return False
+        self.pending = None
+        self.geom = geom
+        self.cfg["reel_rel"] = [lft / scale, rgt / scale, yy / scale, w, h]
+        save_config(self.cfg)
+        print("   found the reel bar at x %.0f-%.0f, y %.0f" % self.geom, flush=True)
+        return True
+
+    def read_reel(self):
+        left, right, y = self.geom
+        tw = right - left
+        ro = max(2.0, ROW_OFF * tw)
+        po = PROG_OFF * tw
+        top = y - ro - 1
+        hgt = po + ro + 4
+        shot, scale = self.scr.grab(left, top, tw, hgt)
+        rows = [int(round((y - ro - top) * scale)), int(round((y - top) * scale)),
+                int(round((y + ro - top) * scale))]
+        prog = int(round((y + po - top) * scale))
+        h = shot.size.height
+        rows = [min(max(0, r), h - 1) for r in rows]
+        rd = None
+        if self.style != "red":
+            rd = analyze_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog,
+                               self.cfg["bar_min_bright"], tw)
+            if rd.bar is not None and rd.fish is not None:
+                self.style = "white"
+        if self.style != "white":
+            red = red_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
+            if red is not None and red.bar is not None and red.fish is not None:
+                self.style = "red"                  # a reel starts with the fish inside the bar
+            if self.style == "red":
+                return red or Reading(None, None, None)
+        return rd
+
+    def shake_visible(self):
+        """True if a selected Shake button is on screen (checks the last spot first)."""
+        x, y, w, h = self.win
+        shot, scale = self.scr.grab(x, y, w, h)
+        rgb, sw, sh = shot.rgb, shot.size.width, shot.size.height
+        if self.shake_spot and shake_still_there(rgb, sw, sh, *self.shake_spot):
+            return True
+        found = find_shake(rgb, sw, sh, scale)
+        self.shake_spot = found
+        return found is not None
+
+    # --- fishing phases
+    def cast(self):
+        faulthandler.dump_traceback_later(150)
+        x, y, w, h = self.win
+        self.mouse.position = (x + w * 0.5, y + h * 0.35)
+        time.sleep(0.05)
+        self.mouse.move(1, 0)  # Roblox likes a real move before a click
+        time.sleep(0.05)
+        self.hold(True)
+        end = time.time() + self.cfg["cast_hold_seconds"]
+        while time.time() < end:
+            r = self.interrupted()
+            if r:
+                self.hold(False)
+                return r
+            time.sleep(0.02)
+        self.hold(False)
+        return None
+
+    def bite_limit(self):
+        """How long to wait for a bite. After a few bites, a cast that takes far longer than
+        any of them has failed, so recast instead of waiting it out."""
+        full = self.cfg["bite_timeout_seconds"]
+        if len(self.bites) < 5:
+            return full
+        return min(full, max(8.0, 2.5 * max(self.bites[-20:])))
+
+    def wait_for_reel(self):
+        c = self.cfg
+        start = time.time()
+        deadline = start + self.bite_limit()
+        next_shake = next_locate = 0.0
+        seen = 0
+        self.shakes = 0
+        self.cast_time = start
+        shake_seen = toggled = False
+        while time.time() < deadline:
+            r = self.interrupted()
+            if r:
+                return r
+            now = time.time()
+            if self.geom is None:
+                if now >= next_locate:
+                    next_locate = now + 0.4
+                    if self.try_locate():
+                        return "reel"
+            else:
+                rd = self.read_reel()
+                if rd.bar is not None and rd.fish is not None:
+                    seen += 1
+                    if seen >= 2:   # two frames in a row, so scenery doesn't fool us
+                        return "reel"
+                else:
+                    seen = 0
+            if c["shake_mode"] == "auto" and now >= next_shake and now - start > 1.0:
+                next_shake = now + c["shake_interval_seconds"]
+                if self.shake_visible():
+                    self.shakes += 1
+                    shake_seen = True
+                    self.nav_unconfirmed = 0
+                    self.nav_confirmed = True     # navigation is on; never toggle it again
+                    self.tap("enter")
+                elif (not shake_seen and not toggled and not self.nav_confirmed
+                      and self.nav_unconfirmed < 2
+                      and now - start > c["shake_toggle_after_seconds"]):
+                    # No reel yet and no selected Shake button: Roblox UI navigation is
+                    # probably off, so the button is somewhere random. Toggle it.
+                    self.tap("\\")
+                    self.nav_on = not self.nav_on
+                    self.nav_unconfirmed += 1
+                    toggled = True
+                    print("   turned Roblox UI navigation %s for shaking"
+                          % ("on" if self.nav_on else "off"), flush=True)
+            time.sleep(0.01)
+        return "timeout"
+
+    def reel(self):
+        """Play the reel minigame. Returns (result, stats)."""
+        c = self.cfg
+        left, right = self.geom[0], self.geom[1]
+        ctl = AdaptiveController(left, right, c["horizon_seconds"])
+        if self.learned:                  # same rod as last reel: start from what we learned
+            ctl.remember(self.learned)
+        start = last_seen = time.time()
+        self.trace = [] if c.get("_trace") else None
+        frames = inside = tracked = 0
+        progress_hist = []
+        fish_v = bar_v = 0.0
+        prev = last_fish = None
+        bar_w = None                      # width of the bar while it was bright
+        while True:
+            r = self.interrupted()
+            if r:
+                self.hold(False)
+                return r, None
+            t0 = time.time()
+            rd = self.read_reel()
+            now = time.time()
+            frames += 1
+            if rd.bar is not None:
+                bar_w = rd.bar[1] - rd.bar[0]
+            elif rd.dim is not None and bar_w and abs(rd.dim[1] - rd.dim[0] - bar_w) <= 0.15 * bar_w:
+                rd.bar = rd.dim           # same bar, just dimmed: the fish is outside it
+            if rd.bar is None:
+                gone = now - last_seen
+                full = bool(progress_hist) and progress_hist[-1][1] >= 0.97   # plainly a catch
+                if gone > (0.35 if full else c["reel_lost_seconds"]):
+                    self.hold(False)
+                    # A real reel ends with the progress bar full (caught) or empty (lost).
+                    # Part-full means we probably just lost sight of the bar, so keep
+                    # looking, otherwise one fish gets counted as several.
+                    recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
+                    unsure = bool(recent) and max(recent) < 0.85 and min(recent) > 0.08
+                    if unsure and gone <= c["reel_unsure_seconds"]:
+                        continue
+                    if ctl.samples >= 20:
+                        self.learned = ctl.accel
+                    recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
+                    final = max(recent) if recent else 0.0
+                    return ("caught" if final >= c["catch_progress"] else "lost"), {
+                        "seconds": last_seen - start,
+                        "fps": frames / max(0.01, now - start),
+                        "inside": inside / max(1, tracked),
+                        "progress": final,
+                        "a_hold": ctl.a_hold / ctl.span, "a_rel": ctl.a_rel / ctl.span}
+                continue
+            last_seen = now
+            if self.trace is not None:
+                self.trace.append([round(t0 - start, 4), round(now - start, 4), rd.fish, rd.bar[0], rd.bar[1],
+                                   rd.progress, int(self.holding), int(rd.bar is rd.dim)])
+            if rd.progress is not None:
+                progress_hist.append((now, rd.progress))
+                if len(progress_hist) > 60:
+                    del progress_hist[:20]
+            if rd.fish is None:
+                if last_fish is None:
+                    continue
+                rd.fish = last_fish       # marker hidden for a frame: it can't have gone far
+            last_fish = rd.fish
+            tracked += 1
+            if rd.bar[0] <= rd.fish <= rd.bar[1]:
+                inside += 1
+            if c["controller"] == "simple":
+                center = (rd.bar[0] + rd.bar[1]) / 2.0
+                if prev is not None and now - prev[0] > 0:
+                    dt = now - prev[0]
+                    fish_v = 0.6 * fish_v + 0.4 * (rd.fish - prev[1]) / dt
+                    bar_v = 0.6 * bar_v + 0.4 * (center - prev[2]) / dt
+                prev = (now, rd.fish, center)
+                want = decide_hold(rd.fish, rd.bar, fish_v, bar_v, left, right,
+                                   c["lookahead_seconds"], c["deadzone_px"])
+            else:
+                want = ctl.update(t0, rd.fish, rd.bar, now=time.time())
+            self.hold(want)
+
+    # --- logging
+    def log_catch(self, result, stats):
+        new = not os.path.exists(LOG_PATH)
+        try:
+            with open(LOG_PATH, "a", newline="") as f:
+                wr = csv.writer(f)
+                if new:
+                    wr.writerow(["time", "rod", "result", "seconds", "fish_inside_bar_pct",
+                                 "fps", "final_progress_pct", "time_of_day", "weather", "event"])
+                wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), self.cfg.get("rod_name", ""),
+                             result, "%.1f" % stats["seconds"], "%.0f" % (100 * stats["inside"]),
+                             "%.0f" % stats["fps"], "%.0f" % (100 * stats["progress"]),
+                             self.sky["time"] or "", self.sky["weather"] or "", self.sky["event"] or ""])
+        except OSError:
+            pass
+
+    # --- menu actions
+    def run(self, countdown=5):
+        c, k = self.cfg, self.keys
+        self.style = None                           # look of this rod's reel: "white" or "red"
+        k.reset()
+        if not self.refresh_window():
+            say(c, "I can't find the Roblox window. Open Roblox and join Fisch first.")
+            return
+        goal = int(c.get("goal") or 0)
+        say(c, "Starting in %d seconds. Click on Roblox, stand at water, and equip your rod. "
+               "Press %s to pause, %s to stop.%s"
+               % (countdown, key_label(c["hotkey_pause"]), key_label(c["hotkey_stop"]),
+                  (" I'll stop after %d catches." % goal) if goal else ""))
+        for _ in range(countdown * 10):
+            if k.stop.is_set():
+                say(c, "Stopped.")
+                return
+            time.sleep(0.1)
+
+        if c.get("_focus"):
+            focus_roblox()
+            standard_window()
+            self.refresh_window()
+        awake = keep_awake()
+        self.caught = self.lost = 0
+        try:
+            self._fish(goal)
+        except KeyboardInterrupt:         # Ctrl-C in Terminal
+            self.halted = True
+        finally:
+            self.hold(False)
+            if self.nav_on and roblox_in_front():
+                self.tap("\\")            # put Roblox UI navigation back the way it was
+                self.nav_on = self.nav_confirmed = False
+            if awake:
+                awake.terminate()
+        caught, lost = self.caught, self.lost
+        total = caught + lost
+        say(c, "Stopped. Caught %d, lost %d%s." % (
+            caught, lost, (", %.0f percent" % (100.0 * caught / total)) if total else ""))
+
+    def _fish(self, goal):
+        c, k = self.cfg, self.keys
+        timeouts = closes = 0
+        background_said = False
+        say(c, "Fishing.")
+        while True:
+            r = self.interrupted()
+            if r == "stop":
+                break
+            if r == "pause":
+                time.sleep(0.1)
+                continue
+            if r == "background":
+                if not background_said:
+                    say(c, "Roblox isn't in front, so I've paused. Click on Roblox to continue.")
+                    background_said = True
+                time.sleep(0.3)
+                continue
+            if background_said:
+                say(c, "Roblox is back. Continuing.")
+                background_said = False
+                time.sleep(1.0)
+            if not self.refresh_window():
+                say(c, "The Roblox window is gone. Stopping.")
+                break
+            if closes < 2 and self.inventory_open():  # left open by an interruption
+                closes += 1
+                self._click(CLOSE_BTN)
+                time.sleep(0.8)
+                continue
+            closes = 0
+            if self.read_sky():
+                self.tend_sky()
+                if self.interrupted():
+                    continue
+            self.hold_rod()
+            if self.cast():
+                continue
+            r = self.wait_for_reel()
+            if r == "timeout":
+                timeouts += 1
+                if self.rejoined():           # the game had disconnected
+                    timeouts = 0
+                    was, self.win, self.bites = self.win, None, []
+                    if not self.refresh_window():
+                        self.win = was
+                    continue
+                print("   no bite, recasting (%d in a row)" % timeouts, flush=True)
+                if timeouts > 1:
+                    self.bites = []           # slower water or weather now: learn it again
+                elif self.after_catch and self.wait < 2.0:
+                    self.wait += 0.4          # cast too soon after the catch
+                    print("   waiting %.1fs after catches from now on" % self.wait, flush=True)
+                self.after_catch = False
+                if timeouts == 2:
+                    say(c, "No bites for a while. Check that your rod is equipped and you are facing water.")
+                    known = c.get("reel_proved")
+                    if not known or abs(known[3] - self.win[2]) >= 1 or abs(known[4] - self.win[3]) >= 1:
+                        self.geom = None  # look for the reel again, in case it moved
+                if timeouts >= max(3, int(c["give_up_after_no_bites"])):
+                    say(c, "Still no bites after %d casts, so something is wrong. Stopping." % timeouts)
+                    break
+                continue
+            if r != "reel":
+                continue
+            timeouts = 0
+            self.after_catch = False
+            self.bites.append(time.time() - self.cast_time)
+            print("   bite after %.1fs (shook %d times)" % (time.time() - self.cast_time, self.shakes),
+                  flush=True)
+            r, stats = self.reel()
+            if r == "caught" and self.geom:
+                x, y, w, h = self.win
+                spot = [self.geom[0] - x, self.geom[1] - x, self.geom[2] - y, w, h]
+                if stats["inside"] > 0.5 and spot != c.get("reel_proved"):
+                    c["reel_proved"] = spot
+                    save_config(c)
+            if r not in ("caught", "lost"):
+                continue
+            if stats["seconds"] < 1.0:        # a leftover glimpse of the last reel, not a fish
+                continue
+            if r == "caught":
+                self.caught += 1
+            else:
+                self.lost += 1
+            self.log_catch(r, stats)
+            if self.trace:
+                with open(c["_trace"], "a") as f:
+                    f.write(json.dumps({"rod": c.get("rod_name", ""), "result": r, "left": self.geom[0],
+                                        "right": self.geom[1], "frames": self.trace}) + "\n")
+            print("   %s: %.1fs, fish inside bar %.0f%%, %.0f fps, progress %.0f%%, "
+                  "learned accel hold %.1f / release %.1f  [caught %d, lost %d]"
+                  % (r.upper(), stats["seconds"], 100 * stats["inside"], stats["fps"],
+                     100 * stats["progress"], stats["a_hold"], stats["a_rel"], self.caught, self.lost),
+                  flush=True)
+            if c["announce_each_catch"]:
+                say(c, ("Caught %d." % self.caught) if r == "caught" else "Lost one.")
+            if goal and self.caught >= goal:
+                say(c, "Goal reached: %d catches." % self.caught)
+                break
+            if goal and not self.caught and self.lost >= 15:       # no use going on like this
+                say(c, "Lost %d in a row without a catch. Stopping this round." % self.lost)
+                break
+            self.after_catch = True
+            time.sleep(self.wait)
+
+    def rejoined(self):
+        """Hook for fisch_night.py, which can get back into the game after a disconnect."""
+        return False
+
+    # --- weather, day/night and totems
+    def read_sky(self, seconds=2.5):
+        """Update self.sky from the icons above "Max Level". False if they stay hidden."""
+        x, y, w, h = self.win
+        k = h / fisch_sky.REF_H                     # the HUD grows with the window height
+        sx, sy, sw, sh = fisch_sky.STRIP
+        left, top = x + w - (fisch_sky.REF_W - sx) * k, y + h - (fisch_sky.REF_H - sy) * k
+        end = time.time() + seconds
+        while True:
+            shot, scale = self.scr.grab(left, top, sw * k, sh * k)
+            rgb, iw, ih = shot.rgb, shot.size.width, shot.size.height
+
+            def px(rx, ry):
+                ix = min(iw - 1, max(0, int((rx - sx + 0.5) * k * scale)))
+                iy = min(ih - 1, max(0, int((ry - sy + 0.5) * k * scale)))
+                return _px(rgb, iw, ix, iy)
+
+            sky, raw = fisch_sky.read(px, self.icons)
+            if sky["time"] is not None:
+                if raw and fisch_sky.remember_unknown(raw):
+                    print("   new sky icon saved to sky_unknown.json", flush=True)
+                if sky != self.sky:
+                    print("   sky: %s, %s%s" % (sky["time"], sky["weather"] or "clear",
+                                                ", " + sky["event"] if sky["event"] else ""), flush=True)
+                self.sky = sky
+                return True
+            if time.time() >= end or self.interrupted():
+                return False
+            time.sleep(0.2)
+
+    def inventory_open(self):
+        """True if the red X button of the inventory is showing."""
+        x, y, w, h = self.win
+        shot, _ = self.scr.grab(x + w * (CLOSE_BTN[0] - 0.02), y + h * (CLOSE_BTN[1] - 0.025),
+                                w * 0.04, h * 0.05)
+        rgb, n = shot.rgb, shot.size.width * shot.size.height
+        red = sum(1 for i in range(0, 3 * n, 3)
+                  if rgb[i] - max(rgb[i + 1], rgb[i + 2]) > 40)
+        return 0.03 * n <= red <= 0.35 * n          # a thin outline and an X, not a red sky
+
+    def _slot_filled(self, spot):
+        """Is there an item box at this inventory spot? (an empty panel is flat and dark)"""
+        x, y, w, h = self.win
+        shot, _ = self.scr.grab(x + w * (spot[0] - 0.03), y + h * (spot[1] - 0.045), w * 0.06, h * 0.09)
+        rgb, n = shot.rgb, shot.size.width * shot.size.height
+        return sum(1 for i in range(0, 3 * n, 3) if max(rgb[i:i + 3]) > 150) >= 0.02 * n
+
+    def _search(self, name, hold):
+        """Replace the inventory's search text. Returns whether the first and the second
+        item box are filled (exactly one kind of item should be left)."""
+        self._click(SEARCH_END)                     # cursor after the old search text
+        time.sleep(0.3)
+        for _ in range(3):                          # the click can land before the last letters
+            self.tap(124, 0.05)                     # right arrow
+        for key in ["delete"] * 40 + ["space" if ch == " " else ch for ch in name.lower()]:
+            if self.interrupted():
+                break
+            self.tap(key, 0.05 if key == "delete" else hold)
+        time.sleep(1.2)
+        return self._slot_filled(FIRST_ITEM), self._slot_filled(SECOND_ITEM)
+
+    def use_item(self, name):
+        """Find an item in the inventory by name, use it once, then hold the rod again.
+        Never types unless the inventory is really open, because letters walk the character."""
+        ok = False
+        if not self.inventory_open():
+            self.tap("g")
+            time.sleep(1.0)
+        if self.inventory_open() and not self.interrupted():
+            # Letters typed too fast get dropped when the game runs slowly.
+            for hold in (0.05, 0.11):
+                first, second = self._search(name, hold)
+                if self.interrupted() or first:
+                    break
+            if self.interrupted():
+                pass
+            elif not first or second:
+                print("   search for %s showed %s" % (name, "several items" if first else "nothing"), flush=True)
+            else:
+                self._click(FIRST_ITEM)
+                time.sleep(0.6)
+                ok = True
+        if self.inventory_open():
+            self._click(CLOSE_BTN)
+            time.sleep(0.6)
+        if ok and not self.inventory_open() and not self.interrupted():
+            self._click(OPEN_WATER)
+            time.sleep(1.5)
+        self.hold_rod()
+        return ok
+
+    def rod_held(self, slot=1):
+        """The first hotbar slot has a white edge while the rod is in your hand.
+        The same goes for the other slots."""
+        x, y, w, h = self.win
+        fx, fy, fw, fh = ROD_SLOT
+        fx += (slot - 1) * SLOT_STEP
+        shot, _ = self.scr.grab(x + w * fx, y + h * fy, w * fw, h * fh)
+        rgb, iw, ih = shot.rgb, shot.size.width, shot.size.height
+        # The slot's border is one pixel wide: white when selected, else the same dark grey
+        # whatever is behind it. Bright sand or a selected neighbour shows up next to it.
+        for i in (iw // 2, iw // 2 + 1, iw // 2 - 1):
+            column = [min(rgb[(j * iw + i) * 3:(j * iw + i) * 3 + 3]) for j in range(ih)]
+            white = sum(v > 245 for v in column) / float(ih)
+            grey = sum(24 <= v <= 36 for v in column) / float(ih)
+            if max(white, grey) > 0.7:
+                return white > grey
+        return False
+
+    def hold_rod(self):
+        """Take the rod out if it's away. Pressing 1 also puts a held rod away, so look first."""
+        for _ in range(2):
+            if self.rod_held():
+                return True
+            if self.interrupted():
+                return False
+            self.tap("1")
+            time.sleep(1.0)
+        return self.rod_held()
+
+    def tend_sky(self):
+        """Use a totem if the sky isn't what "keep_sky" asks for."""
+        want = self.cfg.get("keep_sky")
+        if not want or self.totem_tries >= 3 or time.time() - self.last_totem < 30:
+            return
+        sky = self.sky
+        if sky["time"] not in ("day", "night"):
+            return
+        if sky["time"] == "day":
+            self.aurora_on = False
+        elif sky["event"] == "aurora":
+            self.aurora_on = True
+        if sky["event" if want == "aurora" else "time"] == want or (want == "aurora" and self.aurora_on):
+            self.totem_tries = 0                    # an aurora lasts all night, even if its icon
+            return                                  # can't be made out against the background
+        totem = "aurora totem" if want == "aurora" and sky["time"] == "night" else "sundial totem"
+        before = dict(sky)
+        self.last_totem = time.time()
+        used = self.use_item(totem)
+        if not used and self.interrupted():         # stopped halfway: not the totem's fault
+            self.last_totem = 0.0
+            return
+        print("   %s %s" % ("used one" if used else "could not use one", totem), flush=True)
+        end = time.time() + (25 if used else 0)
+        while time.time() < end and not self.interrupted():
+            self.read_sky(1.0)
+            if (self.sky["time"], self.sky["event"]) != (before["time"], before["event"]):
+                self.totem_tries, self.last_totem = 0, 0.0
+                self.aurora_on = totem == "aurora totem" and self.sky["time"] == "night"
+                return
+            time.sleep(0.5)
+        self.totem_tries += 1
+        if self.totem_tries >= 3:
+            say(self.cfg, "The totems aren't working, so I'll fish without them.")
+
+    def _dialog_open(self):
+        x, y, w, h = self.win
+        shot, _ = self.scr.grab(x + w * (CONFIRM_BTN[0] - CONFIRM_HALF[0]),
+                                y + h * (CONFIRM_BTN[1] - CONFIRM_HALF[1]),
+                                2 * w * CONFIRM_HALF[0], 2 * h * CONFIRM_HALF[1])
+        return confirm_visible(shot.rgb, shot.size.width, shot.size.height)
+
+    def _click(self, spot):
+        """Click a spot in the game, but never when another app is in front."""
+        if not self.gate():
+            return
+        x, y, w, h = self.win
+        self.mouse.position = (x + w * spot[0], y + h * spot[1])
+        time.sleep(0.04)
+        self.mouse.move(1, 0)
+        time.sleep(0.04)
+        self.hold(True)
+        time.sleep(self.click_time)
+        self.hold(False)
+
+    def _wait_dialog(self, want, seconds):
+        end = time.time() + seconds
+        while time.time() < end:
+            if self._dialog_open() == want:
+                return True
+            time.sleep(0.04)
+        return False
+
+    def appraise(self, countdown=5):
+        """Appraise the fish you are holding again and again, with the inventory open."""
+        c, k = self.cfg, self.keys
+        k.reset()
+        goal = int(c.get("goal") or 0)
+        if goal <= 0:
+            say(c, "Say how many appraisals to do, for example --goal 50.")
+            return
+        if not self.refresh_window():
+            say(c, "I can't find the Roblox window.")
+            return
+        say(c, "Appraising %d times in %d seconds. Hold the fish and leave the inventory open. "
+               "%s stops it." % (goal, countdown, key_label(c["hotkey_stop"])))
+        for _ in range(countdown * 10):
+            if k.stop.is_set():
+                say(c, "Stopped.")
+                return
+            time.sleep(0.1)
+        done = misses = 0
+        while done < goal:
+            r = self.interrupted()
+            if r == "stop":
+                break
+            if r:
+                time.sleep(0.2)
+                continue
+            if not self.refresh_window():
+                say(c, "The Roblox window is gone. Stopping.")
+                break
+            if not self._dialog_open():
+                self._click(APPRAISE_BTN)
+                if not self._wait_dialog(True, 1.5):
+                    misses += 1
+                    if misses >= 4:
+                        say(c, "The appraise window isn't opening. Stopping.")
+                        break
+                    continue
+            if self.interrupted():
+                continue
+            time.sleep(0.08)
+            self._click(CONFIRM_BTN)
+            if not self._wait_dialog(False, 2.0):
+                misses += 1
+                if misses >= 4:
+                    say(c, "The appraisal isn't going through. Stopping.")
+                    break
+                continue
+            misses = 0
+            done += 1
+            if done % 10 == 0 or done == goal:
+                print("   appraised %d of %d" % (done, goal), flush=True)
+            time.sleep(0.35)
+        say(c, "Stopped after %d appraisals." % done)
+
+    def test(self):
+        c, k = self.cfg, self.keys
+        k.reset()
+        if not self.refresh_window():
+            say(c, "I can't find the Roblox window.")
+            return
+        say(c, "Test mode. Hook a fish and watch the line below. F is the fish, equals signs are "
+               "your bar. Nothing is clicked. Press %s to stop." % key_label(c["hotkey_stop"]))
+        while not k.stop.is_set():
+            self.refresh_window()
+            if self.geom is None:
+                line = "looking for the reel bar..." + " " * 30
+                if self.try_locate():
+                    continue
+            else:
+                rd = self.read_reel()
+                if rd.bar is None:
+                    line = "reel bar not visible" + " " * 40
+                else:
+                    line = "%s fish:%s progress:%3.0f%%" % (
+                        render_strip(rd.fish, rd.bar, self.geom[0], self.geom[1]),
+                        "yes" if rd.fish is not None else "NO ",
+                        100 * (rd.progress or 0))
+            if self.shake_visible():
+                line += "  SHAKE"
+            print("\r" + line, end="", flush=True)
+            time.sleep(0.1)
+        print()
+        k.reset()
+        say(c, "Test finished.")
+
+
+def render_strip(fish, bar, left, right, width=50):
+    span = max(1.0, right - left)
+    cells = ["."] * width
+
+    def idx(x):
+        return min(width - 1, max(0, int((x - left) / span * width)))
+
+    if bar:
+        for i in range(idx(bar[0]), idx(bar[1]) + 1):
+            cells[i] = "="
+    if fish is not None:
+        cells[idx(fish)] = "F"
+    return "[" + "".join(cells) + "]"
+
+
+# --------------------------------------------------------------------------- permissions
+
+def missing_permissions():
+    """
+    macOS fails SILENTLY without these: screenshots show only the wallpaper and
+    clicks are dropped. So check up front. Returns a list of missing permission names.
+    """
+    missing = []
+    try:
+        if hasattr(Quartz, "CGPreflightScreenCaptureAccess") and not Quartz.CGPreflightScreenCaptureAccess():
+            missing.append("Screen Recording")
+            Quartz.CGRequestScreenCaptureAccess()  # makes Terminal appear in the list
+        if hasattr(Quartz, "CGPreflightListenEventAccess") and not Quartz.CGPreflightListenEventAccess():
+            missing.append("Input Monitoring")
+            Quartz.CGRequestListenEventAccess()
+    except Exception:
+        pass
+    try:
+        import ApplicationServices
+        if not ApplicationServices.AXIsProcessTrusted():
+            missing.append("Accessibility")
+    except Exception:
+        pass
+    return missing
+
+
+# --------------------------------------------------------------------------- menu
+
+def parse_args(argv, cfg):
+    action, countdown = None, 5
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--goal", "-g") and i + 1 < len(argv):
+            cfg["goal"] = int(argv[i + 1]); i += 1
+        elif a in ("--rod", "-r") and i + 1 < len(argv):
+            cfg["rod_name"] = argv[i + 1]; i += 1
+        elif a == "--countdown" and i + 1 < len(argv):
+            countdown = int(argv[i + 1]); i += 1
+        elif a == "--keep" and i + 1 < len(argv):
+            cfg["keep_sky"] = argv[i + 1].lower(); i += 1
+        elif a == "--set" and i + 1 < len(argv):       # any setting, e.g. --set cast_hold_seconds=1
+            name, _, value = argv[i + 1].partition("="); i += 1
+            if name in DEFAULTS and isinstance(DEFAULTS[name], (int, float)):
+                cfg[name] = float(value)
+            else:
+                print("Unknown setting %r" % name)
+        elif a == "--trace" and i + 1 < len(argv):
+            cfg["_trace"] = argv[i + 1]; i += 1   # record every reel, for tuning
+        elif a == "--focus":
+            cfg["_focus"] = True
+        elif a == "--quiet":
+            cfg["speak"] = False
+        elif action is None:
+            action = a.lower()
+        i += 1
+    return action, countdown
+
+
+def main(argv):
+    if _IMPORT_ERROR is not None:
+        print("Missing libraries (%s). Install them with:\n\n"
+              "    python3 -m pip install --user --upgrade pip\n"
+              "    python3 -m pip install --user mss pynput\n" % _IMPORT_ERROR)
+        sys.exit(1)
+    cfg = load_config()
+    action, countdown = parse_args(argv, cfg)
+    missing = missing_permissions()
+    if missing:
+        say(cfg, "The macro needs permission for: %s. Open System Settings, Privacy and Security, "
+                 "turn on the app you started this from, usually Terminal, under each of those, "
+                 "then quit and reopen it." % ", ".join(missing))
+        sys.exit(1)
+    macro = Macro(cfg)
+
+    if action == "run":
+        macro.run(countdown=countdown)
+        return
+    if action == "appraise":
+        macro.appraise(countdown=countdown)
+        return
+    if action == "test":
+        macro.test()
+        return
+    if action is not None:
+        print("Unknown option %r. Use run, appraise or test." % action)
+        return
+
+    say(cfg, "Fisch macro ready.")
+    while True:
+        cfg = macro.cfg
+        print("\n========== FISCH MACRO ==========")
+        print("  1  Start fishing")
+        print("  2  Start fishing until a goal (for masteries)")
+        print("  3  Test detection (no clicking)")
+        print("  4  Voice: %s" % ("ON" if cfg["speak"] else "OFF"))
+        print("  5  Shaking: %s" % cfg["shake_mode"])
+        print("  q  Quit")
+        try:
+            choice = input("Type a number and press Return: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            choice = "q"
+        if choice == "1":
+            cfg["goal"] = 0
+            macro.run()
+        elif choice == "2":
+            try:
+                cfg["goal"] = int(input("How many catches? ").strip())
+                cfg["rod_name"] = input("Rod name for the log (optional): ").strip()
+            except (ValueError, EOFError):
+                print("Please type a number.")
+                continue
+            macro.run()
+        elif choice == "3":
+            macro.test()
+        elif choice == "4":
+            cfg["speak"] = not cfg["speak"]
+            save_config(cfg)
+            say(cfg, "Voice on.")
+        elif choice == "5":
+            cfg["shake_mode"] = "off" if cfg["shake_mode"] == "auto" else "auto"
+            save_config(cfg)
+            say(cfg, "Shaking is now %s." % cfg["shake_mode"])
+        elif choice == "q":
+            macro.hold(False)
+            say(cfg, "Goodbye.")
+            time.sleep(1)
+            return
+        else:
+            print("Please type 1, 2, 3, 4, 5 or q.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except KeyboardInterrupt:
+        print("\nStopped.")

@@ -1,0 +1,41 @@
+{
+  "speak": false,
+  "voice_rate": 190,
+  "announce_each_catch": true,
+  "hotkey_capture": "f6",
+  "hotkey_pause": "f8",
+  "hotkey_stop": "f10",
+  "return_after_idle": 180,
+  "cast_hold_seconds": 0.2,
+  "bite_timeout_seconds": 40,
+  "after_catch_wait_seconds": 0.5,
+  "give_up_after_no_bites": 12,
+  "shake_mode": "auto",
+  "shake_toggle_after_seconds": 3.5,
+  "shake_interval_seconds": 0.15,
+  "bar_min_bright": 236,
+  "controller": "adaptive",
+  "horizon_seconds": 0.35,
+  "lookahead_seconds": 0.15,
+  "deadzone_px": 8,
+  "reel_lost_seconds": 0.7,
+  "reel_unsure_seconds": 2.5,
+  "catch_progress": 0.5,
+  "goal": 40,
+  "keep_sky": "",
+  "rod_name": "Tryhard Rod",
+  "reel_rel": [
+    299.0,
+    701.0,
+    565.0,
+    1000.0,
+    665.0
+  ],
+  "reel_proved": [
+    299.0,
+    701.0,
+    565.0,
+    1000.0,
+    665.0
+  ]
+}

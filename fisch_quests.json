@@ -1,0 +1,466 @@
+[
+ {
+  "rod": "Tryhard Rod",
+  "quest": "THE TRUE TRYHARD!",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "night",
+  "find": "tryhard",
+  "book": "true tryhard"
+ },
+ {
+  "rod": "Heaven's Rod",
+  "quest": "Heavenly Rarities",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "heaven"
+ },
+ {
+  "rod": "Heaven's Rod",
+  "quest": "Divine Offering",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown"
+  ],
+  "sky": "aurora",
+  "find": "heaven"
+ },
+ {
+  "rod": "The Boom Ball",
+  "quest": "What are you doing?",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "boom ball",
+  "book": "boom ball"
+ },
+ {
+  "rod": "Tempest Rod",
+  "quest": "Steadfast Tempest",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality",
+   "Storming"
+  ],
+  "sky": "",
+  "find": "tempest rod",
+  "book": "steadfast"
+ },
+ {
+  "rod": "Tempest Rod",
+  "quest": "Electrifying Tempest",
+  "enchant": [
+   "Storming",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown"
+  ],
+  "sky": "",
+  "find": "tempest rod",
+  "book": "electrifying"
+ },
+ {
+  "rod": "No-Life Rod",
+  "quest": "Lifeless Perfection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "no-life",
+  "book": "lifeless"
+ },
+ {
+  "rod": "No-Life Rod",
+  "quest": "Endless Grind",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "aurora",
+  "find": "no-life",
+  "book": "endless grind"
+ },
+ {
+  "rod": "Evil Pitchfork",
+  "quest": "Unholy Perfection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "evil pitch",
+  "book": "unholy"
+ },
+ {
+  "rod": "Trident Rod",
+  "quest": "Spear The Elusive",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "trident",
+  "book": "elusive"
+ },
+ {
+  "rod": "Spiritbinder",
+  "quest": "Secrets of the Spirits",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "spiritbinder",
+  "book": "secrets of the"
+ },
+ {
+  "rod": "Spiritbinder",
+  "quest": "Bulk Spirits",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "aurora",
+  "find": "spiritbinder",
+  "book": "bulk"
+ },
+ {
+  "rod": "Random Rod",
+  "quest": "Please Stat Pity",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "random",
+  "book": "stat pity"
+ },
+ {
+  "rod": "Destiny Rod",
+  "quest": "Sparkling Perfection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might",
+   "Glimmering Crown",
+   "Blessed",
+   "Glittered"
+  ],
+  "sky": "aurora",
+  "find": "destiny",
+  "book": "sparkling perf"
+ },
+ {
+  "rod": "Destiny Rod",
+  "quest": "Shiny Offering",
+  "enchant": [
+   "Glimmering Crown",
+   "Blessed",
+   "Glittered",
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "destiny",
+  "book": "shiny off"
+ },
+ {
+  "rod": "Destiny Rod",
+  "quest": "Glistening Ascension",
+  "enchant": [
+   "Glimmering Crown",
+   "Blessed",
+   "Glittered"
+  ],
+  "sky": "aurora",
+  "find": "destiny",
+  "book": "glistening"
+ },
+ {
+  "rod": "Fabulous Rod",
+  "quest": "Style and Substance",
+  "enchant": [
+   "Glimmering Crown",
+   "Blessed",
+   "Glittered"
+  ],
+  "sky": "aurora",
+  "find": "fabulous",
+  "book": "style and"
+ },
+ {
+  "rod": "Lemonade Serenade",
+  "quest": "Lime Fusion",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "lemonade",
+  "book": "lime"
+ },
+ {
+  "rod": "Lemonade Serenade",
+  "quest": "Fruity Collection",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "lemonade",
+  "book": "fruity"
+ },
+ {
+  "rod": "Requiem",
+  "quest": "Requiem of the Husk",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "requiem",
+  "book": "of the husk"
+ },
+ {
+  "rod": "Plaguereaver",
+  "quest": "The Plague",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "plaguereaver",
+  "book": "the plague"
+ },
+ {
+  "rod": "Elder Mossripper",
+  "quest": "Roots of Corruption",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "mossripper",
+  "book": "roots of"
+ },
+ {
+  "rod": "Elder Mossripper",
+  "quest": "Shadows in the Mire",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown"
+  ],
+  "sky": "aurora",
+  "find": "mossripper",
+  "book": "shadows in"
+ },
+ {
+  "rod": "Rod Of The Zenith",
+  "quest": "Expression of Wrath",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "zenith",
+  "book": "expression"
+ },
+ {
+  "rod": "Poseidon Rod",
+  "quest": "Wrath of the Sea",
+  "enchant": [
+   "Starforged Spirit",
+   "Sea Overlord",
+   "Sea King"
+  ],
+  "sky": "aurora",
+  "find": "poseidon rod",
+  "book": "wrath of the"
+ },
+ {
+  "rod": "Poseidon Rod",
+  "quest": "Master of Tides",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "poseidon rod",
+  "book": "master of"
+ },
+ {
+  "rod": "Nico's Yarncaster",
+  "quest": "mrrp",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "yarncaster",
+  "book": "mrrp"
+ },
+ {
+  "rod": "Ruinous Oath",
+  "quest": "True Mastery",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "ruinous oath",
+  "book": "true mastery"
+ },
+ {
+  "rod": "Seraphic Rod",
+  "quest": "Pure Blessings",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "seraphic",
+  "book": "pure bless"
+ },
+ {
+  "rod": "Duskwire",
+  "quest": "Pure Chaos",
+  "enchant": [
+   "Immortal Might",
+   "Immortal",
+   "Divine",
+   "Breezed",
+   "Storming"
+  ],
+  "sky": "aurora",
+  "find": "duskwire",
+  "book": "pure chaos"
+ },
+ {
+  "rod": "Depthseeker Rod",
+  "quest": "Deepest Depths",
+  "enchant": [
+   "Noir",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown"
+  ],
+  "sky": "",
+  "find": "depthseeker",
+  "book": "deepest"
+ }
+]

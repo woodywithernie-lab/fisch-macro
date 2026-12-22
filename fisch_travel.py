@@ -1,0 +1,899 @@
+#!/usr/bin/env python3
+"""
+Travel helper for the Fisch macro. Reads the game's own text (GPS line, menus) with the
+Mac's built-in text recognition, so it can move the character without anybody steering.
+
+  python fisch_travel.py where                 print the GPS position
+  python fisch_travel.py sunstone              Mystic Mirror (goes to wherever it is set)
+  python fisch_travel.py home                  the same, then faces the water with the rod out
+  python fisch_travel.py moosewood             Magic Mirror
+  python fisch_travel.py whistle "Atlantis" "Zeus"   Traveler's Whistle: tab, place
+  python fisch_travel.py boat                  spawn the boat and sit in it
+  python fisch_travel.py goto "grand reef"     drive there (a name below, or X Z numbers)
+  python fisch_travel.py read                  print all text on the game screen
+Add --focus to bring Roblox to the front first. F10 or Ctrl-C stops it.
+"""
+import heapq
+import json
+import math
+import os
+import re
+import sys
+import time
+
+import objc
+import Quartz
+
+import fisch_macro as fm
+
+_ns = {}
+objc.loadBundle("Vision", _ns, bundle_path="/System/Library/Frameworks/Vision.framework")
+
+BOAT = "Dutchman"
+HOME_SPOT, HOME_EXIT = (-922, -1330), (-1456, -1604)
+SWIM_BELOW = 126                           # height of the sea, roughly
+RAILING = (-913.5, -1100.5)                # where it stands to fish
+HOME_FACING = 168                          # looks over the railing at the water
+HOME_TRAIL = [(-955, -1040), (-938, -1078), (-918, -1117)]     # Merlin -> harbour deck (seen)
+BUFFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buffs.json")
+BUFF_HOURS = 6.5                           # they last 8 hours
+COMPASS = {"N": 0, "NW": 45, "W": 90, "SW": 135, "S": 180, "SE": 225, "E": 270, "NE": 315}
+WHISTLE_KEY, MYSTIC_KEY = "6", "8"
+KEY = {"left": 123, "right": 124, "a": 0, "s": 1, "d": 2, "g": 5, "w": 13, "e": 14, "i": 34, "o": 31, "1": 18, "6": 22, "8": 28, "space": 49}
+GPS_BAND = (0.36, 0.830, 0.28, 0.062)      # where the XYZ line is, as part of the game area
+GPS_LINE = (0.36, 0.8455, 0.28, 0.0217)    # just that line, without "Press (G) To Open"
+GPS_LOOKS = ((GPS_LINE, 2), (GPS_BAND, 1), (GPS_LINE, 3))
+
+# X, Z. From guides (droidgamers.com, stealthygaming.com), except those marked "seen".
+PLACES = {
+    "sunstone": (-933, -1111), "sunstone spot": (-922, -1286),   # spot: seen
+    "grand reef": (-3575, 524), "moosewood": (360, 264), "roslit bay": (-1462, 717),
+    "desolate deep": (-787, -3104), "tidefall": (3223, 850), "castaway cliffs": (690, -1693),
+    "lost jungle": (-2680, -2078), "mushgrove": (2444, -680), "terrapin": (-196, 1945),
+    "statue": (38, -1013), "forsaken shores": (-2485, 1562), "snowcap": (2612, 2397),
+    "ancient isle": (6000, 300), "birch cay": (1650, -2350), "earmark": (1200, 530),
+    "haddock rock": (-500, -505), "the arch": (1100, -1250), "harvester spike": (-1260, 1550),
+}
+
+
+BUMPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "travel_bumps.json")
+NOT_LAND = ("sunstone spot", "grand reef", "desolate deep", "tidefall")
+ISLAND_R, BUMP_R, STEP = 450, 200, 100
+
+
+def load_bumps():
+    try:
+        with open(BUMPS_PATH) as f:
+            return [tuple(b) for b in json.load(f)]
+    except (OSError, ValueError):
+        return []
+
+
+def route(start, goal, bumps):
+    """Corner points of a cheap way from start to goal that keeps off the known islands and
+    the spots where the boat got stuck before (A* on a coarse grid)."""
+    circles = [(x, z, ISLAND_R) for n, (x, z) in PLACES.items() if n not in NOT_LAND]
+    circles += [(b[0], b[1], BUMP_R) for b in bumps]
+    lo = [min(start[i], goal[i]) - 1800 for i in (0, 1)]
+    hi = [max(start[i], goal[i]) + 1800 for i in (0, 1)]
+    circles = [c for c in circles if lo[0] - c[2] < c[0] < hi[0] + c[2] and lo[1] - c[2] < c[1] < hi[1] + c[2]]
+    known = {}
+
+    def cost(cx, cz):
+        if (cx, cz) not in known:
+            x, z = lo[0] + cx * STEP, lo[1] + cz * STEP
+            # Never forbidden, only expensive: a harbor is inside its own island's circle.
+            known[cx, cz] = 1 + sum(6 + 14 * (1 - math.hypot(x - a, z - b) / r)
+                                    for a, b, r in circles if math.hypot(x - a, z - b) < r)
+        return known[cx, cz]
+
+    def cell(p):
+        return int(round((p[0] - lo[0]) / STEP)), int(round((p[1] - lo[1]) / STEP))
+    a, b = cell(start), cell(goal)
+    size = cell(hi)
+    best, came, todo = {a: 0.0}, {}, [(0.0, a)]
+    while todo:
+        _, c = heapq.heappop(todo)
+        if c == b:
+            break
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                n = (c[0] + dx, c[1] + dz)
+                if n == c or not (0 <= n[0] <= size[0] and 0 <= n[1] <= size[1]):
+                    continue
+                g = best[c] + math.hypot(dx, dz) * cost(*n)
+                if g < best.get(n, 1e18):
+                    best[n], came[n] = g, c
+                    heapq.heappush(todo, (g + math.hypot(n[0] - b[0], n[1] - b[1]), n))
+    cells = [b]
+    while cells[-1] != a and cells[-1] in came:
+        cells.append(came[cells[-1]])
+    cells.reverse()
+
+    def line(p, q):                                 # cost of sailing straight from p to q
+        k = max(1, int(math.hypot(q[0] - p[0], q[1] - p[1]) * 2))
+        pts = [cost(int(round(p[0] + (q[0] - p[0]) * i / k)), int(round(p[1] + (q[1] - p[1]) * i / k)))
+               for i in range(1, k + 1)]
+        return sum(pts) / len(pts) * math.hypot(q[0] - p[0], q[1] - p[1])
+    out, i = [], 0
+    while i < len(cells) - 1:
+        j = len(cells) - 1
+        while j > i + 1 and line(cells[i], cells[j]) > (best[cells[j]] - best[cells[i]]) * 1.02:
+            j -= 1
+        out.append((lo[0] + cells[j][0] * STEP, lo[1] + cells[j][1] * STEP))
+        i = j
+    return out[:-1] + [tuple(goal)]
+
+
+def parse_gps(text):
+    """(x, y, z) from the GPS line, or None. The line reads "XYZ: -920.3, 129.9, -1360.0 | 0 s/s"."""
+    t = re.sub(r"[\u2013\u2014\u2212~=_]+(?=\s?\d)", "-", text).replace("O", "0")
+    t = re.sub(r"(\d)-(\d)(?!\d)", r"\1.\2", t)                 # 1096-4 is 1096.4
+    t = re.sub(r"[|/Il1]?\s*\d+\.\d\s*[sS5]\s*/+\s*[sS5]", " ", t)      # the speed
+    t = re.sub(r"[|/]\s*\d+\.\d", " ", t)
+    n = [float(v.replace(" ", "")) for v in re.findall(r"-?\s?\d{1,6}\.\s?\d(?!\d)", t)
+         if not re.match(r"0\d", v.strip())]
+    if len(n) == 4 and n[1] == n[3]:                # a piece of the line read twice
+        n = n[:3]
+    elif len(n) == 4 and n[0] == n[2]:
+        n = n[1:]
+    return tuple(n) if len(n) == 3 and -3000 < n[1] < 3000 else None
+
+
+def bearing(dx, dz):
+    """Degrees clockwise from north (north is -Z), so D raises it and A lowers it."""
+    return math.degrees(math.atan2(dx, -dz)) % 360
+
+
+def turn_error(want, have):
+    """Shortest turn in degrees: positive means turn right."""
+    return (want - have + 180) % 360 - 180
+
+
+class Traveler(fm.Macro):
+    def __init__(self, cfg):
+        fm.Macro.__init__(self, cfg)
+        self.down = set()
+        self.far = None                             # a far-off GPS reading, waiting to be confirmed
+        self.slots = {}                             # hotbar slot -> item last seen there
+        self.known_slots = {}
+
+    # --- reading
+    def read(self, area=(0, 0, 1, 1), zoom=1, fast=False):
+        """[(text, x, y)] with x, y as parts of the game area (middle of each text)."""
+        x, y, w, h = self.win
+        # Full Retina sharpness (the fishing part uses a quicker, coarser grab).
+        img = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectMake(round(x + w * area[0]), round(y + h * area[1]), round(w * area[2]), round(h * area[3])),
+            Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageBestResolution)
+        return self.read_image(img, area, zoom, fast)
+
+    @staticmethod
+    def read_image(img, area=(0, 0, 1, 1), zoom=1, fast=False):
+        if img is None:
+            return []
+        iw, ih = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+        space = Quartz.CGColorSpaceCreateDeviceRGB()
+        info = Quartz.kCGImageAlphaNoneSkipFirst | Quartz.kCGBitmapByteOrder32Little
+        if zoom > 1:
+            ctx = Quartz.CGBitmapContextCreate(None, iw * zoom, ih * zoom, 8, 0, space, info)
+            Quartz.CGContextSetInterpolationQuality(ctx, Quartz.kCGInterpolationHigh)
+            Quartz.CGContextDrawImage(ctx, Quartz.CGRectMake(0, 0, iw * zoom, ih * zoom), img)
+            img = Quartz.CGBitmapContextCreateImage(ctx)
+        req = _ns["VNRecognizeTextRequest"].alloc().init()
+        req.setRecognitionLevel_(1 if fast else 0)
+        req.setUsesLanguageCorrection_(False)
+        handler = _ns["VNImageRequestHandler"].alloc().initWithCGImage_options_(img, None)
+        handler.performRequests_error_([req], None)
+        out = []
+        for r in req.results() or []:
+            best = r.topCandidates_(1)
+            if best:
+                b = r.boundingBox()
+                out.append((str(best[0].string()),
+                            area[0] + area[2] * (b.origin.x + b.size.width / 2.0),
+                            area[1] + area[3] * (1 - b.origin.y - b.size.height / 2.0)))
+        return out
+
+    def find(self, pattern, area=(0, 0, 1, 1)):
+        for t, x, y in self.read(area):
+            if re.search(pattern, t, re.I):
+                return t, x, y
+        return None
+
+    def wait_for(self, pattern, seconds=5, area=(0, 0, 1, 1)):
+        end = time.time() + seconds
+        while time.time() < end and not self.interrupted():
+            hit = self.find(pattern, area)
+            if hit:
+                return hit
+            time.sleep(0.2)
+        return None
+
+    def gps(self):
+        for area, zoom in GPS_LOOKS:
+            line = " ".join(t for t, _, _ in self.read(area, zoom))
+            pos = parse_gps(line)
+            if pos:
+                return pos
+        self.unread = line
+        return None
+
+    # --- keys
+    def key(self, name, down):
+        if down == (name in self.down) or (down and not self.gate()):
+            return
+        (self.down.add if down else self.down.discard)(name)
+        # If macOS thinks a key is already down (left over from something else), pressing
+        # it does nothing in the game. So let go of it first.
+        for state in ((False, True) if down else (False,)):
+            event = Quartz.CGEventCreateKeyboardEvent(None, KEY[name], state)
+            Quartz.CGEventSetFlags(event, 0)        # never combine with a held Cmd, Fn, ...
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+            if down and not state:
+                time.sleep(0.02)
+
+    def press(self, name, seconds=0.06):
+        self.key(name, True)
+        end = time.time() + seconds
+        while time.time() < end and not self.interrupted():
+            time.sleep(0.01)
+        self.key(name, False)
+
+    def release_all(self):
+        for k in list(self.down):
+            self.key(k, False)
+        self.hold(False)
+
+    # --- items
+    def seated(self):
+        return self.find(r"speed\s*:|\ds/ps|\d\s*S/p", (0.3, 0.78, 0.4, 0.12)) is not None
+
+    def leave_seat(self):
+        """Inventory clicks don't work from a boat seat, so stand up first."""
+        for _ in range(3):
+            if not self.seated():
+                return True
+            self.press("space", 0.5)
+            time.sleep(1.5)
+        return not self.seated()
+
+    def _search(self, name, hold):
+        """The macro's inventory search, but it reads back the text and types it again if
+        letters got lost (that happens when the game runs slowly)."""
+        found = (False, False)
+        for wait in (hold, 0.09, 0.14):
+            found = fm.Macro._search(self, name, wait)
+            typed = " ".join(w[0] for w in self.read((0.45, 0.425, 0.32, 0.055), 2)).lower()
+            if self.interrupted() or re.sub(r"\W", "", name.lower())[:9] in re.sub(r"\W", "", typed):
+                break
+        return found
+
+    def slot_of(self, name):
+        """The hotbar slot (2 to 9) that holds this item, or None."""
+        want = [re.sub(r"\W", "", part) for part in name.lower().split()]
+        for slot in range(2, 10):
+            if self.slots.get(slot) == want:
+                order = [slot]
+                break
+        else:
+            order = range(2, 10)
+        for slot in order:
+            text = " ".join(t for t, _, _ in self.read(
+                (0.190 + (slot - 1) * fm.SLOT_STEP, 0.905, fm.SLOT_STEP - 0.002, 0.09), 3)).lower()
+            if all(part in re.sub(r"\W", "", text) for part in want):
+                self.slots[slot] = want
+                return slot
+        self.slots = {k: v for k, v in self.slots.items() if v != want}
+        return None
+
+    def hold_slot(self, name):
+        """Take an item out of the hotbar. False if it isn't there."""
+        known = self.known_slots.get(name)          # seen there before in this run
+        slot = None if self.inventory_open() else self.slot_of(name)
+        for _ in range(6 if known and not slot else 0):
+            time.sleep(1.0)                         # the hotbar is hidden for a while after a reel
+            slot = None if self.inventory_open() else self.slot_of(name)
+            if slot or self.interrupted():
+                break
+        if not slot:
+            if known:
+                print("   %s was in slot %d, can't read it now" % (name, known), flush=True)
+            return False
+        self.known_slots[name] = slot
+        for _ in range(2):
+            if self.rod_held(slot):
+                return True
+            self.tap(str(slot), 0.06)
+            for _ in range(8):                      # look a while before tapping again, because
+                time.sleep(0.25)                    # a second tap puts it away
+                if self.rod_held(slot):
+                    return True
+        print("   %s is in slot %d, but it doesn't light up" % (name, slot), flush=True)
+        return False
+
+    def use_item(self, name):
+        """From the hotbar when it is there, otherwise through the inventory."""
+        if not self.hold_slot(name):
+            return fm.Macro.use_item(self, name)
+        self._click(fm.OPEN_WATER)
+        time.sleep(1.5)
+        self.hold_rod()
+        return True
+
+    def take(self, name):
+        """Put an item in your hand (without using it)."""
+        if not self.leave_seat():
+            print("   can't take %s: still sitting in the boat" % name, flush=True)
+            return False
+        if self.hold_slot(name):
+            return True
+        if not self.inventory_open():
+            self.hold_rod()      # picking an item you already hold would put it away
+        for _ in range(2):
+            if self.inventory_open():
+                break
+            self.press("g")
+            time.sleep(1.0)
+        else:
+            if not self.inventory_open():
+                print("   can't take %s: the inventory didn't open" % name, flush=True)
+                return False
+        ok, tile = False, ""
+        for hold in (0.05, 0.11):
+            self._search(name, hold)
+            tile = " ".join(w[0] for w in self.read((0.185, 0.485, 0.082, 0.115), 2)).lower()
+            if all(part.rstrip("s") in tile for part in name.lower().split()):
+                self._click(fm.FIRST_ITEM)
+                time.sleep(0.6)
+                ok = True
+                break
+        if not ok:
+            print("   can't take %s: the search showed %r" % (name, tile), flush=True)
+        for _ in range(2):
+            if self.inventory_open():
+                self._click(fm.CLOSE_BTN)
+                time.sleep(0.8)
+        return ok and not self.inventory_open() and not self.interrupted()
+
+    def open_with(self, key, title):
+        """Hold a hotbar item and click, until its menu shows `title`."""
+        for _ in range(2):
+            self.press(key)
+            time.sleep(1.0)
+            self._click(fm.OPEN_WATER)
+            hit = self.wait_for(title, 4)
+            if hit:
+                return hit
+        return None
+
+    def mystic(self):
+        """Teleport with the Mystic Mirror. "Replace" would overwrite the saved place: never click it."""
+        if not self.open_with(MYSTIC_KEY, r"calibrated"):
+            return False
+        hit = self.find(r"^\W*teleport\W*$", (0.3, 0.3, 0.4, 0.4))
+        if not hit:
+            return False
+        self._click(hit[1:])
+        time.sleep(4)
+        return self.find(r"calibrated", (0.3, 0.3, 0.4, 0.4)) is None
+
+    def moosewood(self):
+        if not self.take("magic mirror"):
+            return False
+        self._click(fm.OPEN_WATER)
+        return self.wait_for(r"moosewood", 8, (0.3, 0.14, 0.4, 0.09)) is not None   # the arrival banner
+
+    def heading(self):
+        """Which way the camera looks, in degrees like bearing(). The game's compass has
+        its east and west labels swapped compared with the GPS numbers."""
+        for area, zoom in (((0.41, 0.004, 0.2, 0.029), 3), ((0.3, 0, 0.4, 0.035), 2)):
+            got = self._labels(area, zoom)
+            if got:
+                return min(got)[1]
+        return None
+
+    def _labels(self, area, zoom):
+        got = []
+        for t, x, _ in self.read(area, zoom):
+            deg = COMPASS.get(re.sub(r"[^NESW]", "", t.upper()))
+            # Labels are 0.075 apart. Near the edges they get cut off (SW looks like S), so a
+            # single letter only counts near the middle.
+            if deg is not None and (abs(x - 0.5) < 0.05 or len(re.sub(r"[^NESW]", "", t.upper())) == 2):
+                got.append((abs(x - 0.5), (deg - (x - 0.5) * 600) % 360))
+        return got
+
+    def set_zoom(self, out=0.6):
+        """Camera at the same distance every time: all the way in, then out a bit."""
+        self.press("i", 1.6)
+        self.press("o", out)
+        time.sleep(0.3)
+
+    def face(self, want):
+        """Turn the camera to a heading with the arrow keys."""
+        rate = 120.0                                # degrees per second, corrected as it turns
+        for _ in range(12):
+            have = self.heading()
+            if have is None:
+                self.press("right", 0.1)
+                time.sleep(0.2)
+                continue
+            err = turn_error(want, have)
+            if abs(err) < 8:
+                return True
+            hold = max(0.02, min(abs(err) / rate, 1.5))
+            self.press("right" if err > 0 else "left", hold)
+            time.sleep(0.3)
+            now = self.heading()
+            if now is not None and abs(err) > 25:
+                turned = abs(turn_error(now, have))
+                if turned > 5:
+                    rate = max(30.0, min(400.0, turned / hold))
+            if self.interrupted():
+                return False
+        return False
+
+    def near_gps(self, last):
+        """GPS, but a sudden far jump (a misread digit) only counts when it is read twice."""
+        for area, zoom in GPS_LOOKS:
+            pos = parse_gps(" ".join(t for t, _, _ in self.read(area, zoom)))
+            if not pos:
+                continue
+            for known in (last, self.far):
+                if not known or math.hypot(pos[0] - known[0], pos[2] - known[2]) < 45:
+                    if known is not None or last is None:
+                        self.far = None
+                        return pos
+            self.far = pos
+        return None
+
+    def walk(self, points, near=5, limit=240):
+        """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
+        self.walked says whether it got to the last point."""
+        trail, self.walked, last, blind, stuck, side = [], False, None, 0, 0, "a"
+        if not self.gps() and not self.take("gps"):
+            return trail
+        end = time.time() + limit
+        for n, (tx, tz) in enumerate(points):
+            final = n == len(points) - 1
+            while True:
+                if self.interrupted() == "stop" or time.time() > end:
+                    return trail
+                pos = self.near_gps(last)
+                if pos is None:                     # labels or bright sand behind the numbers
+                    blind += 1                      # look elsewhere, but never walk without it
+                    if blind > 12:
+                        return trail
+                    self.press("space", 0.4)        # up for air, in case it is in the water
+                    if not any(self.rod_held(k) for k in self.slots) and blind % 4 == 3:
+                        self.take("gps")
+                    self.press("right", 0.15)
+                    time.sleep(0.4)
+                    continue
+                blind = 0
+                went = math.hypot(pos[0] - last[0], pos[2] - last[2]) if last else 99
+                stuck = stuck + 1 if went < 2 else 0
+                last = pos
+                trail.append(tuple(round(v) for v in pos[:3]))
+                dist = math.hypot(tx - pos[0], tz - pos[2])
+                print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
+                if dist < (near if final else 14):
+                    break
+                self.face(bearing(tx - pos[0], tz - pos[2]))
+                if pos[1] < SWIM_BELOW:             # swim up first, or it dives under the deck
+                    self.press("space", 1.0)
+                if stuck >= 2:                      # around it, left and right in turn
+                    self.together((side, "space"), 0.3 * stuck)
+                    side = "d" if side == "a" else "a"
+                jump = dist > 15 or stuck or pos[1] < SWIM_BELOW
+                self.together(("w", "space") if jump else ("w",), max(0.08, min(0.9, dist / 27.0)))
+                time.sleep(0.35)
+        self.walked = True
+        return trail
+
+    def together(self, names, seconds):
+        for name in names:
+            self.key(name, True)
+        end = time.time() + seconds
+        while time.time() < end and not self.interrupted():
+            time.sleep(0.01)
+        for name in names:
+            self.key(name, False)
+
+    def say_to(self, pattern, wait=8):
+        """Click the line of a conversation that matches. False if it never shows."""
+        end = time.time() + wait
+        while time.time() < end and self.interrupted() != "stop":
+            hit = self.find(pattern, (0.4, 0.33, 0.45, 0.35))
+            if hit:
+                time.sleep(0.4)
+                self._click(hit[1:])
+                time.sleep(1.8)
+                return True
+            time.sleep(0.4)
+        return False
+
+    def merlin(self):
+        """Refill the Luck and Lure boosts that are due (5,000 C$ per half hour, up to 8 hours
+        each). Buys nothing else. Standing at Merlin, where the Mystic Mirror goes.
+        Each boost gets a conversation of its own, and is only noted once it was bought."""
+        done = []
+        for name in self.buffs_wanted():
+            for _ in range(2):
+                step = self.buy_boost(name)
+                if step is None:
+                    done.append(name)
+                    times = self.buff_times()
+                    times[name] = time.time()
+                    with open(BUFFS_PATH, "w") as f:
+                        json.dump(times, f)
+                    break
+                seen = " | ".join(t for t, _, _ in self.read((0.3, 0.15, 0.55, 0.55)))
+                print("   %s boost: no '%s' in: %s" % (name, step, seen[:200]), flush=True)
+                self.say_to(r"nevermind|see you\.", 2)
+                if self.interrupted() == "stop":
+                    return done
+        return done
+
+    def buy_boost(self, name):
+        """None once bought, else the line of the conversation that didn't show."""
+        menu = (0.3, 0.15, 0.55, 0.55)
+        if not self.find(r"temporary (luck|lure) boost", menu):     # his list may still be open
+            self.press("e", 0.1)
+            if not self.say_to(r"see your shop"):
+                return "see your shop"
+        if not self.say_to(r"temporary %s" % name):
+            return "temporary %s" % name
+        if not self.wait_for(r"\b5[.,]?000", 6, menu):              # his words appear one by one
+            return "5,000"
+        if not self.say_to(r"\bdeal\b"):
+            return "deal"
+        if not self.say_to(r"entire stock"):
+            return "entire stock"
+        self.say_to(r"nevermind|see you\.", 3)
+        time.sleep(1.0)
+        return None
+
+    def to_railing(self):
+        """Stand on one spot just behind the railing, looking at the water. Further back a short
+        cast lands on the planks; walking on without the GPS can end in the sea."""
+        good = False
+        if self.hold_slot("gps") or self.take("gps"):
+            last, unread, far = (RAILING[0], 131, RAILING[1]), 0, 0
+            for _ in range(16):
+                if self.interrupted() == "stop":
+                    return False
+                time.sleep(0.25)
+                pos = self.near_gps(last)
+                if pos is None:
+                    unread += 1
+                    if unread > 4:
+                        break
+                    self.press("right", 0.12)
+                    continue
+                dx, dz = RAILING[0] - pos[0], RAILING[1] - pos[2]
+                dist = math.hypot(dx, dz)
+                if pos[1] < SWIM_BELOW or dist > 40:
+                    far += 1                        # in the water, somewhere else, or misread
+                    if far > 2:
+                        break
+                    continue
+                last = pos
+                if dist < 2:
+                    good = True
+                    break
+                self.face(bearing(dx, dz))
+                self.press("w", max(0.04, min(0.4, (dist - 0.5) / 27.0)))
+        self.face(HOME_FACING)
+        self.press("w", 0.05)                       # the character only turns when it steps
+        self.hold_rod()
+        return good
+
+    @staticmethod
+    def buff_times():
+        """When each boost was last bought: {"luck": seconds, "lure": seconds}."""
+        try:
+            with open(BUFFS_PATH) as f:
+                times = json.load(f)
+            return {k: float(times.get(k, times.get("bought", 0))) for k in ("luck", "lure")}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {"luck": 0.0, "lure": 0.0}
+
+    def buffs_wanted(self):
+        times = self.buff_times()
+        return [k for k in ("luck", "lure") if time.time() - times[k] > BUFF_HOURS * 3600]
+
+    def buffs_due(self):
+        return bool(self.buffs_wanted())
+
+    def home(self):
+        """To Merlin with the Mystic Mirror (refilling the boosts when due), then down to the
+        harbour deck, facing the water, rod in hand."""
+        for again in range(3):
+            if again:
+                self.press("space", 1.5)            # the mirror doesn't work under water
+            if not self.mystic():
+                continue
+            if self.buffs_due():
+                print("   boosts bought: %s" % (", ".join(self.merlin()) or "none"), flush=True)
+            self.set_zoom()
+            trail = self.walk(HOME_TRAIL)
+            if self.walked:
+                if trail and trail[-1][1] < SWIM_BELOW and again < 2 and self.interrupted() != "stop":
+                    print("   landed in the water next to the deck, going again", flush=True)
+                    continue
+                ok = self.to_railing()
+                held = self.hold_rod() or self.hold_rod()
+                if not (ok and held):
+                    print("   facing %s, rod out: %s" % (self.heading(), held), flush=True)
+                return ok and held
+        return False
+
+    def whistle(self, tab, place):
+        if not self.open_with(WHISTLE_KEY, r"traveler.?s whistle"):
+            return False
+        ok, hit = False, self.find(re.escape(tab), (0.78, 0.25, 0.22, 0.65))
+        if hit:
+            self._click(hit[1:])
+            time.sleep(1.0)
+            panel = (0.19, 0.25, 0.62, 0.52)
+            words = self.read(panel)
+            name = next((w for w in words if re.search(re.escape(place), w[0], re.I)), None)
+            go = name and next((w for w in words if re.search(r"teleport\]?$", w[0], re.I) and w[2] > 0.6
+                                and abs(w[1] - name[1]) < 0.06), None)
+            if go:
+                self._click(go[1:])
+                time.sleep(4)
+                ok = True
+            else:
+                print("   %s: %s" % (place, "locked from here" if name else "not in this tab"), flush=True)
+        close = (0.8, 0.249)
+        if self.find(r"traveler.?s whistle", (0.19, 0.2, 0.62, 0.15)):
+            self._click(close)
+            time.sleep(0.6)
+        return ok
+
+    def boat(self):
+        """Spawn the boat (needs the spawn-boats-anywhere pass); the game seats you in it."""
+        if self.seated():
+            return True
+        if not self.take("boats"):
+            return False
+        self._click(fm.OPEN_WATER)
+        if not self.wait_for(r"despawn", 5):
+            print("   the boat list didn't open", flush=True)
+            return False
+        words = self.read((0.33, 0.2, 0.34, 0.65))
+        name = next((w for w in words if BOAT.lower() in w[0].lower()), None)
+        spawn = name and next((w for w in sorted(words, key=lambda w: w[2])
+                               if re.search(r"^\W*spawn\W*$", w[0], re.I) and w[2] > name[2]), None)
+        if not spawn:
+            print("   no %s in the boat list: %s" % (BOAT, [w[0] for w in words][:12]), flush=True)
+            return False
+        self._click(spawn[1:])
+        end = time.time() + 6
+        while time.time() < end and not self.interrupted():
+            if self.seated():
+                return True
+            time.sleep(0.3)
+        print("   on screen: %s" % [w[0] for w in self.read((0.3, 0.1, 0.4, 0.75))][:12], flush=True)
+        return False
+
+    def sit(self):
+        """Back into the boat's seat after standing up in it."""
+        for _ in range(2):
+            if self.seated():
+                return True
+            self.press("e", 0.8)
+            time.sleep(1.0)
+        return self.seated()
+
+    def board(self):
+        """Seated in the boat with the GPS showing. Never set off without both."""
+        if not (self.seated() or self.boat()):
+            return False
+        if self.gps() is None:                      # the GPS has to be taken out standing up
+            if not (self.take("gps") and self.sit()):
+                print("   I couldn't sit down with the GPS out", flush=True)
+                return False
+        return self.seated() and self.gps() is not None
+
+    # --- driving
+    def fix(self, prev, prev_t):
+        """A GPS reading that makes sense after `prev`. A big jump has to be read twice."""
+        def far(p, q, t):
+            return math.hypot(p[0] - q[0], p[2] - q[2]) > 350 * t + 60
+        a, t = self.gps(), time.time()
+        if a is None or not far(a, prev, t - prev_t):
+            return a
+        b = self.gps()
+        return b if b and (not far(b, prev, time.time() - prev_t) or not far(b, a, time.time() - t)) else None
+
+    def point(self, target, pos, rate):
+        """Before moving, turn the boat towards the target (the camera follows the boat)."""
+        for _ in range(3):
+            have = self.heading()
+            if have is None:
+                return
+            err = turn_error(bearing(target[0] - pos[0], target[1] - pos[2]), have)
+            if abs(err) < 10:
+                return
+            self.press("d" if err > 0 else "a", min(abs(err) / rate, 1.5))
+            time.sleep(1.2)
+
+    def remember_bump(self, x, z):
+        bumps = load_bumps()
+        if all(math.hypot(x - b[0], z - b[1]) > 60 for b in bumps):
+            with open(BUMPS_PATH, "w") as f:
+                json.dump(bumps + [(round(x), round(z))], f)
+
+    def goto(self, tx, tz):
+        """Drive the boat to X, Z. The GPS has to be showing. Returns the last position."""
+        pos = None
+        for _ in range(4):                          # a fast boat can slide past: come back
+            self.arrived = False
+            pos = self.drive(tx, tz)
+            if not pos or not self.arrived or math.hypot(tx - pos[0], tz - pos[2]) < 250:
+                break
+        return pos
+
+    def drive(self, tx, tz, near=120, limit=600):
+        start = last_print = time.time()
+        pos = next((p for p in (self.gps() for _ in range(6)) if p), None)
+        if not pos:
+            print("   I can't read the GPS.", flush=True)
+            return None
+        bumps = load_bumps()
+
+        def plan(p):
+            way = route((p[0], p[2]), (tx, tz), bumps)
+            if math.hypot(p[0] - HOME_SPOT[0], p[2] - HOME_SPOT[1]) < 200:
+                way = [HOME_EXIT] + route(HOME_EXIT, (tx, tz), bumps)   # the one clear way out
+            print("   route: " + " > ".join("%d, %d" % w for w in way), flush=True)
+            return way
+        way = plan(pos)
+        speed = 0.0
+        rate, misses, stuck, slow = 84.0, 0, 0, False     # rate: degrees per second of A or D
+        self.point(way[0], pos, rate)
+        pos_t = ref_t = time.time()
+        ref = pos
+        try:
+            while time.time() - start < limit and not self.interrupted():
+                if math.hypot(tx - pos[0], tz - pos[2]) < near:
+                    self.arrived = True
+                    break
+                while len(way) > 1 and math.hypot(way[0][0] - pos[0], way[0][1] - pos[2]) < 200:
+                    way.pop(0)
+                gx, gz = way[0]
+                self.key("w", not slow)
+                time.sleep(0.05)
+                new = self.fix(pos, pos_t)
+                now = time.time()
+                if new is None:
+                    misses += 1
+                    if misses == 2:                 # never race on without knowing where we are
+                        self.key("w", False)
+                        slow = True
+                        print("   can't place myself near %d, %d (read %s, saw %r)"
+                              % (pos[0], pos[2], self.gps(), getattr(self, "unread", "")), flush=True)
+                    if misses > 25:
+                        print("   I lost the GPS.", flush=True)
+                        break
+                    continue
+                misses, pos, pos_t = 0, new, now
+                dx, dz = pos[0] - ref[0], pos[2] - ref[2]
+                moved, dt = math.hypot(dx, dz), now - ref_t
+                speed = moved / max(dt, 0.01)
+                dist = math.hypot(tx - pos[0], tz - pos[2])
+                slow = dist < near + speed * 1.2 and speed > 60
+                if now - last_print > 5:
+                    last_print = now
+                    print("   at %d, %d  %d to go, %d s/s" % (pos[0], pos[2], dist, speed), flush=True)
+                if moved > 20:
+                    err = turn_error(bearing(gx - pos[0], gz - pos[2]), bearing(dx, dz))
+                    if abs(err) > 6:
+                        self.press("d" if err > 0 else "a", min(abs(err) / rate, 1.2))
+                        time.sleep(0.25)            # let the boat follow before measuring again
+                        new = self.fix(pos, pos_t)
+                        if new:
+                            pos, pos_t = new, time.time()
+                    ref, ref_t = pos, pos_t
+                elif dt > 3 and not slow:
+                    if dist < 400:                  # shore or rocks right by the place: close enough
+                        self.arrived = True
+                        break
+                    # Something is in the way: remember it, back out and plan around it.
+                    stuck += 1
+                    if stuck > 15:
+                        print("   I can't get past this.", flush=True)
+                        break
+                    self.key("w", False)
+                    look = self.heading()
+                    if look is None:
+                        look = bearing(gx - pos[0], gz - pos[2])
+                    hit = (pos[0] + 60 * math.sin(math.radians(look)), pos[2] - 60 * math.cos(math.radians(look)))
+                    print("   bumped into something at %d, %d" % hit, flush=True)
+                    if math.hypot(hit[0] - HOME_SPOT[0], hit[1] - HOME_SPOT[1]) > 200:
+                        bumps.append(hit)
+                        self.remember_bump(*hit)
+                    self.press("s", 2.0 + 0.5 * (stuck % 3))
+                    time.sleep(0.5)
+                    pos = self.gps() or pos
+                    way = plan(pos)
+                    self.point(way[0], pos, rate)
+                    pos = self.gps() or pos
+                    ref, pos_t = pos, time.time()
+                    ref_t = pos_t
+        finally:
+            self.release_all()
+        self.press("s", max(0.4, min(speed / 110.0, 2.0)))      # brake
+        time.sleep(1.0)
+        return self.fix(pos, pos_t) or pos
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--focus"]
+    if not args:
+        print(__doc__)
+        return
+    missing = fm.missing_permissions()
+    if missing:
+        print("Missing permission: %s" % ", ".join(missing))
+        return
+    cfg = fm.load_config()
+    cfg["speak"] = False
+    t = Traveler(cfg)
+    if "--focus" in argv:
+        fm.focus_roblox()
+        fm.standard_window()
+    if not t.refresh_window():
+        print("Error: no Roblox window")
+        return
+    what, rest, ok = args[0].lower(), args[1:], None
+    try:
+        if what == "where":
+            print("gps", t.gps())
+        elif what == "read":
+            t0 = time.time()
+            for w in t.read():
+                print("%.3f %.3f  %s" % (w[1], w[2], w[0]))
+            print("%.2fs" % (time.time() - t0))
+        elif what in ("sunstone", "mirror"):
+            ok = t.mystic()
+        elif what == "home":
+            ok = t.home()
+        elif what == "merlin":
+            ok = t.mystic() and t.merlin() is not None and not t.buffs_due()
+        elif what == "walk":
+            nums = [float(v) for v in rest]
+            print("   trail %s" % t.walk(list(zip(nums[::2], nums[1::2]))))
+            ok = t.walked
+        elif what == "face":
+            ok = t.face(float(rest[0]))
+            print("   facing", t.heading())
+        elif what == "moosewood":
+            ok = t.moosewood()
+        elif what == "whistle":
+            ok = t.whistle(rest[0], rest[1])
+        elif what == "gps":
+            ok = t.take("gps")
+            print("   taken: %s, reads %s" % (ok, t.gps()))
+        elif what == "boat":
+            ok = t.boat()
+        elif what == "goto":
+            tx, tz = PLACES[rest[0].lower()] if len(rest) == 1 else (float(rest[0]), float(rest[1]))
+            pos = t.goto(tx, tz) if t.board() else None
+            ok = bool(pos) and math.hypot(tx - pos[0], tz - pos[2]) < 420
+            print("   ended at %s" % (pos,))
+        else:
+            print(__doc__)
+        if ok is not None:
+            print(">> %s: %s" % (what, "done" if ok else "FAILED"), flush=True)
+    except KeyboardInterrupt:
+        print("Stopped.")
+    finally:
+        t.release_all()
+
+
+if __name__ == "__main__":
+    main(sys.argv)
