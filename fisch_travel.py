@@ -37,6 +37,9 @@ HOME_FACING = 168                          # looks over the railing at the water
 HOME_TRAIL = [(-955, -1040), (-938, -1078), (-918, -1117)]     # Merlin -> harbour deck (seen)
 BUFFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buffs.json")
 BUFF_HOURS = 6.5                           # they last 8 hours
+SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
+MERLIN_TALK = (0.3, 0.15, 0.55, 0.55)       # his words and the answers
+BOOST_WORDS = {"luck": r"[li1|]uck", "lure": r"[li1|]ure"}
 COMPASS = {"N": 0, "NW": 45, "W": 90, "SW": 135, "S": 180, "SE": 225, "E": 270, "NE": 315}
 WHISTLE_KEY, MYSTIC_KEY = "6", "8"
 KEY = {"left": 123, "right": 124, "a": 0, "s": 1, "d": 2, "g": 5, "w": 13, "e": 14, "i": 34, "o": 31, "1": 18, "6": 22, "8": 28, "space": 49}
@@ -125,6 +128,20 @@ def route(start, goal, bumps):
     return out[:-1] + [tuple(goal)]
 
 
+def is_offer(text, name):
+    """Is this Merlin's offer for the boost `name`? True, False (another offer) or None (no offer)."""
+    if not re.search(r"\bdeal\b", text, re.I):
+        return None
+    if re.search(r"mirror|relic|staff|\bxp\b", text, re.I):
+        return False
+    other = BOOST_WORDS["lure" if name == "luck" else "luck"]
+    if re.search(other + r"\W*b[o0]{2}", text, re.I):
+        return False
+    if re.search(BOOST_WORDS[name] + r"\W*b[o0]{2}", text, re.I) and re.search(r"(?<![\d.,])5[.,]?000", text):
+        return True
+    return None                                     # his words are still appearing
+
+
 def parse_gps(text):
     """(x, y, z) from the GPS line, or None. The line reads "XYZ: -920.3, 129.9, -1360.0 | 0 s/s"."""
     t = re.sub(r"[\u2013\u2014\u2212~=_]+(?=\s?\d)", "-", text).replace("O", "0")
@@ -157,6 +174,7 @@ class Traveler(fm.Macro):
         self.far = None                             # a far-off GPS reading, waiting to be confirmed
         self.slots = {}                             # hotbar slot -> item last seen there
         self.known_slots = {}
+        self.boost_rest = 0.0                       # no boosts are bought before this time
 
     # --- reading
     def read(self, area=(0, 0, 1, 1), zoom=1, fast=False):
@@ -166,6 +184,8 @@ class Traveler(fm.Macro):
         img = Quartz.CGWindowListCreateImage(
             Quartz.CGRectMake(round(x + w * area[0]), round(y + h * area[1]), round(w * area[2]), round(h * area[3])),
             Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageBestResolution)
+        if img is not None and Quartz.CGImageGetWidth(img) < 1.5 * w * area[2]:
+            zoom *= 2                               # an ordinary screen (MacBook Air): half as sharp
         return self.read_image(img, area, zoom, fast)
 
     @staticmethod
@@ -500,24 +520,37 @@ class Traveler(fm.Macro):
         for name in names:
             self.key(name, False)
 
-    def say_to(self, pattern, wait=8):
-        """Click the line of a conversation that matches. False if it never shows."""
-        end = time.time() + wait
+    def steady(self, pattern, wait=10, area=(0.4, 0.33, 0.45, 0.35)):
+        """Where a line of a conversation is, once it has stopped moving. The answers appear
+        one by one and push each other along, so an early look gives the wrong place."""
+        end, was, since = time.time() + wait, None, 0
         while time.time() < end and self.interrupted() != "stop":
-            hit = self.find(pattern, (0.4, 0.33, 0.45, 0.35))
-            if hit:
-                time.sleep(0.4)
-                self._click(hit[1:])
-                time.sleep(1.8)
-                return True
-            time.sleep(0.4)
-        return False
+            hit = self.find(pattern, area)
+            now = hit and hit[1:]
+            if not (now and was and all(abs(a - b) < 0.008 for a, b in zip(now, was))):
+                since, looks = time.time(), 0
+            looks += 1
+            if now and looks >= 3 and time.time() - since > 0.7:
+                return now
+            was = now
+            time.sleep(0.2)
+        return None
+
+    def say_to(self, pattern, wait=10):
+        """Click the line of a conversation that matches. False if it never shows."""
+        spot = self.steady(pattern, wait)
+        if not spot or self.interrupted() == "stop":
+            return False
+        self._click(spot)
+        time.sleep(1.0)
+        return True
 
     def merlin(self):
         """Refill the Luck and Lure boosts that are due (5,000 C$ per half hour, up to 8 hours
         each). Buys nothing else. Standing at Merlin, where the Mystic Mirror goes.
-        Each boost gets a conversation of its own, and is only noted once it was bought."""
-        done = []
+        Each boost gets a conversation of its own, and is only noted once it was bought.
+        If one can't be bought, he is left alone for an hour: fishing works without boosts."""
+        done, missed = [], False
         for name in self.buffs_wanted():
             for _ in range(2):
                 step = self.buy_boost(name)
@@ -528,29 +561,49 @@ class Traveler(fm.Macro):
                     with open(BUFFS_PATH, "w") as f:
                         json.dump(times, f)
                     break
-                seen = " | ".join(t for t, _, _ in self.read((0.3, 0.15, 0.55, 0.55)))
-                print("   %s boost: no '%s' in: %s" % (name, step, seen[:200]), flush=True)
-                self.say_to(r"nevermind|see you\.", 2)
+                seen = " | ".join(t for t, _, _ in self.read(MERLIN_TALK))
+                print("   %s boost: no '%s' in: %s" % (name, step, seen[:300]), flush=True)
+                self.say_to(r"nevermind|see you\.", 3)
                 if self.interrupted() == "stop":
                     return done
+            else:
+                missed = True
+        if missed:
+            self.boost_rest = time.time() + 3600
+            print("   couldn't buy every boost, fishing without and trying again in an hour", flush=True)
         return done
 
+    def offer(self, name, wait=8):
+        """Which offer Merlin is making: True if it is this boost for 5,000, False if it is
+        anything else, None if none shows. Two looks have to agree."""
+        end, was = time.time() + wait, None
+        while time.time() < end and self.interrupted() != "stop":
+            text = " ".join(t for t, _, _ in self.read(MERLIN_TALK))
+            now = is_offer(text, name)
+            if now is not None and now == was:
+                return now
+            was = now
+            time.sleep(0.3)
+        return None
+
     def buy_boost(self, name):
-        """None once bought, else the line of the conversation that didn't show."""
-        menu = (0.3, 0.15, 0.55, 0.55)
-        if not self.find(r"temporary (luck|lure) boost", menu):     # his list may still be open
-            self.press("e", 0.1)
+        """None once bought, else the line of the conversation that didn't show. "Deal" is only
+        pressed when the offer on the screen is this boost, never for the mirror or a relic."""
+        line = BOOST_WORDS[name] + r"\W*b[o0]{2}"
+        if not self.find(r"b[o0]{2}st", (0.4, 0.33, 0.45, 0.35)) or self.find(r"\bdeal\b", MERLIN_TALK):
+            self.press("e", 0.1)                    # else his list is still open
             if not self.say_to(r"see your shop"):
                 return "see your shop"
-        if not self.say_to(r"temporary %s" % name):
+        if not self.say_to(line):
             return "temporary %s" % name
-        if not self.wait_for(r"\b5[.,]?000", 6, menu):              # his words appear one by one
-            return "5,000"
+        right = self.offer(name)
+        if not right:
+            return "5,000" if right is None else "%s offer (another one opened)" % name
         if not self.say_to(r"\bdeal\b"):
             return "deal"
         if not self.say_to(r"entire stock"):
             return "entire stock"
-        self.say_to(r"nevermind|see you\.", 3)
+        self.say_to(r"nevermind|see you\.", 4)
         time.sleep(1.0)
         return None
 
@@ -600,11 +653,17 @@ class Traveler(fm.Macro):
             return {"luck": 0.0, "lure": 0.0}
 
     def buffs_wanted(self):
+        try:                                        # can be switched off in the app's settings
+            with open(SETTINGS_PATH) as f:
+                if not json.load(f).get("boosts", True):
+                    return []
+        except (OSError, ValueError, AttributeError):
+            pass
         times = self.buff_times()
         return [k for k in ("luck", "lure") if time.time() - times[k] > BUFF_HOURS * 3600]
 
     def buffs_due(self):
-        return bool(self.buffs_wanted())
+        return time.time() > self.boost_rest and bool(self.buffs_wanted())
 
     def home(self):
         """To Merlin with the Mystic Mirror (refilling the boosts when due), then down to the
