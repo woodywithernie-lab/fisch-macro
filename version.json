@@ -1,5 +1,5 @@
 {
- "version": 13,
+ "version": 14,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "New: Money, Fish and Line-up modes, saved spots with travel, setups, a list of 1,694 fish and a stats page."
+ "notes": "New: fills up the power of enchants like Swift Might by itself, with plain Enchant Relics."
 }

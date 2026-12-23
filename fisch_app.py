@@ -1233,8 +1233,8 @@ class App(F.NSObject):
                              (152, "on_top", "onTop:", "Keep the small panel above other windows"),
                              (130, "boosts", "boosts:", "Recharge Merlin's Luck and Lure buffs when they run out"),
                              (108, "reopen", "reopen:", "Open Fisch again if it closes during a run"),
-                             (86, "enchant", "enchant:", "Enchant rods that need it with plain Enchant Relics, "
-                                                         "then Exalted ones")):
+                             (86, "enchant", "enchant:", "Enchant rods that need it, and fill up a Sovereign enchant's "
+                                                         "power, with relics")):
             b = A.NSButton.checkboxWithTitle_target_action_(text, self, does)
             b.setFrame_(A.NSMakeRect(16, y, 560, 20))
             b.setState_(1 if self.cfg[key] else 0)

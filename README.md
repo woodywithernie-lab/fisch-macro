@@ -164,6 +164,7 @@ Goes through the mastery quests listed in `fisch_quests.json`: checks the count 
 Needs the Enchant Anywhere gamepass; switch it off in **Settings** if you don't want it. When a quest goes better with another enchant, the macro uses relics until the rod has one of the wanted ones, however many that takes (it gives up after 100 on one rod, or 200 for the relic quests, which need Scavenger).
 
 - It takes plain Enchant Relics, **starred ones too**. Mutated, shiny and big ones are left alone.
+- **Sovereign enchants** (such as Swift Might) lose power while you fish. When the bar above the hotbar is at 50% or lower, the macro fills it up with plain Enchant Relics between two rounds of fishing. Each one adds 5%, and the enchant stays on the rod.
 - Exalted Relics only come after 40 plain ones, or when those run out, and only if the quest wants an Exalted enchant. It never uses Cosmic Relics.
 - It keeps Exalted, Sovereign and event enchants you put on a rod, and checks the rod's name when the game shows it.
 

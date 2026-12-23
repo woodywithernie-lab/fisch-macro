@@ -76,6 +76,15 @@ PLAIN_FIRST = 40                                    # then Exalted ones, if the 
 # What the box says, and the price on its label. Mutated, shiny and big relics cost more, so they are left alone.
 RELICS = {"enchant relic": r"3[,.]?500", "exalted relic": r"12[,.]?000"}
 ENCHANTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enchants.json")
+# A rod with a Sovereign enchant has a Power Level that sinks while fishing. Relics fill it up again: they don't
+# replace such an enchant. The bar with "85% Power" stands above the hotbar while the rod is in hand.
+POWER = (0.3, 0.825, 0.4, 0.07)
+SOVEREIGN = ("Steady Crown", "Glimmering Crown", "Stonewake Crown", "Immortal Might", "Magnitude Might", "Swift Might",
+             "Menacing Spirit", "Starforged Spirit", "Propensity Spirit")
+POWER_LOW = 50                                      # fill it up from here down
+POWER_EACH = 5                                      # what a plain Enchant Relic adds
+SAYS = (0.2, 0.31, 0.6, 0.055)                      # "Successfully refilled the Power Level for ... by 5%!"
+BOX = (0.3, 0.58, 0.4, 0.15)                        # the game's little question and its buttons
 SLOT_1 = (0.19, 0.893, 0.0685, 0.1)
 RELIC_GRID = (0.19, 0.49, 0.622, 0.385)
 
@@ -86,6 +95,19 @@ def rod_name(card):
         if plain(name) not in ("more", "equip", "equipped"):
             return name
     return None
+
+
+def power_in(text):
+    """The number in "85% Power" or "94.3% Power" (without what comes after the point), or None."""
+    m = re.search(r"(?<![\d.,])(\d[\d.,\s]*)%\s*P[o0]wer", text or "", re.I)
+    m = re.fullmatch(r"(\d{1,3})(?:\s*[.,]\s*\d{1,2})?\s*", m.group(1)) if m else None
+    return int(m.group(1)) if m and int(m.group(1)) <= 100 else None
+
+
+def sovereign_on(slot):
+    """The Sovereign enchant in front of the rod's name on the hotbar, or None."""
+    words = re.sub(r"^1", "", plain(slot))
+    return next((e for e in SOVEREIGN if words.startswith(plain(e))), None)
 
 
 def enchant_on(slot, name):
@@ -196,6 +218,7 @@ class Night(ft.Traveler):
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
     enchanting = False                              # may use plain Enchant Relics (a setting in the app)
+    no_charge = False                               # filling up this rod's Power Level didn't work
     stay = False                                    # fish where you stand: never walk or teleport
     on_deck = False                                 # it went to the deck and nothing took it away since
     checked = False                                 # and it has lined itself up there
@@ -663,7 +686,7 @@ class Night(ft.Traveler):
         m = re.search(r"([\d,.]+)\s*items", self.text((0.175, 0.435, 0.21, 0.04)), re.I)
         return int(re.sub(r"\D", "", m.group(1))) if m else None
 
-    def use_relic(self, name):
+    def use_relic(self, name, again=3):
         """Enchant the rod with the relic in hand. True once the relic is gone."""
         had, was = self.items(), self.text(SLOT_1)
         area = (0.3, 0.33, 0.24, 0.12)
@@ -684,6 +707,13 @@ class Night(ft.Traveler):
             time.sleep(0.4)
             if self.interrupted():
                 return False
+            okay = self.find(r"^\W*okay\W*$", BOX)
+            if okay:                                # "The Altar is still recharging..."
+                self._click(okay[1:])
+                time.sleep(3.0)
+                if again:
+                    return self.use_relic(name, again - 1)
+                break
             go = self.find(r"enchant fishing rod", (0.33, 0.6, 0.19, 0.08))
             if go:                                  # the first time it asks once more, and names the rod
                 said = plain(self.text((0.32, 0.38, 0.36, 0.08)))      # long names take two lines
@@ -705,6 +735,102 @@ class Night(ft.Traveler):
             if enchant_on(self.text(SLOT_1), name) not in (None, enchant_on(was, name)):
                 return True
         return False
+
+    def power(self):
+        """The rod's Power Level, read twice alike. None if it has none, or it can't be read."""
+        last = None
+        for _ in range(6):
+            now = power_in(" ".join(t for t, _, _ in self.read(POWER, 2)))
+            if now is not None and now == last:
+                return now
+            last = now
+            if self.interrupted():
+                break
+            time.sleep(0.4)
+        return None
+
+    def charge(self):
+        """Use the relic in hand for the rod's Power Level. True if the game says it went up, False if it
+        should be tried again (the altar needs a few seconds each time), None if something is not as expected."""
+        button = self.find(r"^\W*enchant rod\W*$", (0.3, 0.33, 0.24, 0.12))
+        if not button or not 0.34 < button[1] < 0.43:       # Sell All is right next to it
+            return None
+        if not sovereign_on(self.text(SLOT_1)) and not sovereign_on(self.text(SLOT_1, 3)):
+            return None                             # on any other rod the relic would change the enchant
+        self._click(button[1:])
+        go = None
+        for _ in range(8):
+            time.sleep(0.4)
+            go = self.find(r"^\W*confirm\W*$", BOX)
+            if go or self.interrupted():
+                break
+        if not go or self.interrupted():
+            return None
+        self._click(go[1:])
+        for look in range(10):
+            time.sleep(0.4)
+            if self.interrupted():
+                return None
+            okay = self.find(r"^\W*okay\W*$", BOX)
+            if okay:                                # "The Altar is still recharging...", or no relic in hand
+                self._click(okay[1:])
+                time.sleep(2.0)
+                return False
+            go = self.find(r"enchant fishing rod", (0.33, 0.6, 0.19, 0.08))
+            if go:                                  # the first time it asks once more
+                self._click(go[1:])
+                time.sleep(0.8)
+                continue
+            if look >= 2 and re.search(r"refilled the p[o0]wer", self.text(SAYS), re.I):
+                return True                         # not at once: the last message stays for a few seconds
+        return None
+
+    def recharge(self):
+        """Fill up the rod's Power Level with plain Enchant Relics, if it has one and it is low."""
+        if not self.enchanting or self.no_charge or self.interrupted():
+            return
+        self.hold_rod()
+        power = self.power()
+        if power is None or power > POWER_LOW:
+            return
+        name = sovereign_on(self.text(SLOT_1))
+        if not name:
+            return
+        note("   %s is at %d%% power, filling it up" % (name, power))
+        start, used = power, 0
+        for turn in range(2):                       # once more if some didn't count
+            left, missed = (100 - power) // POWER_EACH, 0
+            if left <= 0 or not self.open_items():
+                break
+            was_on = self.see_favourites(True)
+            while left > 0 and missed < 5 and not self.interrupted():
+                if not self.relic_held() and not self.pick_relic():
+                    missed = 5                      # none left
+                    break
+                done = self.charge()
+                if done:
+                    left, used, missed = left - 1, used + 1, 0
+                    time.sleep(3.0)                 # the altar has to recharge
+                elif done is None:
+                    self.press_cancel()
+                    missed = 5
+                else:
+                    missed += 1
+            if was_on is False:
+                self.see_favourites(False)
+            self.put_away()
+            if self.interrupted():
+                return
+            now = self.power()
+            if now is None or now <= power:
+                break
+            power = now
+            if missed >= 5:
+                break
+        note("   power now %d%% (%d relics)" % (power, used))
+        if power <= max(start, POWER_LOW):          # it doesn't help here, so don't try before every round
+            note("   it stays as it is until the next rod")
+            self.no_charge = True
 
     def press_cancel(self):
         hit = self.find(r"^\W*cancel\W*$", (0.35, 0.6, 0.32, 0.12))
@@ -1120,7 +1246,7 @@ class Night(ft.Traveler):
         if self.interrupted() == "stop" or not self.to_water():
             return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries = 0
+        self.surge_tries, self.no_charge = 0, False
         since, idle = 0, 0
         while not self.enough():
             if self.buffs_due():
@@ -1129,6 +1255,9 @@ class Night(ft.Traveler):
                 note("   topping up the boosts at Merlin")
                 self.home()
             batch = self.at_most(20)
+            self.recharge()
+            if self.interrupted() == "stop":
+                return "stopped"
             caught, lost = self.fish(q, batch)
             since += caught
             if self.keys.stop.is_set() or self.halted:
@@ -1244,7 +1373,7 @@ class Night(ft.Traveler):
                 note("   couldn't get to %s, skipping it" % (q["place"],))
                 return "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries = 0
+        self.surge_tries, self.no_charge = 0, False
         first, total, idle, gained = now[0], 0, 0, 0
         while True:
             if self.enough():
@@ -1258,6 +1387,9 @@ class Night(ft.Traveler):
             rate = (now[0] - first) / float(total) if total else 0
             batch = 10 if not total else int(min(40, max(10, left / rate if rate else 25)))
             batch = self.at_most(batch)
+            self.recharge()
+            if self.interrupted() == "stop":
+                return "stopped"
             caught, lost = self.fish(q, batch)
             total += caught
             self.keep_place()
