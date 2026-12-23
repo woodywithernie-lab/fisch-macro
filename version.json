@@ -1,5 +1,5 @@
 {
- "version": 8,
+ "version": 9,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "11 more quests, enough to reach 98: Perfect Catches, relics with the Scavenger enchant, and Onirifalx last. Dreambreaker's bar that turns against you is handled now."
+ "notes": "Buying Merlin's boosts works whichever way the camera faces: it turns to him first and reads his whole offer."
 }

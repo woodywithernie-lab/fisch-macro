@@ -53,6 +53,7 @@ GPS_LOOKS = ((GPS_LINE, 2), (GPS_BAND, 1), (GPS_LINE, 3))
 GPS_WIDE = (0.30, 0.80, 0.40, 0.10)
 GPS_SOFT = (((0.36, 0.838, 0.28, 0.036), 2), (GPS_WIDE, 1.5), (GPS_WIDE, 3), (GPS_LINE, 1.5))
 MERLIN = (-950, 222, -985)                 # where the Mystic Mirror lands
+MERLIN_FACING = 303                        # all his words on screen; behind the camera he has no Talk button
 
 # X, Z. From guides (droidgamers.com, stealthygaming.com), except those marked "seen".
 PLACES = {
@@ -923,8 +924,10 @@ class Traveler(fm.Macro):
         Each boost gets a conversation of its own, and is only noted once it was bought.
         If one can't be bought, he is left alone for an hour: fishing works without boosts."""
         done, missed = [], False
+        self.set_zoom()
         for name in self.buffs_wanted():
             for _ in range(2):
+                self.face(MERLIN_FACING)
                 step = self.buy_boost(name)
                 if step is None:
                     done.append(name)
@@ -944,11 +947,14 @@ class Traveler(fm.Macro):
 
     def offer(self, name, wait=8):
         """Which offer Merlin is making: True if it is this boost for 5,000, False if it is
-        anything else, None if none shows. Two looks have to agree."""
-        end, was = time.time() + wait, None
+        anything else, None if none shows. Two looks have to agree. The boost's name fades while
+        the price is still being spelled out, so what earlier looks at the offer read counts too."""
+        end, was, heard = time.time() + wait, None, ""
         while time.time() < end and self.interrupted() != "stop":
             text = " ".join(t for t, _, _ in self.read(MERLIN_TALK))
-            now = is_offer(text, name)
+            if re.search(r"\bdeal\b", text, re.I):
+                heard += " " + text
+            now = is_offer(heard, name)
             if now is not None and now == was:
                 return now
             was = now
