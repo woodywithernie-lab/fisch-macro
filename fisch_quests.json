@@ -207,7 +207,8 @@
   ],
   "sky": "aurora",
   "find": "destiny",
-  "book": "sparkling perf"
+  "book": "sparkling perf",
+  "surge": "sparkling"
  },
  {
   "rod": "Destiny Rod",
@@ -224,7 +225,8 @@
   ],
   "sky": "aurora",
   "find": "destiny",
-  "book": "shiny off"
+  "book": "shiny off",
+  "surge": "shiny"
  },
  {
   "rod": "Destiny Rod",
@@ -236,7 +238,8 @@
   ],
   "sky": "aurora",
   "find": "destiny",
-  "book": "glistening"
+  "book": "glistening",
+  "surge": "sparkling"
  },
  {
   "rod": "Fabulous Rod",
@@ -248,7 +251,8 @@
   ],
   "sky": "aurora",
   "find": "fabulous",
-  "book": "style and"
+  "book": "style and",
+  "surge": "sparkling"
  },
  {
   "rod": "Lemonade Serenade",

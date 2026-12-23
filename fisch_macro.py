@@ -88,6 +88,7 @@ DEFAULTS = {
     # Stopping
     "goal": 0,                     # stop after this many catches (0 = never)
     "keep_sky": "",                # "aurora", "night" or "day": use totems to keep it that way
+    "keep_surge": "",              # "sparkling" or "shiny": keep that totem's event going too
     "rod_name": "",                # label written to catch_log.csv
 
     # Found automatically and remembered (relative to the Roblox window)
@@ -245,10 +246,11 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
+        self.ink = None           # see ink_fill()
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -309,6 +311,27 @@ def slate_marker(rows, scale):
     return hits[0] if len(hits) == 1 else None
 
 
+def ink_fill(row, bright):
+    """
+    The progress bar of the Random Rod is the other way round: light, and it fills up with
+    black. Returns (how much of it is black from the left, vote): the vote is 1 if the bar
+    looks like that, -1 if it is a normal one (white from the left), 0 if it doesn't show.
+    """
+    n = len(row)
+    edge = max(2, n // 25)
+    k = 0
+    while k < n and max(row[k]) <= 48:
+        k += 1
+    vote = 0
+    if edge <= k <= n - edge:
+        rest = row[min(n - 1, k + 2):]              # a pixel or two of the edge is a mix
+        if sum(1 for p in rest if min(p) >= 88) >= 0.9 * len(rest):
+            vote = 1
+    elif k == 0 and all(max(p) >= bright for p in row[:edge]) and all(max(p) < bright for p in row[-edge:]):
+        vote = -1
+    return k / float(n), vote
+
+
 def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w, known=None):
     """
     rgb: strip covering the reel track (w px wide, h px tall).
@@ -344,7 +367,7 @@ def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w, known
     if idx is not None:
         fish = left + idx / scale
 
-    progress = None
+    progress = ink = None
     if 0 <= prog_row < h:
         cx = w / 2.0
         x0, x1 = int(cx - PROG_HALF * track_w * scale), int(cx + PROG_HALF * track_w * scale)
@@ -354,7 +377,10 @@ def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w, known
             if progress < 0.05:                     # some rods (Evil Pitchfork) fill it in dark red
                 progress = max(progress, sum(1 for p in prow if p[0] >= 100 and p[0] >= 3 * p[1]
                                              and p[0] >= 3 * p[2]) / float(len(prow)))
-    return Reading(fish, bar, progress, dim)
+            ink = ink_fill(prow, bright)
+    rd = Reading(fish, bar, progress, dim)
+    rd.ink = ink
+    return rd
 
 
 def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
@@ -988,6 +1014,7 @@ SLOT_STEP = 0.0690                    # from one hotbar slot to the next
 FIRST_ITEM = (0.224, 0.543)
 SECOND_ITEM = (0.293, 0.543)
 CLOSE_BTN = (0.811, 0.388)
+SURGE_SECONDS = 600                   # how long a Sparkling or Shiny Totem lasts
 OPEN_WATER = (0.62, 0.35)
 
 
@@ -1134,7 +1161,7 @@ class Macro(object):
         self.in_front = True
         self.icons = fisch_sky.load_icons()
         self.style = None
-        self.sky = {"event": None, "weather": None, "time": None}
+        self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
         self.bar_known = None                       # the bar's width in this reel
         self.halted = False
@@ -1142,6 +1169,10 @@ class Macro(object):
         self.last_totem = 0.0
         self.last_return = 0.0       # when Roblox was last brought back to the front
         self.aurora_on = False       # an aurora was seen this night
+        self.surge_on = None         # (which, when) of the last Sparkling or Shiny Totem that worked
+        self.surge_tries = 0
+        self.surge_missed = 0        # looks in a row without its star
+        self.last_surge = 0.0
         self.totem_tries = 0         # totems used in a row without the sky changing
         self.bites = []              # how long the last bites took, to notice a failed cast early
         self.wait = float(cfg["after_catch_wait_seconds"])
@@ -1393,6 +1424,7 @@ class Macro(object):
         prev = last_fish = None
         bar_w = None                      # width of the bar while it was bright
         self.bar_known, widths = None, []
+        votes = 0                         # 3 or more: this progress bar fills up with black
         while True:
             r = self.interrupted()
             if r:
@@ -1433,6 +1465,13 @@ class Macro(object):
                         "a_hold": ctl.a_hold / ctl.span, "a_rel": ctl.a_rel / ctl.span}
                 continue
             last_seen = now
+            if rd.ink is not None:
+                if votes < 3:
+                    votes += rd.ink[1]
+                    if votes == 3:
+                        progress_hist = []          # read as a normal bar until now
+                if votes >= 3:
+                    rd.progress = rd.ink[0]
             if self.trace is not None:
                 self.trace.append([round(t0 - start, 4), round(now - start, 4), rd.fish, rd.bar[0], rd.bar[1],
                                    rd.progress, int(self.holding), int(rd.bar is rd.dim)])
@@ -1650,8 +1689,10 @@ class Macro(object):
                 if raw and fisch_sky.remember_unknown(raw):
                     print("   new sky icon saved to sky_unknown.json", flush=True)
                 if sky != self.sky:
-                    print("   sky: %s, %s%s" % (sky["time"], sky["weather"] or "clear",
-                                                ", " + sky["event"] if sky["event"] else ""), flush=True)
+                    more = [sky["event"]] if sky["event"] else []
+                    if sky["surge"] and sky["event"] not in ("shiny surge", "luminous"):
+                        more.append("luminous" if sky["surge"] == "sparkling" else "shiny surge")
+                    print("   sky: " + ", ".join([sky["time"], sky["weather"] or "clear"] + more), flush=True)
                 self.sky = sky
                 return True
             if time.time() >= end or self.interrupted():
@@ -1751,27 +1792,71 @@ class Macro(object):
         return self.rod_held()
 
     def tend_sky(self):
-        """Use a totem if the sky isn't what "keep_sky" asks for."""
-        want = self.cfg.get("keep_sky")
-        if not want or self.totem_tries >= 3 or time.time() - self.last_totem < 30:
+        """Use totems if the sky isn't what "keep_sky" and "keep_surge" ask for."""
+        if not self.tend_time():
+            self.tend_surge()
+
+    def tend_surge(self):
+        """Keep the Night of the Luminous (10% more sparkling fish) or the Shiny Surge (3% more
+        shiny ones) going. Both work by day and night and together with an aurora, but not with
+        each other."""
+        want, now = self.cfg.get("keep_surge"), time.time()
+        if want not in ("sparkling", "shiny") or self.surge_tries >= 3 or now - self.last_surge < 30:
             return
+        if self.sky["time"] is None:
+            return
+        seen = self.sky.get("surge")
+        if seen == want:
+            self.surge_tries = self.surge_missed = 0
+            return
+        self.surge_missed += 1
+        if seen is None and self.surge_on and self.surge_on[0] == want and now - self.surge_on[1] < SURGE_SECONDS \
+                and (self.surge_missed < 6 or self.surge_tries):
+            return                                  # the star can't always be made out
+        self.last_surge, self.surge_missed = now, 0
+        used = self.use_item(want + " totem")
+        if not used and self.interrupted():         # stopped halfway: not the totem's fault
+            self.last_surge = 0.0
+            return
+        print("   %s %s totem" % ("used one" if used else "could not use one", want), flush=True)
+        end = time.time() + (15 if used else 0)
+        while time.time() < end and not self.interrupted():
+            self.read_sky(1.0)
+            if self.sky.get("surge") == want:
+                self.surge_on, self.surge_tries = (want, time.time()), 0
+                return
+            time.sleep(0.5)
+        if used:
+            self.surge_on = (want, time.time())     # it may well be on, with its star hidden
+        self.surge_tries += 1
+        if self.surge_tries >= 3:
+            say(self.cfg, "The %s totems aren't working, so I'll fish without them." % want)
+
+    def tend_time(self):
+        """Aurora, night or day. True if there was something to do for it, so nothing else now."""
+        want = self.cfg.get("keep_sky")
+        if not want or self.totem_tries >= 3:
+            return False
         sky = self.sky
         if sky["time"] not in ("day", "night"):
-            return
+            return True
         if sky["time"] == "day":
             self.aurora_on = False
+            self.surge_missed = max(self.surge_missed, 4)   # in case it went with the night
         elif sky["event"] == "aurora":
             self.aurora_on = True
         if sky["event" if want == "aurora" else "time"] == want or (want == "aurora" and self.aurora_on):
             self.totem_tries = 0                    # an aurora lasts all night, even if its icon
-            return                                  # can't be made out against the background
+            return False                            # can't be made out against the background
+        if time.time() - self.last_totem < 30:
+            return True
         totem = "aurora totem" if want == "aurora" and sky["time"] == "night" else "sundial totem"
         before = dict(sky)
         self.last_totem = time.time()
         used = self.use_item(totem)
         if not used and self.interrupted():         # stopped halfway: not the totem's fault
             self.last_totem = 0.0
-            return
+            return True
         print("   %s %s" % ("used one" if used else "could not use one", totem), flush=True)
         end = time.time() + (25 if used else 0)
         while time.time() < end and not self.interrupted():
@@ -1779,11 +1864,12 @@ class Macro(object):
             if (self.sky["time"], self.sky["event"]) != (before["time"], before["event"]):
                 self.totem_tries, self.last_totem = 0, 0.0
                 self.aurora_on = totem == "aurora totem" and self.sky["time"] == "night"
-                return
+                return True
             time.sleep(0.5)
         self.totem_tries += 1
         if self.totem_tries >= 3:
             say(self.cfg, "The totems aren't working, so I'll fish without them.")
+        return True
 
     def _dialog_open(self):
         x, y, w, h = self.win

@@ -891,6 +891,7 @@ class Night(ft.Traveler):
     def fish(self, q, catches):
         c = self.cfg
         c["goal"], c["rod_name"], c["keep_sky"], c["speak"] = catches, q["rod"], q.get("sky", ""), False
+        c["keep_surge"] = q.get("surge", "")
         self.totem_tries = 0
         if not q.get("place") and not self.aim():
             self.home()
@@ -935,6 +936,7 @@ class Night(ft.Traveler):
                 note("   couldn't get to %s, skipping it" % (q["place"],))
                 return "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
+        self.surge_tries = 0
         first, total, idle, gained = now[0], 0, 0, 0
         while True:
             if self.buffs_due() and not q.get("place"):

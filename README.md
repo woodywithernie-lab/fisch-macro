@@ -74,6 +74,8 @@ Add `--keep night`, `--keep day` or `--keep aurora` and it uses your Sundial and
 python3 fisch_macro.py run --goal 100 --rod "Heaven's Rod" --keep aurora
 ```
 
+For the quests that ask for Sparkling or Shiny fish it also uses the matching totem: a Sparkling Totem for the Night of the Luminous (+10% sparkling) or a Shiny Totem for the Shiny Surge (+3% shiny). Either one runs together with an aurora, but starting one ends the other. For fish that have to be both, it uses the Sparkling Totem. In `fisch_quests.json` this is `"surge": "sparkling"` or `"shiny"`.
+
 It uses no other totems. If three in a row change nothing, it stops trying and just fishes. Using a Sundial for night has been tested in the game; the Aurora Totem step hasn't been yet.
 
 ## Long runs

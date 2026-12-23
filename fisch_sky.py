@@ -86,8 +86,29 @@ def load_icons(path=ICONS):
     return {slot: [(e["name"], _norm(_lines(e["pixels"]))) for e in items] for slot, items in raw.items()}
 
 
+def surge(px, icons):
+    """
+    "shiny", "sparkling" or None. The Shiny Surge and the Night of the Luminous have the same
+    star, in yellow or green, left of the aurora when there is one. Both are looked for in the
+    green part of the picture: over sunlit wood the green star is no brighter than the wood.
+    """
+    def green(x, y):
+        return (px(x, y)[1],) * 3
+
+    for x in (SLOTS["event"], EVENT_2):
+        for look in (green, px):
+            name, score, lead = match(look, x, TOP, icons.get("event", []))
+            if name == "shiny surge" and score >= MATCH["event"] and lead >= LEAD:
+                lines = _lines(patch(green, x, TOP))
+                best = sorted(range(len(lines)), key=lambda i: -lines[i])[:20]
+                spots = [px(x + i % SIZE, TOP + i // SIZE) for i in best]
+                return "sparkling" if sum(p[1] - p[0] for p in spots) > 0 else "shiny"
+    return None
+
+
 def read(px, icons):
-    """px works in reference coordinates. Returns ({slot: name / "unknown" / None}, {slot: pixels})."""
+    """px works in reference coordinates. Returns ({slot: name / "unknown" / None}, {slot: pixels}).
+    The first also says under "surge" which star is out, if any."""
     def look(slot, x):
         name, score, lead = match(px, x, TOP, icons.get(slot, []))
         if score >= MATCH[slot] and lead >= LEAD:
@@ -106,7 +127,18 @@ def read(px, icons):
         if look("event", EVENT_2)[0] == "aurora":
             out["event"] = "aurora"
     if out["time"] is None:                      # HUD hidden: nothing here can be trusted
-        return {"event": None, "weather": None, "time": None}, {}
+        return {"event": None, "weather": None, "time": None, "surge": None}, {}
+    out["surge"] = surge(px, icons)
+    if out["event"] != "aurora":                 # it shows up best in the green part, too
+        for x in (SLOTS["event"], EVENT_2):
+            name, score, lead = match(lambda a, b: (px(a, b)[1],) * 3, x, TOP, icons.get("event", []))
+            if name == "aurora" and score >= MATCH["event"] and lead >= LEAD:
+                out["event"] = "aurora"
+                raw.pop("event", None)
+                break
+    if out["event"] in (None, "unknown", "shiny surge") and out["surge"]:
+        out["event"] = "luminous" if out["surge"] == "sparkling" else "shiny surge"
+        raw.pop("event", None)
     return out, raw
 
 
