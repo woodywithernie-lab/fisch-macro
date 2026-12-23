@@ -1,5 +1,5 @@
 {
- "version": 10,
+ "version": 11,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Uses Sparkling and Shiny Totems for the quests that ask for those fish. Random Rod: its catches count now (its progress bar fills up with black, so every catch looked like a lost fish)."
+ "notes": "Saves your Aurora Totems: no quest uses them now. Buys Merlin's Luck boost even when his speech covers that line. Rejoins by itself if the game hangs on the loading screen. Lemonade Serenade no longer counts toward the 98."
 }

@@ -120,6 +120,7 @@ def plain(text):
 
 PROBLEMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "problems.txt")
 DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quests_done.json")
+LOADING = (0.0, 0.82, 0.4, 0.14)                    # "Taking Too Long? Click Here To Skip!", bottom left
 TRACKER = (0.0, 0.085, 0.36, 0.36)                  # the tracked quests, top left
 
 
@@ -180,6 +181,7 @@ def no_rod(text):
 
 
 class Night(ft.Traveler):
+    home_slots = {name: slot for slot, name in HOTBAR.items()}
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
     enchanting = False                              # may use plain Enchant Relics (a setting in the app)
@@ -328,6 +330,7 @@ class Night(ft.Traveler):
                     self.give_up(">> Rejoin needed.")
                     return False
             end = time.time() + (90 if button else 15)
+            skipped = 0
             while time.time() < end:
                 if self.interrupted() == "stop":
                     return False
@@ -348,6 +351,14 @@ class Night(ft.Traveler):
                     return True
                 elif time.time() > end - 60 and self.dropped():
                     break                           # still no connection: press it again
+                elif time.time() > end - 45 and skipped < 2:
+                    skip = self.find(r"too\s*long|to\s*skip", LOADING)
+                    if skip:                        # the loading screen hangs: press its skip line
+                        self._click(skip[1:])
+                        skipped += 1
+            if self.find(r"too\s*long|to\s*skip", LOADING):
+                self.give_up(">> Rejoin needed.")   # still black: only leaving and joining anew helps
+                return False
             time.sleep(min(60, 5 * attempt))
         note("   couldn't reconnect")
         return False

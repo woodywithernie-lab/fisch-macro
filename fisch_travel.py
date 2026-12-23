@@ -175,6 +175,23 @@ def is_offer(text, name):
     return None                                     # his words are still appearing
 
 
+def beside(words, name):
+    """Where the line of the boost `name` is in Merlin's list, going by its neighbours, or None.
+    His question can be drawn right over the first line. offer() still checks what opened."""
+    at = {}
+    for key, line in dict(BOOST_WORDS, xp=r"\bxp").items():
+        for t, x, y in words:
+            if re.search(line + r"\W*b[o0]{2}", t, re.I):
+                at[key] = (x, y)
+    if name == "luck" and "lure" in at and "xp" in at:
+        x, y, step = at["lure"][0], 2 * at["lure"][1] - at["xp"][1], at["xp"][1] - at["lure"][1]
+    elif name == "lure" and "luck" in at and "xp" in at:
+        x, y, step = at["xp"][0], (at["luck"][1] + at["xp"][1]) / 2, (at["xp"][1] - at["luck"][1]) / 2
+    else:
+        return None
+    return (name, x, y) if 0.02 < step < 0.08 else None
+
+
 def parse_gps(text):
     """(x, y, z) from the GPS line, or None. The line reads "XYZ: -920.3, 129.9, -1360.0 | 0 s/s"."""
     t = re.sub(r"[\u2013\u2014\u2212~=_]+(?=\s?\d)", "-", text).replace("O", "0")
@@ -460,6 +477,7 @@ def read_dots_at(rows, middle, ys, dxs):
 
 class Traveler(fm.Macro):
     here = None                                     # where the last walk ended
+    home_slots = {}                                 # item -> the hotbar slot where the macro keeps it
     soft = False                                    # an ordinary screen, half as sharp as Retina
     dots_ok = False                                 # the GPS could be read dot by dot there (read_dots)
     dots_at = None                                  # where in the picture
@@ -469,6 +487,8 @@ class Traveler(fm.Macro):
         self.far = None                             # a far-off GPS reading, waiting to be confirmed
         self.slots = {}                             # hotbar slot -> item last seen there
         self.known_slots = {}
+        self.unreadable = set()                     # items in the hotbar whose names can't be read
+        self.in_hotbar = False
         self.unread = ""
         self.boost_rest = 0.0                       # no boosts are bought before this time
 
@@ -584,6 +604,8 @@ class Traveler(fm.Macro):
             found = fm.Macro._search(self, name, wait)
             typed = " ".join(w[0] for w in self.read((0.45, 0.425, 0.32, 0.055), 2)).lower()
             if self.interrupted() or re.sub(r"\W", "", name.lower())[:9] in re.sub(r"\W", "", typed):
+                count = " ".join(w[0] for w in self.read((0.16, 0.445, 0.25, 0.06), 2))
+                self.in_hotbar = not any(found) and bool(re.search(r"\b[1-9][\d,.]*\s*items?\b", count, re.I))
                 break
         return found
 
@@ -616,11 +638,33 @@ class Traveler(fm.Macro):
             slot = None if self.inventory_open() else self.slot_of(name)
             if slot or self.interrupted():
                 break
+        if not slot and known and name in self.unreadable and not self.interrupted():
+            return self.light_up(name, known)
         if not slot:
             if known:
                 print("   %s was in slot %d, can't read it now" % (name, known), flush=True)
             return False
         self.known_slots[name] = slot
+        return self.light_up(name, slot)
+
+    def hold_unread(self, name):
+        """The inventory has this item, but shows no box for it: so it is in the hotbar, with a name
+        that can't be read (dark red letters). Take it from its usual slot, unless that slot
+        clearly holds something else."""
+        slot = self.known_slots.get(name) or self.home_slots.get(name)
+        if not slot or self.inventory_open() or self.interrupted():
+            return False
+        text = re.sub(r"\W", "", self.slot_text(slot))
+        if any(other != name and all(part in text for part in other.split()) for other in self.home_slots):
+            return False
+        if not self.light_up(name, slot):
+            return False
+        self.known_slots[name] = slot
+        self.unreadable.add(name)
+        return True
+
+    def light_up(self, name, slot):
+        """Press a hotbar slot's key until the slot shows that it is in your hand."""
         for _ in range(2):
             if self.rod_held(slot):
                 return True
@@ -635,7 +679,11 @@ class Traveler(fm.Macro):
     def use_item(self, name):
         """From the hotbar when it is there, otherwise through the inventory."""
         if not self.hold_slot(name):
-            return fm.Macro.use_item(self, name)
+            self.in_hotbar = False
+            if fm.Macro.use_item(self, name):
+                return True
+            if not self.in_hotbar or not self.hold_unread(name):
+                return False
         self._click(fm.OPEN_WATER)
         time.sleep(1.5)
         self.hold_rod()
@@ -898,7 +946,7 @@ class Traveler(fm.Macro):
         one by one and push each other along, so an early look gives the wrong place."""
         end, was, since = time.time() + wait, None, 0
         while time.time() < end and self.interrupted() != "stop":
-            hit = self.find(pattern, area)
+            hit = pattern(self.read(area)) if callable(pattern) else self.find(pattern, area)
             now = hit and hit[1:]
             if not (now and was and all(abs(a - b) < 0.008 for a, b in zip(now, was))):
                 since, looks = time.time(), 0
@@ -969,7 +1017,7 @@ class Traveler(fm.Macro):
             self.press("e", 0.1)                    # else his list is still open
             if not self.say_to(r"see your shop"):
                 return "see your shop"
-        if not self.say_to(line):
+        if not self.say_to(line) and not self.say_to(lambda words: beside(words, name)):
             return "temporary %s" % name
         right = self.offer(name)
         if not right:

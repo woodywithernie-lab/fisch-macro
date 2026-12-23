@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = os.path.join(HERE, "app_settings.json")
 APP_LOG = os.path.join(HERE, "app_log.txt")
 QUESTS = os.path.join(HERE, "fisch_quests.json")
+LIMITED = {"Lemonade Serenade"}                     # rods whose quests don't count toward the 98
 DONE = os.path.join(HERE, "quests_done.json")
 SERVER = os.path.join(HERE, "private_server.txt")
 LAST_RUN = os.path.join(HERE, "last_run.json")
@@ -1127,7 +1128,8 @@ class App(F.NSObject):
         self.quests = read_json(QUESTS, [])
         done = [tuple(d) for d in read_json(DONE, [])]
         self.finished = set(done)
-        total, goal = self.cfg["mastery_before"] + len(self.finished), self.cfg["mastery_goal"]
+        counted = [q for q in self.finished if q[0] not in LIMITED]
+        total, goal = self.cfg["mastery_before"] + len(counted), self.cfg["mastery_goal"]
         set_text(self.p_total, "Mastery quests: %d of %d" % (total, goal))
         self.p_total_bar.setDoubleValue_(min(1.0, total / float(goal)))
         self.rows = [q for q in self.quests if (q["rod"], q["quest"]) not in self.finished]

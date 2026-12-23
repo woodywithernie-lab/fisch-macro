@@ -24,7 +24,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "heaven"
  },
  {
@@ -40,7 +40,7 @@
    "Lucky",
    "Glimmering Crown"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "heaven"
  },
  {
@@ -113,7 +113,7 @@
    "Breezed",
    "Quality"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "no-life",
   "book": "endless grind"
  },
@@ -142,7 +142,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "trident",
   "book": "elusive"
  },
@@ -156,7 +156,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "spiritbinder",
   "book": "secrets of the"
  },
@@ -173,7 +173,7 @@
    "Breezed",
    "Quality"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "spiritbinder",
   "book": "bulk"
  },
@@ -205,7 +205,7 @@
    "Blessed",
    "Glittered"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "destiny",
   "book": "sparkling perf",
   "surge": "sparkling"
@@ -223,7 +223,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "destiny",
   "book": "shiny off",
   "surge": "shiny"
@@ -236,7 +236,7 @@
    "Blessed",
    "Glittered"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "destiny",
   "book": "glistening",
   "surge": "sparkling"
@@ -249,7 +249,7 @@
    "Blessed",
    "Glittered"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "fabulous",
   "book": "style and",
   "surge": "sparkling"
@@ -350,7 +350,7 @@
    "Lucky",
    "Glimmering Crown"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "mossripper",
   "book": "shadows in"
  },
@@ -364,7 +364,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "zenith",
   "book": "expression"
  },
@@ -376,7 +376,7 @@
    "Sea Overlord",
    "Sea King"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "poseidon rod",
   "book": "wrath of the"
  },
@@ -450,7 +450,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "duskwire",
   "book": "pure chaos"
  },
@@ -525,7 +525,7 @@
    "Controlled",
    "Herculean"
   ],
-  "sky": "aurora",
+  "sky": "",
   "find": "dreambreaker",
   "book": "nightmare",
   "patience": 500
