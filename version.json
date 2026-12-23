@@ -1,5 +1,5 @@
 {
- "version": 11,
+ "version": 12,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Saves your Aurora Totems: no quest uses them now. Buys Merlin's Luck boost even when his speech covers that line. Rejoins by itself if the game hangs on the loading screen. Lemonade Serenade no longer counts toward the 98."
+ "notes": "Steadier reeling for every rod: it now clicks between two pictures, so far more catches should be perfect. Follows Ruinous Oath's bar as it turns red and shrinks, even with slashes across it."
 }

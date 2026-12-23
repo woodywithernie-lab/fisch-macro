@@ -449,6 +449,76 @@ def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
 _BRIGHT_TABLE = None
 
 
+def blood_strip(rgb, w, h, scale, left, rows, track_w):
+    """
+    Ruinous Oath: the longer the fish stays inside, the more the bar shrinks and turns from
+    white over pink to bright red, and black slashes are drawn across it. The bar is
+    everything with a strong red part on the dark track, from its first to its last pixel
+    (a slash or the fish marker only leaves a hole). Returns (fish, (bar left, bar right),
+    colour 0 = white .. 1 = red), or None if there is no such bar.
+    """
+    lines = [_row(rgb, w, y) for y in rows]
+    lo, hi, hits, green = w, -1, 0, 0
+    for row in lines:
+        start = None
+        for i in range(w + 1):
+            on = i < w and row[i][0] >= 190 and abs(row[i][1] - row[i][2]) <= 40 and row[i][0] >= row[i][2] - 8
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                if i - start >= 3 * scale:
+                    lo, hi = min(lo, start), max(hi, i - 1)
+                    hits += i - start
+                    green += sum(row[k][1] for k in range(start, i))
+                start = None
+    width = hi - lo
+    if width <= 0 or not 0.05 * track_w <= width / scale <= 0.92 * track_w or hits < 0.45 * 3 * width:
+        return None
+    rest = lines[1][:lo] + lines[1][hi + 1:]
+    if sum(1 for p in rest if max(p) <= 100) < 0.7 * len(rest):
+        return None
+
+    def marks(row):
+        """Thin blue-grey line, not the grey arrows, the slashes or their blurred edges."""
+        out, start = [], None
+        for i in range(w + 1):
+            on = False
+            if i < w:
+                r, g, b = row[i]
+                on = r <= 160 and b >= 34 and (b - r >= 8 or (r - g >= 15 and b - g >= 6)
+                                               or (r <= 100 and b >= 50))
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                a, z, m = start, i - 1, int(4 * scale)
+                start = None
+                if not 2.5 * scale <= z - a + 1 <= 12 * scale:
+                    continue
+                near = row[max(0, a - m):a] + row[z + 1:z + 1 + m]
+                if any(p[0] <= 110 and p[0] >= 2 * p[2] and p[2] <= 24 for p in near):
+                    continue
+                out.append((a + z) / 2.0)
+        return out
+
+    found = [marks(r) for r in lines]
+    best = (1, None)
+    for k, own in enumerate(found):
+        for x in own:
+            if not 0.015 * w <= x <= 0.985 * w:
+                continue
+            if not lo <= x <= hi:                 # the scenery shines through the track there: be strict
+                r, g, b = lines[1][int(x)]
+                if not (45 <= r <= 95 and r <= g <= b and 12 <= b - r <= 40):
+                    continue
+            votes = sum(1 for other in found if any(abs(x - y) <= 2.5 * scale for y in other))
+            if votes > best[0]:
+                best = (votes, x)
+            elif votes == best[0] and best[1] is not None and abs(best[1] - x) > 2.5 * scale:
+                best = (votes, None)              # two different ones: don't guess
+    fish = left + best[1] / scale if best[1] is not None else None
+    return fish, (left + lo / scale, left + hi / scale), 1.0 - green / float(hits) / 243.0
+
+
 def locate_reel(rgb, w, h, scale, bright=236):
     """
     Find the reel in a capture of the Roblox window (only works while a reel is showing).
@@ -739,6 +809,7 @@ class AdaptiveController(object):
         self.v_start = 0.0
         self.half = 0.1
         self.action = False
+        self.turn = None                  # when the plan wants the button the other way round
 
     # what the rest of the program reports and remembers between reels
     @property
@@ -847,10 +918,14 @@ class AdaptiveController(object):
         xs.append(x1)
         for i in range(len(use) - 2, -1, -1):
             h = use[i + 1][0] - use[i][0]
-            a = accel if self._held(0.5 * (use[i][0] + use[i + 1][0]) - delay) else -accel
-            # going back in time from a state with speed v: x(t-h) = x - v h + a h^2 / 2
-            dx = dx - dv * h + 0.5 * a * h * h
-            dv -= a * h
+            # going back in time from a state with speed v: x(t-h) = x - v h + a h^2 / 2,
+            # in small steps, because the button may change more than once between two pictures
+            parts = max(1, int(math.ceil(h / 0.012)))
+            h /= parts
+            for k in range(parts):
+                a = accel if self._held(use[i + 1][0] - (k + 0.5) * h - delay) else -accel
+                dx = dx - dv * h + 0.5 * a * h * h
+                dv -= a * h
             ts.append(use[i][0] - t1)
             xs.append(use[i][1] - dx)
         n = float(len(ts))
@@ -859,9 +934,15 @@ class AdaptiveController(object):
         v = sum((t - mt) * (x - mx) for t, x in zip(ts, xs)) / var if var > 0 else 0.0
         return mx - v * mt, v
 
+    def turned(self, when):
+        """The button was switched at the planned moment, between two pictures."""
+        self.action = not self.action
+        self.cmds.append((when, self.action))
+
     def update(self, t, fish, bar, now=None):
         """t: when the frame was captured, now: when the decision takes effect."""
         now = t if now is None else now
+        self.turn = None
         x = ((bar[0] + bar[1]) / 2.0 - self.left) / self.span
         f = (fish - self.left) / self.span
         half = (bar[1] - bar[0]) / 2.0 / self.span
@@ -926,7 +1007,7 @@ class AdaptiveController(object):
         steps = int(self.horizon / self.DT)
         best = None
         for first in (True, False):
-            for switch in (2, 4, 7, 11, 16, 22, steps):
+            for switch in (2, 3, 4, 5, 7, 9, 11, 16, 22, steps):
                 if switch > steps:
                     continue
                 px, pv, cost = x0, v0, 0.0
@@ -943,8 +1024,10 @@ class AdaptiveController(object):
                     cost += err * err + (25.0 * over * over if over > 0 else 0.0)
                 cost += 0.3 * pv * pv      # don't end up racing past the fish
                 if best is None or cost < best[0]:
-                    best = (cost, first)
+                    best = (cost, first, switch)
         self.action = best[1]
+        if best[2] < steps and not self.flips:
+            self.turn = now + best[2] * self.DT
         if self.cmds[-1][1] != self.action:
             self.cmds.append((now, self.action))
             del self.cmds[:-40]
@@ -1149,6 +1232,7 @@ class Macro(object):
         self.keys = Hotkeys(cfg)
         self.mouse = mouse.Controller()
         self.holding = False
+        self.turn_lock, self.turn_token, self.turn_done = threading.Lock(), None, None
         self.win = None
         self.geom = None             # (left, right, y) in screen points
         self.pending = None          # a reel position seen once, waiting to be confirmed
@@ -1161,6 +1245,7 @@ class Macro(object):
         self.in_front = True
         self.icons = fisch_sky.load_icons()
         self.style = None
+        self.blood = False
         self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
         self.bar_known = None                       # the bar's width in this reel
@@ -1223,6 +1308,28 @@ class Macro(object):
         elif not down and self.holding:
             self.mouse.release(mouse.Button.left)
         self.holding = down
+
+    def plan_turn(self, when):
+        """Switch the mouse button at this time, even while the next picture is being taken."""
+        token = self.turn_token = object()
+        self.turn_done = None
+
+        def go():
+            with self.turn_lock:
+                if self.turn_token is token:
+                    self.turn_token = None
+                    self.hold(not self.holding)
+                    self.turn_done = time.time()
+
+        timer = threading.Timer(max(0.0, when - time.time()), go)
+        timer.daemon = True
+        timer.start()
+
+    def end_turn(self):
+        """Call off a planned switch. Returns when it happened, or None if it didn't."""
+        with self.turn_lock:
+            self.turn_token, done, self.turn_done = None, self.turn_done, None
+        return done
 
     def tap(self, key, hold=0.02):
         """Press a key by name ("enter", "\\") or Mac virtual keycode, via Quartz.
@@ -1314,6 +1421,13 @@ class Macro(object):
                                self.cfg["bar_min_bright"], tw, self.bar_known)
             if rd.bar is not None and rd.fish is not None:
                 self.style = "white"
+            if self.style == "white" and self.cfg.get("rod_name") not in FLIPPING:
+                red = blood_strip(shot.rgb, shot.size.width, h, scale, left, rows, tw)
+                if red is not None:
+                    if red[2] >= 0.3:
+                        self.blood = True           # this rod's bar turns red
+                    if self.blood:
+                        rd.fish, rd.bar, rd.dim = red[0], red[1], None
         if self.style != "white":
             red = red_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
             if red is not None and red.bar is not None and red.fish is not None:
@@ -1421,17 +1535,21 @@ class Macro(object):
         frames = inside = tracked = 0
         progress_hist = []
         fish_v = bar_v = 0.0
-        prev = last_fish = None
+        prev = last_fish = odd = None
         bar_w = None                      # width of the bar while it was bright
         self.bar_known, widths = None, []
         votes = 0                         # 3 or more: this progress bar fills up with black
         while True:
             r = self.interrupted()
             if r:
+                self.end_turn()
                 self.hold(False)
                 return r, None
             t0 = time.time()
             rd = self.read_reel()
+            done = self.end_turn()
+            if done:
+                ctl.turned(done)
             now = time.time()
             frames += 1
             if rd.bar is not None:
@@ -1483,6 +1601,11 @@ class Macro(object):
                 if last_fish is None:
                     continue
                 rd.fish = last_fish       # marker hidden for a frame: it can't have gone far
+            if self.blood and last_fish is not None and abs(rd.fish - last_fish) > 0.12 * (right - left) \
+                    and (odd is None or abs(rd.fish - odd) > 0.08 * (right - left)):
+                odd, rd.fish = rd.fish, last_fish         # a jump counts once a second frame shows it too
+            else:
+                odd = None
             last_fish = rd.fish
             tracked += 1
             if rd.bar[0] <= rd.fish <= rd.bar[1]:
@@ -1499,6 +1622,8 @@ class Macro(object):
             else:
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time())
             self.hold(want)
+            if ctl.turn is not None and self.holding == want:
+                self.plan_turn(ctl.turn)
 
     # --- logging
     def log_catch(self, result, stats):
@@ -1520,6 +1645,7 @@ class Macro(object):
     def run(self, countdown=5):
         c, k = self.cfg, self.keys
         self.style = None                           # look of this rod's reel: "white" or "red"
+        self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
         k.reset()
         if not self.refresh_window():
             say(c, "I can't find the Roblox window. Open Roblox and join Fisch first.")
