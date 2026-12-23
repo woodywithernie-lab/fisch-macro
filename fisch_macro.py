@@ -100,6 +100,8 @@ MAC_KEYCODES = {"enter": 36, "return": 36, "\\": 42, "1": 18, "space": 49, "dele
 MAC_KEYCODES.update(zip("asdfhgzxcvbqweryt", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17)))
 MAC_KEYCODES.update({"2": 19, "3": 20, "4": 21, "5": 23, "6": 22, "7": 26, "8": 28, "9": 25, "'": 39})
 MAC_KEYCODES.update(zip("oupljknmi", (31, 32, 35, 37, 38, 40, 45, 46, 34)))
+MAC_KEYCODES.update({"0": 29, "=": 24, "-": 27, ",": 43, ".": 47})
+SHIFTED = {":": 41, "<": 43, ">": 47}               # typed with Shift, for the inventory's filters
 
 
 # --------------------------------------------------------------------------- config
@@ -1334,12 +1336,24 @@ class Macro(object):
     def tap(self, key, hold=0.02):
         """Press a key by name ("enter", "\\") or Mac virtual keycode, via Quartz.
         (pynput's keyboard controller is avoided: it crashes alongside the listener.)"""
+        if key in SHIFTED:
+            return self.tap_shifted(SHIFTED[key], hold)
         code = MAC_KEYCODES.get(key, key) if isinstance(key, str) else key
         if not self.gate():
             return
         for down in (True, False):
             event = Quartz.CGEventCreateKeyboardEvent(None, int(code), down)
             Quartz.CGEventSetFlags(event, 0)        # never combine with a held Cmd, Fn, ...
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+            time.sleep(hold)
+
+    def tap_shifted(self, code, hold):
+        if not self.gate():
+            return
+        shift = Quartz.kCGEventFlagMaskShift
+        for key, down, flags in ((56, True, shift), (code, True, shift), (code, False, shift), (56, False, 0)):
+            event = Quartz.CGEventCreateKeyboardEvent(None, key, down)
+            Quartz.CGEventSetFlags(event, flags)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
             time.sleep(hold)
 

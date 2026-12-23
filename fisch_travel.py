@@ -13,6 +13,7 @@ Mac's built-in text recognition, so it can move the character without anybody st
   python fisch_travel.py read                  print all text on the game screen
 Add --focus to bring Roblox to the front first. F10 or Ctrl-C stops it.
 """
+import difflib
 import heapq
 import functools
 import json
@@ -64,7 +65,76 @@ PLACES = {
     "statue": (38, -1013), "forsaken shores": (-2485, 1562), "snowcap": (2612, 2397),
     "ancient isle": (6000, 300), "birch cay": (1650, -2350), "earmark": (1200, 530),
     "haddock rock": (-500, -505), "the arch": (1100, -1250), "harvester spike": (-1260, 1550),
+    # from fischipedia.org
+    "everturn forest": (2365, -2330), "cursed isle": (1860, 1210), "scoria reach": (-4781, -1378),
+    "drylands": (-6200, -1500), "open sea": (-1456, -1604),
 }
+# What the signs out at sea say, where that isn't just the name above.
+SIGNS = {"mushgrove": "mushgrove swamp", "terrapin": "terrapin island", "statue": "statue of sovereignty",
+         "snowcap": "snowcap island", "sunstone": "sunstone island", "moosewood": "moosewood island",
+         "earmark": "earmark island"}
+NO_SIGN = ("sunstone spot", "open sea")
+# Where the Traveler's Whistle goes: (its tab, what to look for there, the steps before it).
+# Its places only open up from certain spots (fischipedia.org).
+WHISTLE = {}
+for _tab, _from, _names in (
+        ("Mariana", ["drive:roslit bay"], ("Volcanic Vents", "Challenger's Deep", "Abyssal Zenith", "Calm Zone",
+                                           "Veil of the Forsaken")),
+        ("Atlantis", ["drive:grand reef"], ("Sunken Depths", "Ethereal Abyss", "Poseidon Temple", "Kraken Lair",
+                                            "Olympian Fissure", "Bellona's Frenzy of War", "Apollo's Song of Light",
+                                            "Poseidon's Storm of Floods", "Zeus' Thunder of Chaos",
+                                            "Hades' Underworld of Indefinite")),
+        ("Vertigo", ["drive:open sea"], ("Vertigo",)),
+        ("Vertigo", ["drive:open sea", "whistle:Vertigo:Vertigo"], ("The Depths", "Crystal Cove")),
+        ("Lost Jungle", ["drive:lost jungle"], ("Toxic Grove", "Living Garden", "Nectar Den")),
+        ("Desolate Deep", ["drive:desolate deep"], ("Desolate Deep", "Brine Pool", "Crimson Cavern",
+                                                    "Luminescent Cavern")),
+        ("Cultist Lair", ["drive:terrapin"], ("Cultist Lair", "Passage of Oaths", "Hall of Whispers", "The Sanctum")),
+        ("Tidefall", ["drive:tidefall"], ("Collapsed Ruins", "Coral Bastion", "Crowned Ruins", "Sunken Reliquary")),
+        ("Others", [], ("Treasure Island",)),
+        ("Others", ["drive:castaway cliffs"], ("Above The Clouds",))):
+    for _name in _names:
+        WHISTLE[_name] = (_tab, re.split("['\u2019]", _name)[0], _from)
+WALKABLE = 260                                      # studs from the deck that it simply walks
+
+
+def sign_place(text):
+    """(place, metres or None) from a sign out at sea: "1824m \u2022 Tidefall", or only "Mushgrove Swamp".
+    The letters stand in front of waves and clouds, so a few of them may be wrong."""
+    m = re.match(r"\W*(\d[\d,.]{0,6})\s*m\b\W*(.*)", text)
+    far, name = (int(re.sub(r"\D", "", m.group(1))), m.group(2)) if m else (None, text)
+    name = re.sub(r"[^a-z]", "", name.lower())
+    if len(name) < 6:
+        return None
+    best = (0, None)
+    for place in PLACES:
+        if place in NO_SIGN:
+            continue
+        for full in {place, SIGNS.get(place, place)}:
+            best = max(best, (difflib.SequenceMatcher(None, name, full.replace(" ", "")).ratio(), place))
+    return (best[1], far) if best[0] >= 0.69 else None
+
+
+def sign_angle(x, aspect):
+    """How many degrees to the right of the middle something is, from where it is on the screen."""
+    return math.degrees(math.atan((2 * x - 1) * math.tan(math.radians(35)) * aspect))
+
+
+def nearest_place(x, z, within=700):
+    """The named island by this position, for the signs. None if there is none."""
+    far, name = min((math.hypot(x - a, z - b), n) for n, (a, b) in PLACES.items() if n not in NO_SIGN)
+    return name if far <= within else None
+
+
+def way_to(spot):
+    """The steps to a saved spot, as Night.go() takes them. After them it walks the rest."""
+    way = spot.get("way") or ""
+    if way in WHISTLE:
+        tab, name, before = WHISTLE[way]
+        return (["deck"] if before else []) + before + ["whistle:%s:%s" % (tab, name)]
+    if math.hypot(spot["x"] - RAILING[0], spot["z"] - RAILING[1]) < WALKABLE and spot["y"] < 330 or way == "walk":
+        return ["deck"]
+    return ["deck", "drive:%d,%d" % (spot["x"], spot["z"])]
 
 
 BUMPS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "travel_bumps.json")
@@ -481,6 +551,8 @@ class Traveler(fm.Macro):
     soft = False                                    # an ordinary screen, half as sharp as Retina
     dots_ok = False                                 # the GPS could be read dot by dot there (read_dots)
     dots_at = None                                  # where in the picture
+    heights = (110, 235)                            # readings outside these heights are misread
+    sea = SWIM_BELOW                                # below this it is swimming
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
         self.down = set()
@@ -894,15 +966,15 @@ class Traveler(fm.Macro):
                 if self.soft and start and not trail:
                     pos = start                     # just teleported: no need to read it
                 elif self.soft and last:
-                    pos = self.near_gps(last, box=self.can_reach(last, way, took, min(40, 8 + 4 * blind)))
+                    pos = self.near_gps(last, *self.heights, box=self.can_reach(last, way, took, min(40, 8 + 4 * blind)))
                 else:
-                    pos = self.near_gps(last)
+                    pos = self.near_gps(last, *self.heights)
                 if pos is None:                     # labels or bright sand behind the numbers
                     blind += 1                      # look elsewhere, but never walk without it
                     if blind > (24 if self.soft else 12):
                         print("   can't read the GPS: %s" % self.unread[:200], flush=True)
                         return trail
-                    if last is None or last[1] < SWIM_BELOW + 3:
+                    if last is None or last[1] < self.sea + 3:
                         self.press("space", 0.4)    # up for air, in case it is in the water
                     if not any(self.rod_held(k) for k in self.slots) and blind % 4 == 3:
                         self.take("gps")
@@ -920,12 +992,12 @@ class Traveler(fm.Macro):
                     break
                 way = bearing(tx - pos[0], tz - pos[2])
                 self.face(way)
-                if pos[1] < SWIM_BELOW:             # swim up first, or it dives under the deck
+                if pos[1] < self.sea:               # swim up first, or it dives under the deck
                     self.press("space", 1.0)
                 if stuck >= 2:                      # around it, left and right in turn
                     self.together((side, "space"), 0.3 * stuck)
                     side = "d" if side == "a" else "a"
-                jump = dist > 15 or stuck or pos[1] < SWIM_BELOW
+                jump = dist > 15 or stuck or pos[1] < self.sea
                 took = max(0.08, min(0.9, dist / 27.0))
                 self.together(("w", "space") if jump else ("w",), took)
                 time.sleep(0.35)
@@ -1031,29 +1103,32 @@ class Traveler(fm.Macro):
         return None
 
     def to_railing(self):
+        return self.stand_at(RAILING[0], 131, RAILING[1], HOME_FACING, 110, 150)
+
+    def stand_at(self, x, y, z, facing, low, high):
         """Stand on one spot just behind the railing, looking at the water. Further back a short
         cast lands on the planks; walking on without the GPS can end in the sea.
         self.astray says whether the GPS clearly showed another place (not just unreadable)."""
         good, here, self.here = False, self.here, None
         self.astray = False
         if self.hold_slot("gps") or self.take("gps"):
-            last, unread, far = (here if self.soft and here else (RAILING[0], 131, RAILING[1])), 0, 0
+            last, unread, far = (here if self.soft and here else (x, y, z)), 0, 0
             way, took, was, still = 0, 0.0, None, 0
             for _ in range(24 if self.dots_ok else 16):
                 if self.interrupted() == "stop":
                     return False
                 time.sleep(0.25)
                 box = self.can_reach(last, way, took, min(40, 8 + 4 * unread)) if self.soft and here else None
-                pos = self.near_gps(last, 110, 150, box)
+                pos = self.near_gps(last, low, high, box)
                 if pos is None:
                     unread += 1
                     if unread > (8 if self.soft else 4):
                         break
                     self.press("right", 0.12)
                     continue
-                dx, dz = RAILING[0] - pos[0], RAILING[1] - pos[2]
+                dx, dz = x - pos[0], z - pos[2]
                 dist = math.hypot(dx, dz)
-                if pos[1] < SWIM_BELOW or dist > 40:
+                if pos[1] < min(SWIM_BELOW, y - 5) or dist > 40:
                     far += 1                        # in the water, somewhere else, or misread
                     if far > 2:
                         self.astray = True
@@ -1072,7 +1147,7 @@ class Traveler(fm.Macro):
                 way, took = bearing(dx, dz), max(0.04, min(0.4, (dist - 0.5) / 27.0))
                 self.face(way)
                 self.press("w", took)
-        self.face(HOME_FACING)
+        self.face(facing)
         self.press("w", 0.05)                       # the character only turns when it steps
         self.hold_rod()
         return good
@@ -1273,6 +1348,61 @@ class Traveler(fm.Macro):
         if all(math.hypot(x - b[0], z - b[1]) > 60 for b in bumps):
             with open(BUMPS_PATH, "w") as f:
                 json.dump(bumps + [(round(x), round(z))], f)
+
+    def signs(self):
+        """[(place, x, metres or None)]: the island names the game shows out at sea. They stand in
+        the direction of the island; the one ahead also says how far it is."""
+        out = []
+        for text, x, _ in self.read((0.0, 0.1, 1.0, 0.5)):
+            got = sign_place(text)
+            if got:
+                out.append((got[0], x, got[1]))
+        return out
+
+    def sail(self, place, limit=600, near=190):
+        """Drive to an island by its sign, for when the GPS can't be read. True once it is there."""
+        aspect = self.win[2] / float(self.win[3])
+        end, lost, best, slow, far = time.time() + limit, 0, None, 0, None
+        print("   the GPS can't be read, steering by the sign for %s" % place.title(), flush=True)
+        try:
+            while time.time() < end and not self.interrupted():
+                mine = next((s for s in self.signs() if s[0] == place), None)
+                if not mine:
+                    self.key("w", False)
+                    lost += 1
+                    if far is not None and far < near * 2.5:    # the sign goes away right by the island
+                        return True
+                    if lost > 34:
+                        print("   no sign for %s in sight" % place.title(), flush=True)
+                        return False
+                    if lost > 3:                    # once can be a misread: only then look around
+                        self.press("d", 0.45)
+                    time.sleep(0.5)
+                    continue
+                lost, err = 0, sign_angle(mine[1], aspect)
+                if far is not None and far < near * 2.5 and abs(err) > 30:
+                    return True                     # already passing it
+                if mine[2] is not None:
+                    far = mine[2]
+                    if far <= near:
+                        return True
+                    slow = slow + 1 if best is not None and far > best - 15 else 0
+                    best = far if best is None else min(best, far)
+                    if slow >= 4:                   # not getting closer: around whatever it is
+                        self.key("w", False)
+                        self.press("s", 2.0)
+                        self.press("d", 0.6)
+                        self.press("w", 3.0)
+                        best, slow = None, 0
+                        continue
+                self.key("w", abs(err) < 50)
+                if abs(err) > 5:
+                    self.press("d" if err > 0 else "a", min(abs(err) / 84.0, 1.0))
+                time.sleep(0.5)
+        finally:
+            self.release_all()
+            self.press("s", 1.0)                    # brake
+        return False
 
     def goto(self, tx, tz):
         """Drive the boat to X, Z. The GPS has to be showing. Returns the last position."""

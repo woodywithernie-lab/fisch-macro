@@ -117,6 +117,23 @@ Hotbar the runner uses: 1 rod, 2 Equipment Bag, 3 Quest Book, 4 GPS, 5 Aurora To
 
 `fisch_hotkeys.py` is the older version without a window.
 
+### More than quests
+
+Four buttons at the top of the small panel choose what Start does: **Quests**, **Money**, **Fish** or **Line-up**.
+Everything here is new in version 13. It was tested with pretend data, not yet in the real game.
+
+- **Setups:** a rod, bait and spot saved together. Money and Fish use the setup you picked with *Use for Money and Fish*.
+- **Spots:** stand at the water, look at it, and press *Save where I stand*. Later the macro goes there by itself: on foot
+  near the harbour deck, otherwise by boat, or with the Traveler's Whistle if you pick a place from its list.
+  If the GPS can't be read at sea, it steers by the island signs.
+- **Money:** fishes nonstop. It sells only after you switch that on. Before every sale it stars what you want to keep,
+  because the game never sells starred things. If it can't make sure of that, it doesn't sell. Everything else in the bag
+  is sold, also older fish. It needs the Sell Anywhere gamepass and never spends Robux.
+- **Line-up:** "stop after this, then go on with that". For example quests for 500 fish, then money for 2 hours.
+- **Fish:** 1,694 fish with the bait, weather, time and season they like. The list comes from
+  [Fischipedia](https://fischipedia.org/wiki/Fish) and stays under its license, CC BY-NC-SA 4.0.
+- **Stats:** for each rod how many fish it caught, how many were perfect and how many it catches in an hour.
+
 ### Updates
 
 The app looks for a new version on its GitHub page when it opens. When there is one, the button on the panel says **Update available**: click it, then **Update now**. The new version is tried out first and the app restarts by itself. Settings, the server link, finished quests, and your quest order and ticks stay. The version before is kept in `.before_update`.

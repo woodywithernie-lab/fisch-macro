@@ -11,6 +11,7 @@ The panel never takes the keyboard away from Roblox and never sits on top of the
 the macro reads the screen. While the bigger window is in front, the macro waits by itself.
 """
 import collections
+import csv
 import ctypes
 import fcntl
 import json
@@ -28,6 +29,7 @@ import objc
 import Quartz
 
 import fisch_macro as fm
+import fisch_travel as ft
 import fisch_update as fu
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,14 +40,25 @@ LIMITED = {"Lemonade Serenade"}                     # rods whose quests don't co
 DONE = os.path.join(HERE, "quests_done.json")
 SERVER = os.path.join(HERE, "private_server.txt")
 LAST_RUN = os.path.join(HERE, "last_run.json")
+SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
+LINEUP = os.path.join(HERE, "lineup.json")
+FISH = os.path.join(HERE, "fisch_fish.json")
+CATCHES = os.path.join(HERE, "catch_log.csv")
+MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("lineup", "Line-up")]
+DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish")]
+UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
+         ("quests", "this many quests"), ("money", "this many C$ earned")]
 LEFT = 6.0                                          # seconds between leaving the game and joining it again
 BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
+WHERE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "here"]
 
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
     "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True,
+    "mode": "quests", "setup": "",
+    "sell": False, "sell_every": 100, "keep_over": 100000, "keep": "relic",
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
 }
 KEY_NAMES = {
@@ -128,6 +141,7 @@ class Status(object):
         self.paused = False
         self.ready = False                          # it listens to Pause from here on
         self.rejoin = False                         # it asks for the game to be opened anew
+        self.tally = ""                             # without a quest: fish, time and C$ so far
 
     def line(self, text):
         s = re.sub(r"^(\d{4}-\d\d-\d\d )?(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip())
@@ -135,6 +149,7 @@ class Status(object):
         if m:
             self.rod, self.quest = m.groups()
             self.have = self.need = 0
+            self.tally = ""
             self.doing = "Getting this quest ready"
             return
         m = re.match(r"(?:at )?(\d+)/(\d+)(?:\.| after)", s)
@@ -173,6 +188,12 @@ class Status(object):
             self.doing = "Setting up the hotbar"
         elif s.startswith("the hotbar is ready"):
             self.doing = "Going to the water"
+        elif s.startswith("tally: "):
+            self.tally = s[7:]
+        elif s.startswith(("sold: ", "not sold: ")):
+            self.doing = s[:1].upper() + s[1:90]
+        elif s.startswith("going to "):
+            self.doing = "Going to " + s[9:].split(":")[0]
         elif s.startswith("topping up the boosts"):
             self.doing = "Buying boosts at Merlin"
         elif s.startswith("the game disconnected"):
@@ -185,7 +206,7 @@ class Record(object):
     """What happened from Start to Stop, for the Last run tab."""
     def __init__(self):
         self.d = {"began": time.time(), "ended": 0.0, "caught": 0, "lost": 0, "rewards": 0, "quests": [],
-                  "buffs": [], "enchants": [], "reconnects": 0, "reopened": 0, "problems": []}
+                  "buffs": [], "enchants": [], "earned": 0, "reconnects": 0, "reopened": 0, "problems": []}
 
     def line(self, text, status):
         s, d = re.sub(r"^(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip()), self.d
@@ -200,6 +221,8 @@ class Record(object):
         m = re.match(r"boosts bought: (.+)", s)
         if m and m.group(1) != "none":
             d["buffs"] += m.group(1).split(", ")
+        elif s.startswith("sold: "):
+            d["earned"] = d.get("earned", 0) + int(re.sub(r"\D", "", s.split("C$")[0]) or 0)
         elif s.startswith("enchanted: "):
             d["enchants"].append("%s: %s" % (status.rod, s[11:].split(" (")[0]))
         elif s.startswith("the game disconnected"):
@@ -224,8 +247,153 @@ def long_run(d):
     out += ["Rewards claimed: %d" % d["rewards"], "Fish: %d caught, %d lost" % (d["caught"], d["lost"]),
             "Merlin buffs bought: %s" % (", ".join(d["buffs"]) or "none"),
             "Enchanted: %s" % (", ".join(d.get("enchants", [])[-6:]) or "nothing"),
+            "Earned by selling: %s C$" % format(d.get("earned", 0), ","),
             "Disconnects: %d" % d["reconnects"], "Game opened again: %d" % d["reopened"], ""]
     return "\n".join(out + (["Needs a look:"] + ["   " + p for p in d["problems"]] if d["problems"] else ["No problems."]))
+
+
+def catch_stats(path=CATCHES, now=None):
+    """The Stats page, from the list of all catches the macro keeps: for each rod how many fish,
+    how many got away, how many were (about) perfect, and how many it catches in an hour."""
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    rods, days = {}, {"today": [0, 0], "all": [0, 0]}
+    was = None
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                try:
+                    at = time.mktime(time.strptime(row["time"], "%Y-%m-%d %H:%M:%S"))
+                    inside = float(row["fish_inside_bar_pct"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                d = rods.setdefault(row["rod"] or "Unknown rod", [0, 0, 0, 0.0, 0])
+                good = row["result"] == "caught"
+                d[0 if good else 1] += 1
+                d[2] += good and inside >= 99.5
+                if was and was[1] == row["rod"] and 0 < at - was[0] < 180:      # not the time in between
+                    d[3] += at - was[0]
+                    d[4] += good
+                was = (at, row["rod"])
+                for k in ("today", "all") if row["time"].startswith(today) else ("all",):
+                    days[k][0 if good else 1] += 1
+    except OSError:
+        pass
+    return rods, days
+
+
+def stats_text(rods, days):
+    if not rods:
+        return "Nothing yet. This page fills up as the macro fishes."
+    out = ["Today: %s caught, %s lost" % tuple(format(v, ",") for v in days["today"]),
+           "All time: %s caught, %s lost" % tuple(format(v, ",") for v in days["all"]), "",
+           "%-28s %7s %7s %8s %9s" % ("Rod", "Caught", "Landed", "Perfect", "Per hour")]
+    for rod, (got, lost, whole, secs, n) in sorted(rods.items(), key=lambda kv: -kv[1][0]):
+        out.append("%-28s %7s %6d%% %7d%% %9s" % (rod[:28], format(got, ","), round(100.0 * got / max(1, got + lost)),
+                                                 round(100.0 * whole / max(1, got)),
+                                                 int(n * 3600 / secs) if secs > 600 else "-"))
+    return "\n".join(out + ["", "Landed: how many of the hooked fish it got.",
+                            "Perfect: the fish never left the bar, as far as the macro saw."])
+
+
+def find_fish(rows, words):
+    """The fish that have all these words somewhere: "night squid", "moosewood legendary"."""
+    words = words.lower().split()
+    return [r for r in rows if all(w in r[-1] for w in words)] if words else list(rows)
+
+
+class Rows(F.NSObject):
+    """What a plain table shows: lists of texts, one per row."""
+    def init(self):
+        self = objc.super(Rows, self).init()
+        self.rows, self.names = [], []
+        self.back = {}
+        return self
+
+    def numberOfRowsInTableView_(self, _):
+        return len(self.rows)
+
+    def tableView_objectValueForTableColumn_row_(self, _, col, i):
+        v = self.rows[i][self.names.index(col.identifier())]
+        return format(v, ",") if isinstance(v, int) else v
+
+    def tableView_shouldEditTableColumn_row_(self, _, __, ___):
+        return False
+
+    def tableView_didClickTableColumn_(self, t, col):
+        """Sort by this column; once more turns it around."""
+        i = self.names.index(col.identifier())
+        if not self.sorts:
+            return
+        self.back[i] = not self.back.get(i, isinstance(self.rows[0][i], int) if self.rows else False) if i in self.back \
+            else isinstance(self.rows[0][i], int) if self.rows else False
+        self.rows.sort(key=lambda r: r[i] if isinstance(r[i], int) else (r[i] == "", r[i].lower()), reverse=self.back[i])
+        t.reloadData()
+    sorts = False
+
+
+def table(columns, x, y, w, h, sorts=False):
+    """(scroll view, table, its Rows) for [(title, width), ...]."""
+    box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(x, y, w, h))
+    t, rows = A.NSTableView.alloc().initWithFrame_(box.bounds()), Rows.alloc().init()
+    rows.sorts = sorts
+    for title, width in columns:
+        col = A.NSTableColumn.alloc().initWithIdentifier_(title)
+        col.setTitle_(title)
+        col.setWidth_(width)
+        col.setEditable_(False)
+        t.addTableColumn_(col)
+        rows.names.append(title)
+    t.setUsesAlternatingRowBackgroundColors_(True)
+    t.setRowHeight_(20)
+    t.setDataSource_(rows)
+    t.setDelegate_(rows)
+    box.setDocumentView_(t)
+    box.setHasVerticalScroller_(True)
+    return box, t, rows
+
+
+def field(text, x, y, w, name, hint=""):
+    f = A.NSTextField.alloc().initWithFrame_(A.NSMakeRect(x, y, w, 24))
+    f.setStringValue_(text)
+    f.setPlaceholderString_(hint)
+    f.setAccessibilityLabel_(name)
+    return f
+
+
+def combo(items, x, y, w, name, hint=""):
+    """A text field with suggestions."""
+    c = A.NSComboBox.alloc().initWithFrame_(A.NSMakeRect(x, y, w, 26))
+    c.addItemsWithObjectValues_(items)
+    c.setCompletes_(True)
+    c.setPlaceholderString_(hint)
+    c.setAccessibilityLabel_(name)
+    return c
+
+
+def popup(items, x, y, w, name):
+    b = A.NSPopUpButton.alloc().initWithFrame_pullsDown_(A.NSMakeRect(x, y, w, 26), False)
+    b.addItemsWithTitles_(items)
+    b.setAccessibilityLabel_(name)
+    return b
+
+
+def number(text):
+    """1000, "2,500", "50k" or "1.5m" as a whole number. 0 if it is none."""
+    m = re.fullmatch(r"\s*([\d,.]*\d)\s*([kmb]?)\s*", str(text).lower())
+    if not m:
+        return 0
+    n, unit = m.groups()
+    if unit:
+        return int(float(n.replace(",", "") if n.count(".") < 2 else 0) * {"k": 1e3, "m": 1e6, "b": 1e9}[unit])
+    return int(float(n)) if re.fullmatch(r"\d+\.\d{1,2}", n) else int(re.sub(r"[,.]", "", n))
+
+
+def short(n):
+    """1234567 as 1.2M"""
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= size:
+            return "%.3g%s" % (n / size, unit)
+    return str(n)
 
 
 class Runner(object):
@@ -370,6 +538,7 @@ def button(text, x, y, w, h, target, action):
 
 
 NIGHT, CARD, EDGE = color(12, 16, 28), color(24, 31, 50), color(46, 58, 88)
+PICKED = color(52, 98, 190)
 SOFT, BLUE, MINT = color(150, 162, 190), color(110, 160, 255), color(126, 231, 160)
 
 
@@ -418,7 +587,7 @@ class Bar(A.NSView):
 
 class Face(A.NSButton):
     """A button that draws itself: "play", "pause" and "stop" are round, "pill" shows its title."""
-    look, tint = "pill", CARD
+    look, tint, size = "pill", CARD, 12.5
 
     def acceptsFirstMouse_(self, _):
         return True                                 # the first click counts, also from another app
@@ -438,7 +607,7 @@ class Face(A.NSButton):
             tint = tint.blendedColorWithFraction_ofColor_(0.25, A.NSColor.blackColor())
         if self.look == "pill":
             rounded(b, 10, tint, EDGE.colorWithAlphaComponent_(fade))
-            how = {A.NSFontAttributeName: A.NSFont.systemFontOfSize_weight_(12.5, A.NSFontWeightMedium),
+            how = {A.NSFontAttributeName: A.NSFont.systemFontOfSize_weight_(self.size, A.NSFontWeightMedium),
                    A.NSForegroundColorAttributeName: A.NSColor.whiteColor().colorWithAlphaComponent_(fade)}
             t = A.NSString.stringWithString_(self.title())
             size = t.sizeWithAttributes_(how)
@@ -511,7 +680,7 @@ def overlaps(a, b):
 
 # --------------------------------------------------------------------------- the app
 
-PW, PH = 206, 510                                   # fits beside the game on a 1440 x 900 screen
+PW, PH = 206, 542                                   # fits beside the game on a 1440 x 900 screen
 
 
 class App(F.NSObject):
@@ -538,8 +707,11 @@ class App(F.NSObject):
         self.recover, self.reopened, self.gone, self.why_ended = None, collections.deque(maxlen=4), 0, ""
         self.message = ""
         self.voice = None
+        self.placing, self.filling, self.where_command = None, False, WHERE
+        self.saved, self.lineup, self.shown_fish = {"setups": [], "spots": []}, [], False
         self.build_panel()
         self.build_window()
+        self.load_setups()
         self.load_quests()
         self.hotkeys = None
         self.refresh()
@@ -569,7 +741,15 @@ class App(F.NSObject):
         p.setBackgroundColor_(NIGHT)
         p.setTitlebarAppearsTransparent_(True)
         v, w = p.contentView(), PW - 24
-        self.p_state = label("Stopped", 12, 484, w, 20, 14, True)
+        self.p_state = label("Stopped", 12, 516, w, 20, 14, True)
+        self.b_modes = []
+        for i, (mode, title) in enumerate(MODES):
+            b = face(title, 8 + i * 48, 484, 46, 24, self, "mode:")
+            b.setTag_(i)
+            b.size = 10.5
+            b.setAccessibilityLabel_("Mode: " + title)
+            self.b_modes.append(b)
+            v.addSubview_(b)
         self.b_main = face("Start", (PW - 84) / 2, 390, 84, 84, self, "main:", "play", MINT)
         self.b_stop = face("Stop", 156, 412, 38, 38, self, "stop:", "stop", RED)
         self.p_stop = label("", 145, 392, 60, 16, 11, tint=SOFT)
@@ -611,16 +791,19 @@ class App(F.NSObject):
     def build_window(self):
         style = A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable | A.NSWindowStyleMaskMiniaturizable
         n = self.window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            A.NSMakeRect(0, 0, 640, 470), style, A.NSBackingStoreBuffered, False)
+            A.NSMakeRect(0, 0, 760, 470), style, A.NSBackingStoreBuffered, False)
         n.setTitle_("Fisch Macro: quests and settings")
         n.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameDarkAqua))
         n.setReleasedWhenClosed_(False)
         n.setDelegate_(self)
         n.setBackgroundColor_(NIGHT)
         n.setTitlebarAppearsTransparent_(True)
-        tabs = self.tabs = A.NSTabView.alloc().initWithFrame_(A.NSMakeRect(8, 6, 624, 458))
+        tabs = self.tabs = A.NSTabView.alloc().initWithFrame_(A.NSMakeRect(8, 6, 744, 458))
         n.contentView().addSubview_(tabs)
-        for name, view in (("Quests", self.quest_tab()), ("Last run", self.run_tab()), ("Log", self.log_tab()), ("Settings", self.settings_tab()),
+        tabs.setDelegate_(self)
+        for name, view in (("Quests", self.quest_tab()), ("Line-up", self.lineup_tab()), ("Setups", self.setup_tab()),
+                           ("Money", self.money_tab()), ("Fish", self.fish_tab()), ("Stats", self.stats_tab()),
+                           ("Last run", self.run_tab()), ("Log", self.log_tab()), ("Settings", self.settings_tab()),
                            ("Updates", self.update_tab())):
             item = A.NSTabViewItem.alloc().initWithIdentifier_(name)
             item.setLabel_(name)
@@ -629,14 +812,14 @@ class App(F.NSObject):
 
     @objc.python_method
     def page(self):
-        return A.NSView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 604, 412))
+        return A.NSView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 724, 412))
 
     @objc.python_method
     def quest_tab(self):
         v = self.page()
-        box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(8, 62, 588, 342))
+        box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(8, 62, 708, 342))
         t = self.table = A.NSTableView.alloc().initWithFrame_(box.bounds())
-        for name, title, width in (("on", "Do it", 44), ("rod", "Rod", 180), ("quest", "Quest", 230), ("state", "", 90)):
+        for name, title, width in (("on", "Do it", 44), ("rod", "Rod", 210), ("quest", "Quest", 300), ("state", "", 90)):
             col = A.NSTableColumn.alloc().initWithIdentifier_(name)
             col.setTitle_(title or "Status")
             col.setWidth_(width)
@@ -661,6 +844,349 @@ class App(F.NSObject):
                             12, 8, 580, 16, 11, tint=A.NSColor.secondaryLabelColor()))
         return v
 
+    # --- the line-up
+    @objc.python_method
+    def lineup_tab(self):
+        v = self.page()
+        soft = A.NSColor.secondaryLabelColor()
+        box, self.l_table, self.l_rows = table((("Do", 130), ("Setup", 210), ("Until", 300)), 8, 176, 708, 228)
+        self.l_do = popup([t for _, t in DOES], 60, 136, 130, "What to do")
+        self.l_setup = popup(["As I am"], 262, 136, 200, "With which setup")
+        self.l_until = popup([t for _, t in UNTIL], 60, 104, 220, "Until when")
+        self.l_n = field("", 290, 106, 100, "How many", "how many")
+        self.l_note = label("", 14, 30, 700, 34, 12, tint=soft, wrap=True)
+        for x in (box, label("Do", 14, 140, 44, 18, 12.5), self.l_do, label("Setup", 212, 140, 48, 18, 12.5), self.l_setup,
+                  label("Until", 14, 108, 44, 18, 12.5), self.l_until, self.l_n,
+                  button("Add to the line-up", 400, 104, 160, 26, self, "lineAdd:"),
+                  button("Move up", 8, 68, 96, 26, self, "lineUp:"), button("Move down", 104, 68, 106, 26, self, "lineDown:"),
+                  button("Remove", 210, 68, 96, 26, self, "lineRemove:"), self.l_note,
+                  label("Pick Line-up on the small panel to use it. It goes from top to bottom, then stops. "
+                        "Changes count from the next Start.", 14, 8, 700, 16, 11, tint=soft)):
+            v.addSubview_(x)
+        return v
+
+    @objc.python_method
+    def show_lineup(self):
+        self.lineup = [x for x in read_json(LINEUP, []) if x.get("do") in dict(DOES)]
+        names = dict(DOES)
+        rows = []
+        for x in self.lineup:
+            u = x.get("until") or {}
+            unit = {"fish": "%s fish", "minutes": "%s minutes", "quests": "%s quests finished", "money": "%s C$ earned"}
+            rows.append([names[x["do"]], "-" if x["do"] == "quests" else x.get("setup") or "As I am",
+                         unit[u["what"]] % format(u["n"], ",") if u.get("what") in unit and u.get("n") else
+                         "all are finished" if x["do"] == "quests" else "you press Stop"])
+        self.l_rows.rows = rows
+        self.l_table.reloadData()
+        keep = self.l_setup.titleOfSelectedItem()
+        self.l_setup.removeAllItems()
+        self.l_setup.addItemsWithTitles_(["As I am"] + [x["name"] for x in self.saved["setups"]])
+        if keep:
+            self.l_setup.selectItemWithTitle_(keep)
+        self.l_setup.selectItemAtIndex_(max(0, self.l_setup.indexOfSelectedItem()))
+
+    @objc.python_method
+    def change_lineup(self, rows, pick=None):
+        write_json(LINEUP, rows)
+        self.show_lineup()
+        if pick is not None and rows:
+            self.l_table.selectRowIndexes_byExtendingSelection_(F.NSIndexSet.indexSetWithIndex_(pick), False)
+
+    def lineAdd_(self, _):
+        do, what = DOES[self.l_do.indexOfSelectedItem()][0], UNTIL[self.l_until.indexOfSelectedItem()][0]
+        n, note = number(self.l_n.stringValue()), "Added."
+        if what and not n:
+            return self.l_note.setStringValue_("Type how many, for example 500 or 2m.")
+        if what == "quests" and do != "quests":
+            return self.l_note.setStringValue_("Only Quests can end after a number of quests.")
+        if what == "money" and (do != "money" or not self.cfg["sell"]):
+            return self.l_note.setStringValue_("C$ only count in Make money, with selling switched on (Money tab).")
+        step = {"do": do, "until": {"what": what, "n": n} if what else None}
+        if do != "quests" and self.l_setup.indexOfSelectedItem() > 0:
+            step["setup"] = self.l_setup.titleOfSelectedItem()
+        if self.lineup and not self.lineup[-1].get("until") and self.lineup[-1]["do"] != "quests":
+            note = "Added, but the step above it only ends when you press Stop, so this one never comes."
+        self.change_lineup(self.lineup + [step], len(self.lineup))
+        self.l_note.setStringValue_(note)
+
+    @objc.python_method
+    def line_move(self, step):
+        i = self.l_table.selectedRow()
+        j = i + step
+        if 0 <= i < len(self.lineup) and 0 <= j < len(self.lineup):
+            rows = list(self.lineup)
+            rows[i], rows[j] = rows[j], rows[i]
+            self.change_lineup(rows, j)
+
+    def lineUp_(self, _):
+        self.line_move(-1)
+
+    def lineDown_(self, _):
+        self.line_move(1)
+
+    def lineRemove_(self, _):
+        i = self.l_table.selectedRow()
+        if 0 <= i < len(self.lineup):
+            self.change_lineup(self.lineup[:i] + self.lineup[i + 1:], min(i, len(self.lineup) - 2) if len(self.lineup) > 1 else None)
+
+    # --- setups and spots
+    @objc.python_method
+    def setup_tab(self):
+        v = self.page()
+        soft = A.NSColor.secondaryLabelColor()
+        rods = sorted({q["rod"] for q in read_json(QUESTS, [])})
+        baits = sorted({b.strip() for f in read_json(FISH, {}).get("fish", []) for b in f[3].split(",") if b.strip()})
+        box, self.s_table, self.s_rows = table((("Setup", 170), ("Rod", 200), ("Bait", 130), ("Spot", 160)), 8, 262, 708, 142)
+        self.s_name = field("", 66, 226, 170, "Name of the setup", "Name")
+        self.s_rod = combo(rods, 290, 225, 200, "Rod", "the rod you hold")
+        self.s_bait = combo(baits, 540, 225, 176, "Bait", "as it is")
+        self.s_spot = popup(["The harbour deck"], 62, 192, 178, "Spot")
+        self.s_note = label("", 14, 126, 700, 32, 12, tint=soft, wrap=True)
+        self.w_name = field("", 66, 60, 170, "Name of the spot", "Name")
+        self.w_way = popup(["Walk or boat, it decides"] + ["Whistle: " + n for n in sorted(ft.WHISTLE)], 308, 59, 236,
+                           "How to get there")
+        self.w_spots = popup(["No spots yet"], 62, 26, 178, "Your spots")
+        self.b_here = button("Save where I stand", 552, 59, 160, 26, self, "spotSave:")
+        for x in (box, label("Name", 14, 230, 50, 18, 12.5), self.s_name, label("Rod", 254, 230, 36, 18, 12.5), self.s_rod,
+                  label("Bait", 504, 230, 36, 18, 12.5), self.s_bait, label("Spot", 14, 196, 50, 18, 12.5), self.s_spot,
+                  button("Save setup", 250, 192, 110, 26, self, "setupSave:"), button("Remove", 360, 192, 90, 26, self, "setupRemove:"),
+                  button("Use for Money and Fish", 450, 192, 190, 26, self, "setupUse:"), self.s_note,
+                  label("Spots", 14, 100, 300, 20, 14, True),
+                  label("Name", 14, 64, 50, 18, 12.5), self.w_name, label("Get there", 248, 64, 62, 18, 12.5), self.w_way,
+                  self.b_here, label("Saved", 14, 30, 50, 18, 12.5), self.w_spots,
+                  button("Remove spot", 246, 26, 120, 26, self, "spotRemove:"),
+                  label("Stand at the water, look at it, then press Save where I stand. It reads the GPS.",
+                        14, 6, 700, 16, 11, tint=soft)):
+            v.addSubview_(x)
+        self.s_table.setTarget_(self)
+        self.s_table.setAction_("setupPick:")
+        return v
+
+    @objc.python_method
+    def load_setups(self):
+        saved = read_json(SETUPS, {})
+        self.saved = {"setups": [x for x in saved.get("setups", []) if x.get("name")],
+                      "spots": [x for x in saved.get("spots", []) if x.get("name")]}
+        self.show_setups()
+
+    @objc.python_method
+    def show_setups(self):
+        spots = [x["name"] for x in self.saved["spots"]]
+        self.s_rows.rows = [[("\u2713 " if x["name"] == self.cfg["setup"] else "") + x["name"], x.get("rod") or "the rod you hold",
+                             x.get("bait") or "as it is", x.get("spot") if x.get("spot") in spots else "The harbour deck"]
+                            for x in self.saved["setups"]]
+        self.s_table.reloadData()
+        for p, items in ((self.s_spot, ["The harbour deck"] + spots), (self.w_spots, spots or ["No spots yet"])):
+            keep = p.titleOfSelectedItem()
+            p.removeAllItems()
+            p.addItemsWithTitles_(items)
+            if keep in items:
+                p.selectItemWithTitle_(keep)
+        self.show_lineup()
+
+    @objc.python_method
+    def keep_setups(self, note):
+        write_json(SETUPS, self.saved)
+        self.show_setups()
+        self.s_note.setStringValue_(note)
+
+    def setupPick_(self, _):
+        i = self.s_table.selectedRow()
+        if 0 <= i < len(self.saved["setups"]):
+            x = self.saved["setups"][i]
+            self.s_name.setStringValue_(x["name"])
+            self.s_rod.setStringValue_(x.get("rod", ""))
+            self.s_bait.setStringValue_(x.get("bait", ""))
+            self.s_spot.selectItemWithTitle_(x.get("spot") or "The harbour deck")
+            self.s_spot.selectItemAtIndex_(max(0, self.s_spot.indexOfSelectedItem()))
+
+    def setupSave_(self, _):
+        name, rod, bait = (str(f.stringValue()).strip() for f in (self.s_name, self.s_rod, self.s_bait))
+        if not name:
+            return self.s_note.setStringValue_("Give the setup a name first.")
+        if bait and not rod:
+            return self.s_note.setStringValue_("Pick a rod too. The bait is put on together with it.")
+        new = {"name": name, "rod": rod, "bait": bait,
+               "spot": self.s_spot.titleOfSelectedItem() if self.s_spot.indexOfSelectedItem() > 0 else ""}
+        old = [x["name"] for x in self.saved["setups"]]
+        if name in old:
+            self.saved["setups"][old.index(name)] = new
+        else:
+            self.saved["setups"].append(new)
+        self.keep_setups("Saved.")
+
+    def setupRemove_(self, _):
+        i = self.s_table.selectedRow()
+        if 0 <= i < len(self.saved["setups"]):
+            gone = self.saved["setups"].pop(i)["name"]
+            if self.cfg["setup"] == gone:
+                self.cfg["setup"] = ""
+                self.save()
+            self.keep_setups("Removed %s." % gone)
+
+    def setupUse_(self, _):
+        i = self.s_table.selectedRow()
+        if 0 <= i < len(self.saved["setups"]):
+            self.cfg["setup"] = self.saved["setups"][i]["name"]
+            self.save()
+            self.show_setups()
+            self.s_note.setStringValue_("Money and Fish on the small panel now use %s." % self.cfg["setup"])
+        else:
+            self.s_note.setStringValue_("Click a setup in the list first.")
+
+    def spotSave_(self, _):
+        """Let the runner read where the character stands, while the window waits."""
+        name = str(self.w_name.stringValue()).strip()
+        if not name:
+            return self.s_note.setStringValue_("Give the spot a name first.")
+        if self.runner.running() or self.recover or self.joining or self.placing:
+            return self.s_note.setStringValue_("Stop the macro first.")
+        if not fm.roblox_window() and self.where_command is WHERE:
+            return self.s_note.setStringValue_("Fisch isn't open.")
+        i = self.w_way.indexOfSelectedItem()
+        self.placing = {"name": name, "way": sorted(ft.WHISTLE)[i - 1] if i > 0 else "", "said": None}
+        self.b_here.setEnabled_(False)
+        self.s_note.setStringValue_("Reading the GPS. Leave the mouse alone for a moment.")
+        job = self.placing
+
+        def work():
+            try:
+                got = subprocess.run(self.where_command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+                job["said"] = got.stdout.decode("utf-8", "replace")
+            except (OSError, subprocess.TimeoutExpired):
+                job["said"] = ""
+        threading.Thread(target=work, daemon=True).start()
+
+    @objc.python_method
+    def spot_read(self):
+        """From the timer, once the runner has said where it stands."""
+        job, self.placing = self.placing, None
+        self.b_here.setEnabled_(True)
+        m = re.search(r"^SPOT (\[.+\])$", job["said"], re.M)
+        if not m:
+            missing = re.search(r"^Missing permission.*", job["said"], re.M)
+            return self.s_note.setStringValue_(missing.group(0) if missing else
+                                               "The GPS couldn't be read here. Take one step to the side and try again.")
+        x, y, z, facing = json.loads(m.group(1))
+        self.saved["spots"] = [q for q in self.saved["spots"] if q["name"] != job["name"]]
+        self.saved["spots"].append({"name": job["name"], "x": x, "y": y, "z": z, "facing": facing, "way": job["way"]})
+        self.w_name.setStringValue_("")
+        self.keep_setups("Saved %s at %d, %d, %d." % (job["name"], x, y, z))
+
+    def spotRemove_(self, _):
+        i = self.w_spots.indexOfSelectedItem()
+        if 0 <= i < len(self.saved["spots"]):
+            gone = self.saved["spots"].pop(i)["name"]
+            for x in self.saved["setups"]:
+                if x.get("spot") == gone:
+                    x["spot"] = ""
+            self.keep_setups("Removed %s." % gone)
+
+    # --- money
+    @objc.python_method
+    def money_tab(self):
+        v = self.page()
+        soft = A.NSColor.secondaryLabelColor()
+        self.c_sell = A.NSButton.checkboxWithTitle_target_action_("Sell fish while making money", self, "sell:")
+        self.c_sell.setFrame_(A.NSMakeRect(16, 372, 560, 22))
+        self.c_sell.setState_(1 if self.cfg["sell"] else 0)
+        self.m_every = field(format(self.cfg["sell_every"], ","), 250, 330, 110, "Sell after this many fish")
+        self.m_over = field(format(self.cfg["keep_over"], ","), 250, 296, 110, "Keep everything worth at least")
+        self.m_keep = field(self.cfg["keep"], 250, 262, 300, "Also keep", "relic, secret, shiny")
+        self.m_note = label("", 16, 190, 690, 32, 12, tint=soft, wrap=True)
+        for x in (self.c_sell, label("Sell after this many fish", 16, 334, 230, 18, 12.5), self.m_every,
+                  label("Keep everything worth at least (C$)", 16, 300, 230, 18, 12.5), self.m_over,
+                  label("Also keep (rarities or words)", 16, 266, 230, 18, 12.5), self.m_keep,
+                  button("Save", 246, 226, 90, 26, self, "moneySave:"), self.m_note,
+                  label("Before each sale it stars everything you want to keep, and the game never sells starred things. "
+                        "Everything else in your bag is sold, also older fish. If it can't make sure the right things "
+                        "are starred, it doesn't sell. It needs the Sell Anywhere gamepass and never spends Robux.",
+                        16, 110, 690, 64, 12, tint=soft, wrap=True)):
+            v.addSubview_(x)
+        return v
+
+    def sell_(self, sender):
+        self.cfg["sell"] = bool(sender.state())
+        self.save()
+        self.m_note.setStringValue_("It sells from the next Start in Money mode." if self.cfg["sell"] else "It won't sell anything.")
+
+    def moneySave_(self, _):
+        every, over = number(self.m_every.stringValue()), number(self.m_over.stringValue())
+        words = [w.strip().lower() for w in str(self.m_keep.stringValue()).split(",") if w.strip()]
+        bad = [w for w in words if not re.fullmatch(r"[a-z0-9' ]{2,24}", w)]
+        if every < 10 or bad:
+            return self.m_note.setStringValue_("At least 10 fish between sales." if every < 10 else
+                                               "Only letters and numbers in: %s" % ", ".join(bad))
+        if "relic" not in words:
+            words.insert(0, "relic")                # they are for enchanting
+        self.cfg.update(sell_every=every, keep_over=over, keep=", ".join(words))
+        self.m_keep.setStringValue_(self.cfg["keep"])
+        self.save()
+        self.m_note.setStringValue_("Saved. Relics are always kept.")
+
+    # --- the fish index
+    @objc.python_method
+    def fish_tab(self):
+        v = self.page()
+        self.f_find = A.NSSearchField.alloc().initWithFrame_(A.NSMakeRect(8, 378, 420, 26))
+        self.f_find.setPlaceholderString_("Fish, place, bait or weather, like: night squid")
+        self.f_find.setAccessibilityLabel_("Search the fish")
+        self.f_find.setSendsSearchStringImmediately_(True)
+        self.f_find.setTarget_(self)
+        self.f_find.setAction_("fishFind:")
+        self.f_count = label("", 440, 382, 276, 18, 12, tint=A.NSColor.secondaryLabelColor())
+        box, self.f_table, self.f_rows = table((("Fish", 112), ("Rarity", 62), ("Where", 98), ("Bait", 68), ("Weather", 52),
+                                                ("Time", 40), ("Season", 56), ("C$", 60)), 8, 26, 708, 344, sorts=True)
+        self.f_source = label("", 12, 5, 700, 16, 11, tint=A.NSColor.secondaryLabelColor())
+        for x in (self.f_find, self.f_count, box, self.f_source):
+            v.addSubview_(x)
+        self.fish = None
+        return v
+
+    @objc.python_method
+    def show_fish(self):
+        if self.fish is None:
+            got = read_json(FISH, {})
+            if not got.get("fish"):
+                self.f_count.setStringValue_("The fish list is being downloaded" if self.repo else "The fish list is missing")
+                return self.fill_in()
+            self.fish = [r + [" ".join(str(c) for c in r[:7]).lower()] for r in got["fish"]]
+            self.f_source.setStringValue_("From %s, %s. Empty means any. Click a title to sort." % (got["source"], got["date"]))
+        self.f_rows.rows = find_fish(self.fish, str(self.f_find.stringValue()))
+        self.f_count.setStringValue_("%s fish" % format(len(self.f_rows.rows), ","))
+        self.f_table.reloadData()
+
+    def fishFind_(self, _):
+        self.show_fish()
+
+    @objc.python_method
+    def fill_in(self):
+        """An older version's updater leaves out files it doesn't know. Fetch them now."""
+        if self.filling or not self.repo or os.path.exists(FISH):
+            return
+        self.filling = True
+
+        def work():
+            try:
+                fu.fill_in()
+            except Exception:                       # no internet: the next try is when the Fish tab opens
+                pass
+            self.filling = False
+        threading.Thread(target=work, daemon=True).start()
+
+    @objc.python_method
+    def stats_tab(self):
+        v, self.stats_view = self.text_page("Stats", A.NSFont.userFixedPitchFontOfSize_(12))
+        return v
+
+    def tabView_didSelectTabViewItem_(self, _, item):
+        if item.identifier() == "Fish":
+            self.show_fish()
+        elif item.identifier() == "Stats":
+            self.stats_view.setString_(stats_text(*catch_stats()))
+        elif item.identifier() == "Setups":
+            self.show_setups()
+
     @objc.python_method
     def run_tab(self):
         v, self.run_view = self.text_page("Last run", A.NSFont.systemFontOfSize_(13))
@@ -674,8 +1200,8 @@ class App(F.NSObject):
     @objc.python_method
     def text_page(self, name, font):
         v = self.page()
-        box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(8, 8, 588, 396))
-        t = A.NSTextView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 570, 396))
+        box = A.NSScrollView.alloc().initWithFrame_(A.NSMakeRect(8, 8, 708, 396))
+        t = A.NSTextView.alloc().initWithFrame_(A.NSMakeRect(0, 0, 690, 396))
         t.setEditable_(False)
         t.setFont_(font)
         t.setAutoresizingMask_(A.NSViewWidthSizable)
@@ -820,6 +1346,7 @@ class App(F.NSObject):
             F.NSActivityUserInitiatedAllowingIdleSystemSleep, "Shows and controls the macro")
         self.place_panel(True)
         self.panel.orderFrontRegardless()
+        self.fill_in()
 
     @objc.python_method
     def say(self, text):
@@ -850,6 +1377,12 @@ class App(F.NSObject):
                 return self.say("Already running")
             if self.installing:
                 return self.say("Updating, one moment")
+            if self.placing:
+                return self.say("Reading where you stand, one moment")
+            if self.cfg["mode"] == "lineup" and not self.lineup:
+                self.message = "Error: the line-up is empty. Fill it under Quests and settings"
+                self.refresh()
+                return
             if r.command is RUN and not fm.roblox_window():
                 self.message = "Error: Fisch isn't open. Press Join Fisch first"
                 self.refresh()
@@ -908,6 +1441,8 @@ class App(F.NSObject):
         self.was_running = now
         if self.joining:
             self.join_step()
+        if self.placing and self.placing["said"] is not None:
+            self.spot_read()
         if self.recover:
             self.recovering()
         if self.repo and not now and not self.recover and time.time() - self.looked > 6 * 3600 and not self.new:
@@ -1079,13 +1614,28 @@ class App(F.NSObject):
         set_text(self.p_state, "\u25cf  " + state)
         self.p_state.setTextColor_(tint)
         set_text(self.p_doing, doing)
-        set_text(self.p_rod, s.rod or "No quest yet")
-        set_text(self.p_quest, s.quest)
-        set_text(self.p_count, "%d of %d" % (s.have, s.need) if s.need else "Count not read yet")
-        share = s.have / float(s.need) if s.need else 0.0
+        rod, quest = s.rod or "No quest yet", s.quest
+        free = quest in ("Making money", "Just fishing")
+        mode = self.cfg["mode"]
+        if not r.running() and not self.recover and (mode != "quests" or free):     # what Start will do
+            rod = dict(MODES)[mode] if mode in ("quests", "lineup") else self.cfg["setup"] or "The rod you hold"
+            quest = ("%d step%s, one after the other" % (len(self.lineup), "" if len(self.lineup) == 1 else "s")
+                     if mode == "lineup" else "Your quest list" if mode == "quests" else "Making money" if mode == "money"
+                     else "Just fishing")
+            free = True
+        set_text(self.p_rod, rod)
+        set_text(self.p_quest, quest)
+        money = re.search(r"([\d,]+) C\$ earned \(([\d,]+)", s.tally) if free else None
+        set_text(self.p_count, (s.tally.split(" min")[0] + " min" if s.tally else "") if free else "%d of %d" % (s.have, s.need) if s.need else "Count not read yet")
+        share = s.have / float(s.need) if s.need and not free else 0.0
+        for b, (name, _) in zip(self.b_modes, MODES):
+            b.wear("pill", PICKED if name == mode else CARD)
+            if bool(b.isEnabled()) == r.running():
+                b.setEnabled_(not r.running())
         if self.p_bar.doubleValue() != share:
             self.p_bar.setDoubleValue_(share)
-        set_text(self.p_fish, "Caught %d   Lost %d" % (s.caught, s.lost))
+        set_text(self.p_fish, "%s C$, %s an hour" % tuple(short(number(g)) for g in money.groups()) if money else
+                 "Caught %d   Lost %d" % (s.caught, s.lost))
         set_text(self.p_sky, "Sky: " + s.sky if s.sky else "")
         k = self.cfg["hotkeys"]
         if not r.running():
@@ -1291,10 +1841,17 @@ class App(F.NSObject):
     def stop_(self, _):
         self.do("stop")
 
+    def mode_(self, sender):
+        if not self.runner.running():
+            self.cfg["mode"], self.message = MODES[sender.tag()][0], ""
+            self.save()
+            self.refresh()
+
     def more_(self, _):
         if self.new:
             self.tabs.selectTabViewItemWithIdentifier_("Updates")
         self.load_quests()
+        self.load_setups()
         self.show_link()
         self.show_log()
         self.show_run()

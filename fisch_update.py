@@ -21,6 +21,7 @@ START = "Start Fisch Macro.command"
 FILES = ["fisch_app.py", "fisch_macro.py", "fisch_night.py", "fisch_sky.py", "fisch_travel.py", "fisch_update.py",
          "fisch_quests.json", "sky_icons.json", "README.md", START, "version.json"]
 ONLY_IF_MISSING = ["fisch_config.json"]             # each Mac learns its own
+EXTRAS = ["fisch_fish.json"]                        # came later: an older updater leaves these out
 PAGE = "https://codeload.github.com/%s/zip/refs/heads/main"
 CURL = ["/usr/bin/curl", "-fsSL", "--proto", "=https", "--max-time", "60", "--max-filesize", "20000000"]
 
@@ -53,7 +54,7 @@ def fetch(repo):
         with zipfile.ZipFile(io.BytesIO(got.stdout)) as z:
             for item in z.infolist():
                 folder, _, name = item.filename.partition("/")      # GitHub puts all in one folder
-                if name in FILES + ONLY_IF_MISSING:                 # nothing else is ever written
+                if name in FILES + ONLY_IF_MISSING + EXTRAS:        # nothing else is ever written
                     files[name] = z.read(item)
     except zipfile.BadZipFile:
         raise Problem("The download was damaged. Try again.")
@@ -64,6 +65,24 @@ def fetch(repo):
     except (KeyError, ValueError, TypeError):
         raise Problem("That GitHub page has no version of Fisch Macro on it.")
     return new, files
+
+
+def fill_in(here=HERE):
+    """Get the extra files this version belongs with, if an older updater left them out.
+    Returns the names it added. Nothing that is already there is touched."""
+    lacking = [n for n in EXTRAS if not os.path.exists(os.path.join(here, n))]
+    if not lacking:
+        return []
+    mine = info(here)
+    new, files = fetch(mine["repo"])
+    if new["version"] != mine["version"]:           # the update itself will bring them
+        return []
+    for name in [n for n in lacking if n in files]:
+        json.loads(files[name].decode("utf-8"))     # only whole files
+        with open(os.path.join(here, name + ".new"), "wb") as f:
+            f.write(files[name])
+        os.replace(os.path.join(here, name + ".new"), os.path.join(here, name))
+    return [n for n in lacking if n in files]
 
 
 def merge_quests(mine, new):
@@ -88,7 +107,8 @@ def install(files, here=HERE):
     stage = tempfile.mkdtemp(prefix=".new_version_", dir=here)
     backup = os.path.join(here, ".before_update")
     try:
-        names = FILES + [n for n in ONLY_IF_MISSING if n in files and not os.path.exists(os.path.join(here, n))]
+        names = FILES + [n for n in EXTRAS if n in files]
+        names += [n for n in ONLY_IF_MISSING if n in files and not os.path.exists(os.path.join(here, n))]
         for name in names:
             with open(os.path.join(stage, name), "wb") as f:
                 f.write(files[name])
