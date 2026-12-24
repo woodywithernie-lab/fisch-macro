@@ -546,12 +546,14 @@ def read_dots_at(rows, middle, ys, dxs):
 
 
 def typed_right(name, text):
-    """Is this what the search box should say? Letters may be misread ("onchant rolic"), but none may be missing."""
+    """What the search box says, against what was typed: 2 = the same, 1 = maybe (letters misread, as in
+    "onchant rolic", or the end can't be seen), 0 = no."""
     want, got = (re.sub(r"\W", "", t.lower()) for t in (name, text))
-    if want[:9] in got:
-        return True
+    if want and want in got:
+        return 2
     n = len(want)
-    return any(sum(a != b for a, b in zip(want, got[i:i + n])) <= n // 4 for i in range(len(got) - n + 1))
+    near = any(sum(a != b for a, b in zip(want, got[i:i + n])) <= n // 6 for i in range(len(got) - n + 1))
+    return 1 if near or n > 9 and want[:9] in got else 0
 
 
 class Traveler(fm.Macro):
@@ -681,12 +683,13 @@ class Traveler(fm.Macro):
         """The macro's inventory search, but it reads back the text and types it again if
         letters got lost (that happens when the game runs slowly)."""
         found = (False, False)
-        for wait in (hold, 0.09, 0.14):
+        for wait in (hold, 0.1, 0.15, 0.2):         # an old Mac can lose letters that come too quickly
             found = fm.Macro._search(self, name, wait)
-            typed = " ".join(w[0] for w in self.read((0.45, 0.425, 0.32, 0.055), 2)).lower()
-            if self.interrupted() or typed_right(name, typed):
-                count = " ".join(w[0] for w in self.read((0.16, 0.445, 0.25, 0.06), 2))
-                self.in_hotbar = not any(found) and bool(re.search(r"\b[1-9][\d,.]*\s*items?\b", count, re.I))
+            typed = typed_right(name, " ".join(w[0] for w in self.read((0.45, 0.425, 0.32, 0.055), 2)))
+            count = " ".join(w[0] for w in self.read((0.16, 0.445, 0.25, 0.06), 2)) if typed else ""
+            some = bool(re.search(r"\b[1-9][\d,.]*\s*items?\b", count, re.I))
+            if self.interrupted() or typed == 2 or typed and some:
+                self.in_hotbar = not any(found) and some
                 break
         return found
 

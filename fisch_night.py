@@ -537,7 +537,7 @@ class Night(ft.Traveler):
     def open_items(self):
         """Open the inventory and make sure the Enchant Rod button is there."""
         for _ in range(3):
-            if self.inventory_open() and self.find(r"enchant rod", (0.3, 0.33, 0.2, 0.12)):
+            if self.inventory_open() and self.find(r"ench\w{2,5}\s*rod", (0.3, 0.33, 0.2, 0.12)):
                 return True
             self.tap("g", 0.05)
             time.sleep(1.5)
@@ -549,7 +549,7 @@ class Night(ft.Traveler):
         if not price or not self.open_items():
             return False
         self.see_favourites(True)                   # most of the plain ones are starred
-        self._search(kind, 0.06)
+        self._search(kind.split()[0], 0.08)         # one word: fewer letters to lose
         time.sleep(0.6)
         self.scroll((0.5, 0.7), -60)                # the plain ones are light, so at the end
         time.sleep(0.8)
@@ -697,7 +697,7 @@ class Night(ft.Traveler):
             self.mouse.move(1, 0)
 
     def relic_held(self):
-        return self.find(r"keepers?\s*altar", (0.3, 0.815, 0.4, 0.06)) is not None
+        return self.find(r"keep\w{1,4}\s*al[tl]|bring to the", (0.3, 0.815, 0.4, 0.06)) is not None
 
     def items(self):
         """How many items the inventory lists for this search."""
@@ -773,7 +773,11 @@ class Night(ft.Traveler):
     def charge(self):
         """Use the relic in hand for the rod's Power Level. True if the game says it went up, False if it
         should be tried again (the altar needs a few seconds each time), None if something is not as expected."""
-        button = self.find(r"^\W*enchant rod\W*$", (0.3, 0.33, 0.24, 0.12))
+        for _ in range(3):                          # a letter can be misread, or hidden by the pointer
+            button = self.find(r"^\W*(?:enchant|ench\w{2,5})\s*rod\W*$", (0.3, 0.33, 0.24, 0.12))
+            if button or self.interrupted():
+                break
+            time.sleep(0.4)
         if not button or not 0.34 < button[1] < 0.43:       # Sell All is right next to it
             return None
         if not sovereign_on(self.text(SLOT_1)) and not sovereign_on(self.text(SLOT_1, 3)):

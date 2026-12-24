@@ -1,5 +1,5 @@
 {
- "version": 18,
+ "version": 19,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixed: refilling an enchant's power on older Macs, which misread the Power bar and the search box."
+ "notes": "Fixed: the bag search now copes with letters that get lost on slower Macs, so enchant power can be refilled."
 }
