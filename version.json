@@ -1,5 +1,5 @@
 {
- "version": 15,
+ "version": 16,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "New: 'Fish where I stand' also works for quests that need a certain place, more quests, and refilling an enchant's power is more reliable."
+ "notes": "Fixed: refilling an enchant's power works while tracked quests show through the hotbar."
 }

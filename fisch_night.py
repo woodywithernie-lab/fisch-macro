@@ -105,15 +105,15 @@ def power_in(text):
 
 
 def sovereign_on(slot):
-    """The Sovereign enchant in front of the rod's name on the hotbar, or None."""
-    words = re.sub(r"^1", "", plain(slot))
-    for e in SOVEREIGN:                             # one letter may be misread: "Glimmerng Crown", "Swift Migh"
+    """The Sovereign enchant in front of the rod's name on the hotbar, or None. The slot is see-through, so
+    the end of a quest's name can come first ("ess 1 Glimmering Crown"), and one letter may be misread."""
+    words = plain(slot)
+    for e in SOVEREIGN:
         name = plain(e)
-        for i in range(len(name) + 1):
-            if words.startswith(name) or (i and i < len(name) and words.startswith(name[:i] + name[i + 1:])) \
-                    or (i < len(name) and len(words) > i + 1 and words[:i] == name[:i]
-                        and words[i + 1:].startswith(name[i + 1:]) and len(name) - i > 1):
-                return e
+        some = [name] + [name[:i] + name[i + 1:] for i in range(1, len(name))] \
+            + [name[:i] + "." + name[i + 1:] for i in range(len(name) - 1)]
+        if re.search("|".join(some), words[:len(name) + 14]):
+            return e
     return None
 
 
@@ -121,7 +121,7 @@ def enchant_on(slot, name):
     """The enchant on the rod, from the hotbar ("Hasty Depthseeker Rod"): "" for none, None if unsure.
     A second, Cosmic one comes after it ("Blessed Glittered Seraphic Rod") and is left out."""
     words, own = plain(slot), plain(name or "")
-    words = re.sub(r"^1", "", words)
+    words = re.sub(r"^[a-z]{0,14}1", "", words)      # the slot's number, and quest text showing through before it
     if len(own) > 9 and not words.endswith(own):    # the last letter can stick out of the slot
         own = own[:-1]
     if len(own) < 4 or not words.endswith(own):
