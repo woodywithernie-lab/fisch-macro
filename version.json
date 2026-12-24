@@ -1,5 +1,5 @@
 {
- "version": 23,
+ "version": 24,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Can now play the black reel of Duskwire"
+ "notes": "Buys Merlin's boosts again: reads his offer sooner and tries again when his list is already open"
 }

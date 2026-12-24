@@ -245,6 +245,17 @@ def is_offer(text, name):
     return None                                     # his words are still appearing
 
 
+def offered(words):
+    """The words of an offer that is still appearing: nothing while his list is on the screen,
+    whose lines have a number or brackets and name every boost."""
+    text = " ".join(words)
+    if re.search(r"never\s?mind|see your shop|thinking", text, re.I) and not re.search(r"\bdeal\b", text, re.I):
+        return ""
+    if len(re.findall(r"[li1|]u(?:ck|re)\W*b[o0]{2}|\bxp\b", text, re.I)) > 1:
+        return ""
+    return " ".join(w for w in words if not re.match(r"\W*\d\s*\.|\W*[\[\"]", w))
+
+
 def beside(words, name):
     """Where the line of the boost `name` is in Merlin's list, going by its neighbours, or None.
     His question can be drawn right over the first line. offer() still checks what opened."""
@@ -1047,13 +1058,13 @@ class Traveler(fm.Macro):
             time.sleep(0.2)
         return None
 
-    def say_to(self, pattern, wait=10):
+    def say_to(self, pattern, wait=10, pause=1.0):
         """Click the line of a conversation that matches. False if it never shows."""
         spot = self.steady(pattern, wait)
         if not spot or self.interrupted() == "stop":
             return False
         self._click(spot)
-        time.sleep(1.0)
+        time.sleep(pause)
         return True
 
     def merlin(self):
@@ -1064,7 +1075,7 @@ class Traveler(fm.Macro):
         done, missed = [], False
         self.set_zoom()
         for name in self.buffs_wanted():
-            for _ in range(2):
+            for _ in range(3):
                 self.face(MERLIN_FACING)
                 step = self.buy_boost(name)
                 if step is None:
@@ -1073,7 +1084,8 @@ class Traveler(fm.Macro):
                     break
                 seen = " | ".join(t for t, _, _ in self.read(MERLIN_TALK))
                 print("   %s boost: no '%s' in: %s" % (name, step, seen[:300]), flush=True)
-                self.say_to(r"nevermind|see you\.", 3)
+                if self.say_to(r"nevermind|see you\.", 3):
+                    self.shop_open(4)               # after an offer he shows his list again
                 if self.interrupted() == "stop":
                     return done
             else:
@@ -1083,31 +1095,44 @@ class Traveler(fm.Macro):
             print("   couldn't buy every boost, fishing without and trying again in an hour", flush=True)
         return done
 
+    def shop_open(self, wait):
+        """Is his list of boosts on the screen, within `wait` seconds?"""
+        end = time.time() + wait
+        while self.interrupted() != "stop":
+            if self.find(r"b[o0]{2}st", (0.4, 0.33, 0.45, 0.35)) and not self.find(r"\bdeal\b", MERLIN_TALK):
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(0.3)
+        return False
+
     def offer(self, name, wait=8):
         """Which offer Merlin is making: True if it is this boost for 5,000, False if it is
         anything else, None if none shows. Two looks have to agree. The boost's name fades while
-        the price is still being spelled out, so what earlier looks at the offer read counts too."""
+        the price is still being spelled out, and it can be gone before "Deal" shows, so what
+        earlier looks at the offer read counts too."""
         end, was, heard = time.time() + wait, None, ""
         while time.time() < end and self.interrupted() != "stop":
-            text = " ".join(t for t, _, _ in self.read(MERLIN_TALK))
-            if re.search(r"\bdeal\b", text, re.I):
-                heard += " " + text
+            words = [t for t, _, _ in self.read(MERLIN_TALK)]
+            text = " ".join(words)
+            heard += " " + (text if re.search(r"\bdeal\b", text, re.I) else offered(words))
             now = is_offer(heard, name)
             if now is not None and now == was:
                 return now
             was = now
-            time.sleep(0.3)
+            time.sleep(0.1)
+        print("   heard at Merlin: %s" % heard[:400], flush=True)
         return None
 
     def buy_boost(self, name):
         """None once bought, else the line of the conversation that didn't show. "Deal" is only
         pressed when the offer on the screen is this boost, never for the mirror or a relic."""
         line = BOOST_WORDS[name] + r"\W*b[o0]{2}"
-        if not self.find(r"b[o0]{2}st", (0.4, 0.33, 0.45, 0.35)) or self.find(r"\bdeal\b", MERLIN_TALK):
+        if not self.shop_open(0):
             self.press("e", 0.1)                    # else his list is still open
-            if not self.say_to(r"see your shop"):
+            if not self.say_to(r"see your shop") and not self.shop_open(2):
                 return "see your shop"
-        if not self.say_to(line) and not self.say_to(lambda words: beside(words, name)):
+        if not self.say_to(line, pause=0) and not self.say_to(lambda words: beside(words, name), pause=0):
             return "temporary %s" % name
         right = self.offer(name)
         if not right:
