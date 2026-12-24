@@ -569,6 +569,105 @@ def blood_strip(rgb, w, h, scale, left, rows, track_w):
     return fish, (left + lo / scale, left + hi / scale), 1.0 - green / float(hits) / 243.0
 
 
+def ink_strip(rgb, w, h, scale, left, track, y, known=None):
+    """
+    Duskwire: everything is the other way round. The bar is black on a see-through dark track,
+    the fish marker is a plain white line that sticks out above and below it, and the progress
+    bar is white and fills up with black. The bar is a little taller than the track, so just
+    above and below the track it stands out from the scenery at any time of day.
+    left: where the strip starts; track: (left, right) of the track, all in screen points;
+    y: pixel row of the track's middle; known: how wide the bar was before.
+    Returns (Reading, does the progress bar look right, how clearly the bar stands out).
+    """
+    tw = (track[1] - track[0]) * scale
+    x0, x1 = max(0, int((track[0] - left) * scale)), min(w, int((track[1] - left) * scale))
+
+    def line(off):
+        return _row(rgb, w, min(max(0, int(round(y + off * tw))), h - 1))
+
+    # the fish marker: the only thing that is white on all three rows
+    lines = [line(-0.0224), line(0), line(0.0224)]
+    marks, start = [], None
+    for x in range(x0, x1 + 1):
+        on = x < x1 and all(min(r[x]) >= 165 for r in lines)
+        if on and start is None:
+            start = x
+        elif not on and start is not None:
+            marks.append((start, x - 1))
+            start = None
+    marks = [m for m in marks if 0.004 * tw <= m[1] - m[0] + 1 <= 0.03 * tw]
+    mark = marks[0] if len(marks) == 1 else None
+
+    # the bar: how light each column is just above and below the track
+    level = [0.0] * w
+    for off in (-0.0249, -0.0224, 0.0199, 0.0224):
+        for x, p in enumerate(line(off)):
+            level[x] += (p[0] + p[1] + p[2]) / 12.0
+    if mark:
+        a, b = max(0, mark[0] - int(3 * scale)), min(w - 1, mark[1] + int(3 * scale))
+        mid = (a + b) // 2
+        for x in range(a, b + 1):
+            level[x] = level[max(0, a - 1)] if x <= mid else level[min(w - 1, b + 1)]
+    total = [0.0]
+    for v in level:
+        total.append(total[-1] + v)
+
+    def mean(a, b):
+        a, b = max(0, a), min(w, b)
+        return (total[b] - total[a]) / (b - a) if b > a else 255.0
+
+    gap, side = max(1, int(round(0.004 * tw))), max(3, int(round(0.018 * tw)))
+    downs, ups = [], []
+    for x in range(x0, x1 + 1):
+        before, after = mean(x - gap - side, x - gap), mean(x + gap, x + gap + side)
+        if before >= 1.3 * after + 3:
+            downs.append(x)
+        elif after >= 1.3 * before + 3:
+            ups.append(x)
+    usual = known * scale if known else INK_BAR * tw
+    low, high = (0.88 * usual, 1.1 * usual) if known else (0.07 * tw, 0.6 * tw)
+    dark = [line(-0.0149), line(0.0125)]
+    best = (0.0, None)
+    for a in downs:
+        for b in ups:
+            if not low <= b - a <= high:
+                continue
+            inside = mean(a + gap, b - gap) + 6
+            score = math.log((mean(a - gap - side, a - gap) + 6) / inside) \
+                + math.log((mean(b + gap, b + gap + side) + 6) / inside) \
+                + math.log((mean(b + gap, b + gap + side) + 6) / (mean(b - gap - side, b - gap) + 6)) \
+                - 1.5 * abs(math.log((b - a) / usual))
+            if score > best[0]:
+                best = (score, (a, b))
+    bar = None
+    if best[1]:
+        a, b = best[1]
+        if known:                                 # the fish marker can hide one of the edges
+            if mark and abs(mark[1] - b) <= side + gap < abs(mark[0] - a):
+                b = a + usual
+            else:
+                a = b - usual
+        part = [max(r[x]) for r in dark for x in range(max(0, int(a + 0.65 * (b - a))), min(w, int(b - gap)))
+                if not (mark and mark[0] - 3 * scale <= x <= mark[1] + 3 * scale)]
+        if not part or sum(part) <= 24 * len(part):       # the bar's right half is nearly solid black
+            bar = (left + a / scale, left + b / scale)
+
+    # the progress bar: count the white that is left, from the right. The guitar's yellow flash
+    # may cover a part of it.
+    mid = (x0 + x1) / 2.0
+    row = _row(rgb, w, min(h - 1, int(round(y + 0.0746 * tw))),
+               max(0, int(mid - PROG_HALF * tw)), min(w, int(mid + PROG_HALF * tw)))
+    k = len(row)
+    while k > 0 and min(row[k - 1]) >= 88 and max(row[k - 1]) - min(row[k - 1]) <= 70:
+        k -= 1
+    empty = max(3, len(row) // 25)
+    looks = bool(row) and max(row[0]) <= 48 and len(row) - k >= empty and k >= empty \
+        and sum(1 for p in row[:k] if max(p) <= 48) >= 0.9 * k
+    rd = Reading(left + (mark[0] + mark[1]) / 2.0 / scale if mark else None, bar,
+                 k / float(max(1, len(row))))
+    return rd, looks, best[0]
+
+
 def locate_reel(rgb, w, h, scale, bright=236):
     """
     Find the reel in a capture of the Roblox window (only works while a reel is showing).
@@ -826,6 +925,8 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
 
 FLIPPING = ("Dreambreaker",)                        # rods whose bar turns against you partway through
 PINK = ("Fabulous Rod",)                            # see pink_strip()
+INK = ("Duskwire",)                                 # see ink_strip()
+INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
 
 class AdaptiveController(object):
@@ -1313,6 +1414,7 @@ class Macro(object):
         self.bites = []              # how long the last bites took, to notice a failed cast early
         self.wait = float(cfg["after_catch_wait_seconds"])
         self.after_catch = False     # is this the first cast after a catch
+        self.reeling, self.bar_known, self.ink_off = False, None, None      # see read_ink()
 
     # --- input
     def come_back(self):
@@ -1465,7 +1567,36 @@ class Macro(object):
         print("   found the reel bar at x %.0f-%.0f, y %.0f" % self.geom, flush=True)
         return True
 
+    def read_ink(self):
+        """The reel of Duskwire. Where exactly the middle of the track is counts there, to the
+        pixel, so the first looks at each reel try a little higher and lower too."""
+        if self.geom:
+            left, right, y = self.geom
+        else:                                       # no other rod has shown yet where the reel is
+            x, top, w, h = self.win
+            left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
+        tw = right - left
+        x0, y0 = left - 0.04 * tw, y - 0.045 * tw
+        shot, scale = self.scr.grab(x0, y0, 1.08 * tw, 0.14 * tw)
+        x0, y0, best = round(x0), round(y0), None
+        for off in ((0, -1, 1, -2, 2) if self.ink_off is None else (self.ink_off,)):
+            got = ink_strip(shot.rgb, shot.size.width, shot.size.height, scale, x0, (left, right),
+                            int(round((y - y0) * scale + off * scale)), self.bar_known if self.reeling else None)
+            if best is None or got[2] > best[0][2] + 0.05:
+                best = (got, off)
+        rd, looks, _ = best[0]
+        if self.reeling:
+            if self.bar_known and self.ink_off is None:
+                self.ink_off = best[1]
+        elif not looks:                             # scenery, not a reel
+            rd.bar = None
+        elif rd.bar is not None and rd.fish is not None and not self.geom:
+            self.geom = (left, right, y)
+        return rd
+
     def read_reel(self):
+        if self.cfg.get("rod_name") in INK:
+            return self.read_ink()
         left, right, y = self.geom
         tw = right - left
         ro = max(2.0, ROW_OFF * tw)
@@ -1547,13 +1678,14 @@ class Macro(object):
         seen = 0
         self.shakes = 0
         self.cast_time = start
+        self.reeling = False
         shake_seen = toggled = False
         while time.time() < deadline:
             r = self.interrupted()
             if r:
                 return r
             now = time.time()
-            if self.geom is None:
+            if self.geom is None and c.get("rod_name") not in INK:
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
@@ -1591,6 +1723,7 @@ class Macro(object):
     def reel(self):
         """Play the reel minigame. Returns (result, stats)."""
         c = self.cfg
+        self.reeling, self.ink_off = True, None
         left, right = self.geom[0], self.geom[1]
         ctl = AdaptiveController(left, right, c["horizon_seconds"], c.get("rod_name") in FLIPPING)
         if self.learned:                  # same rod as last reel: start from what we learned
