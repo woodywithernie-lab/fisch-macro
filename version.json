@@ -1,5 +1,5 @@
 {
- "version": 21,
+ "version": 22,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixed: a rod's enchant is now read correctly when quest text shows through the hotbar, so it gets enchanted."
+ "notes": "Notices when it fell into the water on the way to the harbour, and no longer mistakes quest text for an enchant"
 }

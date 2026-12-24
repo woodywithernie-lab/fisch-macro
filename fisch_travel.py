@@ -962,9 +962,11 @@ class Traveler(fm.Macro):
         z = last[2] - far * math.cos(math.radians(way))
         return min(last[0], x) - spare, max(last[0], x) + spare, min(last[2], z) - spare, max(last[2], z) + spare
 
-    def walk(self, points, near=5, limit=240, start=None):
+    def walk(self, points, near=5, limit=240, start=None, dry=False):
         """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
-        self.walked says whether it got to the last point. `start`: where it stands now, if known."""
+        self.walked says whether it got to the last point. `start`: where it stands now, if known.
+        `dry`: the way is on land only, so stop when it swims for a few steps."""
+        swims = 0
         trail, self.walked, last, blind, stuck, side = [], False, start, 0, 0, "a"
         if not self.gps() and not self.take("gps"):
             return trail
@@ -1002,6 +1004,10 @@ class Traveler(fm.Macro):
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
                 if dist < ((8 if self.blurry else near) if final else 14):
                     break
+                swims = swims + 1 if pos[1] < self.sea else 0
+                if dry and swims >= 6:              # it can't climb out next to the deck
+                    print("   fell into the water, going back", flush=True)
+                    return trail
                 way = bearing(tx - pos[0], tz - pos[2])
                 self.face(way)
                 if pos[1] < self.sea:               # swim up first, or it dives under the deck
@@ -1238,7 +1244,7 @@ class Traveler(fm.Macro):
     def home(self):
         """To Merlin with the Mystic Mirror (refilling the boosts when due), then down to the
         harbour deck, facing the water, rod in hand."""
-        for again in range(2 if self.soft else 3):
+        for again in range(3):
             if again:
                 self.press("space", 1.5)            # the mirror doesn't work under water
             if not self.mystic():
@@ -1248,13 +1254,17 @@ class Traveler(fm.Macro):
             if self.buffs_due():
                 print("   boosts bought: %s" % (", ".join(self.merlin()) or "none"), flush=True)
             self.set_zoom()
-            trail = self.walk(HOME_TRAIL, start=MERLIN)
+            trail = self.walk(HOME_TRAIL, start=MERLIN, dry=True)
             if self.walked:
                 if trail and trail[-1][1] < SWIM_BELOW - (4 if self.soft else 0) and again < 2 and self.interrupted() != "stop":
                     print("   landed in the water next to the deck, going again", flush=True)
                     continue
                 ok = self.to_railing()
-                if not ok and self.soft:            # the last steps can't be measured there, but
+                if not ok and self.astray and self.interrupted() != "stop":
+                    if again < 2:
+                        print("   not on the deck, going again", flush=True)
+                        continue
+                elif not ok and self.soft:          # the last steps can't be measured there, but
                     low = [p[1] for p in trail[-3:]]        # the deck is far below Merlin's hill
                     ok = len(low) == 3 and sorted(low)[1] < 150
                 held = self.hold_rod() or self.hold_rod()

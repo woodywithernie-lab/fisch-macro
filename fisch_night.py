@@ -86,6 +86,8 @@ POWER_LOW = 50                                      # fill it up from here down
 POWER_EACH = 5                                      # what a plain Enchant Relic adds
 SAYS = (0.2, 0.31, 0.6, 0.055)                      # "Successfully refilled the Power Level for ... by 5%!"
 BOX = (0.3, 0.58, 0.4, 0.15)                        # the game's little question and its buttons
+# longest first, so "Immortal Might" isn't taken for something shorter
+KNOWN = sorted((re.sub(r"[^a-z]", "", e.lower()) for e in COMMON + EXALTED + SOVEREIGN), key=len, reverse=True)
 SLOT_1 = (0.19, 0.893, 0.0685, 0.1)
 RELIC_GRID = (0.19, 0.49, 0.622, 0.385)
 
@@ -133,8 +135,27 @@ def enchant_on(slot, name):
     words = words[:-len(own)]
     for second in COSMIC:
         if words.endswith(plain(second)):
-            return words[:-len(plain(second))]
+            words = words[:-len(plain(second))]
+            break
+    for known in KNOWN:                             # quest text can also show through before it
+        if words.endswith(known):
+            return known
     return words
+
+
+def card_enchant(card):
+    """What stands right above the rod's name on its card in the bag, where nothing shows
+    through: letters only, "" for none, None if there is no name on it."""
+    text = card or ""
+    name = rod_name(text)
+    if not name:
+        return None
+    above = text[:text.index("[%s]" % name)]
+    for known in KNOWN:
+        if known in plain(above):
+            return known
+    above = plain(re.split(r"\d", above)[-1])
+    return above if len(above) > 3 else ""
 
 
 def plain_relics(words, kind="enchant relic"):
@@ -908,6 +929,7 @@ class Night(ft.Traveler):
         Plain Enchant Relics first. Exalted ones only if those don't do it and the quest wants one of theirs."""
         name, want = rod_name(card), {plain(e) for e in q["enchant"]}
         common, exalted = {plain(e) for e in COMMON}, {plain(e) for e in EXALTED}
+        noise = None                                # letters on the hotbar that aren't an enchant
         mine = {}                                   # what this macro put on each rod: it may replace that
         try:
             with open(ENCHANTS_PATH) as f:
@@ -923,6 +945,9 @@ class Night(ft.Traveler):
             if have is not None or self.interrupted():
                 break
             time.sleep(0.7)
+        if have and have not in KNOWN and card_enchant(card) == "":
+            note("   no enchant on the rod's card, so %r on the hotbar is something else" % have)
+            have, noise = "", have
         if have is None:
             note("   can't read this rod's enchant on the hotbar (%r, rod %s), so no enchanting" % (slot[-40:], name))
         if have is None or have in want or not want & (common | exalted):
@@ -949,6 +974,8 @@ class Night(ft.Traveler):
                 self.press_cancel()
                 break
             before, have = have, enchant_on(self.text(SLOT_1), name)
+            if have and have == noise:
+                have = ""
             if have == "" and before == "":
                 note("   the relic did nothing")
                 break
