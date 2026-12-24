@@ -1,5 +1,5 @@
 {
- "version": 20,
+ "version": 21,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Faster: refilling enchant power no longer starts over for every relic on slower Macs."
+ "notes": "Fixed: a rod's enchant is now read correctly when quest text shows through the hotbar, so it gets enchanted."
 }

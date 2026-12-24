@@ -123,6 +123,9 @@ def enchant_on(slot, name):
     A second, Cosmic one comes after it ("Blessed Glittered Seraphic Rod") and is left out."""
     words, own = plain(slot), plain(name or "")
     words = re.sub(r"^[a-z]{0,14}1", "", words)      # the slot's number, and quest text showing through before it
+    end = words.rfind(own) + len(own) if len(own) >= 4 and own in words else 0
+    if end and len(words) - end <= 14:              # quest text can show through after it, too
+        words = words[:end]
     if len(own) > 9 and not words.endswith(own):    # the last letter can stick out of the slot
         own = own[:-1]
     if len(own) < 4 or not words.endswith(own):
@@ -912,12 +915,16 @@ class Night(ft.Traveler):
         except (OSError, ValueError, TypeError, AttributeError):
             pass
         for _ in range(8):                          # the hotbar shows the last rod for a moment
-            have = enchant_on(self.text(SLOT_1), name)
+            for zoom in (2, 3):
+                slot = self.text(SLOT_1, zoom)
+                have = enchant_on(slot, name)
+                if have is not None:
+                    break
             if have is not None or self.interrupted():
                 break
             time.sleep(0.7)
         if have is None:
-            note("   can't read this rod's enchant on the hotbar, so no enchanting")
+            note("   can't read this rod's enchant on the hotbar (%r, rod %s), so no enchanting" % (slot[-40:], name))
         if have is None or have in want or not want & (common | exalted):
             return have
         if have and have not in common and have != mine.get(name):
