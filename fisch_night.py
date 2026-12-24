@@ -796,25 +796,44 @@ class Night(ft.Traveler):
                 break
             time.sleep(0.5)
         self._click(go[1:])
-        for look in range(10):
+        said, quiet = [], 0
+        for look in range(12):
             time.sleep(0.4)
             if self.interrupted():
                 return None
             if self.refilled():                     # first of all: it fades, and an old Mac reads slowly
                 return True
-            okay = self.find(r"^\W*okay\W*$", BOX)
+            said.append(self.says)
+            words = self.read(BOX)                  # one look for all the game's questions
+            hit = lambda pattern: next((w for w in words if re.search(pattern, w[0], re.I)), None)
+            okay, more = hit(r"^\W*okay\W*$"), hit(r"enchant fishing rod")
             if okay:                                # "The Altar is still recharging...", or no relic in hand
                 self._click(okay[1:])
                 time.sleep(2.0)
                 return False
-            go = self.find(r"enchant fishing rod", (0.33, 0.6, 0.19, 0.08))
-            if go:                                  # the first time it asks once more
-                self._click(go[1:])
+            if more:                                # the first time it asks once more
+                self._click(more[1:])
+                quiet = 0
+            elif hit(r"^\W*confirm\W*$"):          # the click got lost
+                if look in (3, 7):
+                    self._click(go[1:])
+                quiet = 0
+            else:
+                quiet += 1
+                if quiet >= 4:                      # no question and no complaint: it was used. The bar decides later
+                    if not self.told:
+                        self.told = True
+                        note("   didn't see the refill message, going by the power bar (saw %s)" % [t[:60] for t in said[-4:]])
+                    return True
         return None
+
+    told = False
+    says = ""
 
     def refilled(self):
         """True while the game says "Successfully refilled the Power Level for ... by 5%!"."""
-        return re.search(r"refil+ed\W*the\W*p[o0]wer", self.text(SAYS), re.I) is not None
+        self.says = self.text(SAYS)
+        return re.search(r"succ?es+f\w*\W*re\w{2,6}d|re\w{2,6}d\W*the\W*p\w{3,4}\b|p[o0]w\w{1,3}\W*l[eo]v", self.says, re.I) is not None
 
     def recharge(self):
         """Fill up the rod's Power Level with plain Enchant Relics, if it has one and it is low."""

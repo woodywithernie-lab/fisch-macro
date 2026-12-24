@@ -1,5 +1,5 @@
 {
- "version": 19,
+ "version": 20,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixed: the bag search now copes with letters that get lost on slower Macs, so enchant power can be refilled."
+ "notes": "Faster: refilling enchant power no longer starts over for every relic on slower Macs."
 }
