@@ -545,6 +545,15 @@ def read_dots_at(rows, middle, ys, dxs):
     return tuple(float(p) for p in best[1].split(", ")), best[0], best[2], best[3]
 
 
+def typed_right(name, text):
+    """Is this what the search box should say? Letters may be misread ("onchant rolic"), but none may be missing."""
+    want, got = (re.sub(r"\W", "", t.lower()) for t in (name, text))
+    if want[:9] in got:
+        return True
+    n = len(want)
+    return any(sum(a != b for a, b in zip(want, got[i:i + n])) <= n // 4 for i in range(len(got) - n + 1))
+
+
 class Traveler(fm.Macro):
     here = None                                     # where the last walk ended
     home_slots = {}                                 # item -> the hotbar slot where the macro keeps it
@@ -675,7 +684,7 @@ class Traveler(fm.Macro):
         for wait in (hold, 0.09, 0.14):
             found = fm.Macro._search(self, name, wait)
             typed = " ".join(w[0] for w in self.read((0.45, 0.425, 0.32, 0.055), 2)).lower()
-            if self.interrupted() or re.sub(r"\W", "", name.lower())[:9] in re.sub(r"\W", "", typed):
+            if self.interrupted() or typed_right(name, typed):
                 count = " ".join(w[0] for w in self.read((0.16, 0.445, 0.25, 0.06), 2))
                 self.in_hotbar = not any(found) and bool(re.search(r"\b[1-9][\d,.]*\s*items?\b", count, re.I))
                 break

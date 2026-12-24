@@ -74,11 +74,12 @@ COSMIC = ("Overclocked", "Tenacity", "Tryhard", "Wise", "Sea Prince", "Glittered
 MOST_RELICS = 100                                   # for one rod at a time, in case it misreads the enchants
 PLAIN_FIRST = 40                                    # then Exalted ones, if the quest wants one of theirs
 # What the box says, and the price on its label. Mutated, shiny and big relics cost more, so they are left alone.
-RELICS = {"enchant relic": r"3[,.]?500", "exalted relic": r"12[,.]?000"}
+RELICS = {"enchant relic": r"3\s?[,.]?\s?500", "exalted relic": r"12\s?[,.]?\s?000"}
 ENCHANTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enchants.json")
 # A rod with a Sovereign enchant has a Power Level that sinks while fishing. Relics fill it up again: they don't
 # replace such an enchant. The bar with "85% Power" stands above the hotbar while the rod is in hand.
 POWER = (0.3, 0.825, 0.4, 0.07)
+POWER_LOOKS = ((POWER, 2), ((0.36, 0.85, 0.28, 0.035), 2), ((0.42, 0.853, 0.16, 0.028), 3))
 SOVEREIGN = ("Steady Crown", "Glimmering Crown", "Stonewake Crown", "Immortal Might", "Magnitude Might", "Swift Might",
              "Menacing Spirit", "Starforged Spirit", "Propensity Spirit")
 POWER_LOW = 50                                      # fill it up from here down
@@ -98,9 +99,9 @@ def rod_name(card):
 
 
 def power_in(text):
-    """The number in "85% Power" or "94.3% Power" (without what comes after the point), or None."""
-    m = re.search(r"(?<![\d.,])(\d[\d.,\s]*)%\s*P[o0]wer", text or "", re.I)
-    m = re.fullmatch(r"(\d{1,3})(?:\s*[.,]\s*\d{1,2})?\s*", m.group(1)) if m else None
+    """The number in "85% Power" or "94.3% Power" (without what comes after the point), or None. Older Macs
+    read the % as 8, 96 or 9/6 and the point as a colon: "38.88 Power", "46:4% Power", "8596 Power"."""
+    m = re.search(r"(?<![\d.,:;+])(\d{1,3})(?:\s*[.,:;]\s*\d\s?\S{0,3}|\s*(?:%\s?\S?|96|9/6))\s*P[o0]wer", text or "", re.I)
     return int(m.group(1)) if m and int(m.group(1)) <= 100 else None
 
 
@@ -225,6 +226,8 @@ class Night(ft.Traveler):
     debug = False
     fishing = False                                 # on the harbour deck, in the fishing loop
     enchanting = False                              # may use plain Enchant Relics (a setting in the app)
+    bar_said = ""                                   # what was read last where the Power bar is
+    dry = 0                                         # times in a row it found no relics for the Power Level
     no_charge = False                               # filling up this rod's Power Level didn't work
     stay = False                                    # fish where you stand: never walk or teleport
     on_deck = False                                 # it went to the deck and nothing took it away since
@@ -550,22 +553,30 @@ class Night(ft.Traveler):
         time.sleep(0.6)
         self.scroll((0.5, 0.7), -60)                # the plain ones are light, so at the end
         time.sleep(0.8)
+        boxes, tips = 0, []
         for turn in range(3):
             self.point_at((0.9, 0.75))              # off the grid: the price label hides other boxes
             time.sleep(0.5)
-            for x, y in plain_relics(self.read(RELIC_GRID, 2), kind):
+            words = self.read(RELIC_GRID, 2)
+            boxes = max(boxes, sum(1 for w in words if re.search(r"\dkg", w[0], re.I)))
+            for x, y in plain_relics(words, kind):
                 if self.interrupted() or not self.gate():
                     return False
                 self.point_at((x, y))
                 time.sleep(0.5)                     # mutations can be dark on dark: the price tells
-                tip = " ".join(t for t, _, _ in self.read((x - 0.07, y - 0.15, 0.14, 0.12), 2))
-                if re.search(r"price\W*%s\b" % price, tip, re.I):
+                for zoom in (2, 3):
+                    tip = " ".join(t for t, _, _ in self.read((x - 0.07, y - 0.15, 0.14, 0.12), zoom))
+                    right = re.search(r"pr[il1]ce\W*%s\b" % price, tip, re.I)
+                    if right:
+                        break
+                tips.append(tip[-30:])
+                if right:
                     self._click((x, y))
                     time.sleep(0.9)
                     return self.relic_held()
             self.scroll((0.5, 0.7), 4)              # maybe it was cut off at the edge
             time.sleep(0.6)
-        note("   no plain %s left" % kind.title())
+        note("   found no plain %s (%d boxes, labels %s)" % (kind.title(), boxes, tips[-3:]))
         return False
 
     # --- the hotbar
@@ -745,15 +756,18 @@ class Night(ft.Traveler):
 
     def power(self):
         """The rod's Power Level, read twice alike. None if it has none, or it can't be read."""
-        last = None
-        for _ in range(6):
-            now = power_in(" ".join(t for t, _, _ in self.read(POWER, 2)))
-            if now is not None and now == last:
-                return now
-            last = now
-            if self.interrupted():
-                break
-            time.sleep(0.4)
+        seen = []
+        for i in range(7):
+            area, zoom = POWER_LOOKS[i % len(POWER_LOOKS)]
+            self.bar_said = " ".join(t for t, _, _ in self.read(area, zoom))
+            now = power_in(self.bar_said)
+            if now is not None:
+                if now in seen:
+                    return now
+                seen.append(now)
+            if self.interrupted() or i >= 3 and not seen and "wer" not in self.bar_said.lower():
+                break                               # no such bar
+            time.sleep(0.3)
         return None
 
     def charge(self):
@@ -815,7 +829,7 @@ class Night(ft.Traveler):
             time.sleep(0.7)
         if power is None or not name:
             if power is not None or name:
-                note("   can't tell if it needs filling up (power %s, enchant %s)" % (power, name))
+                note("   can't tell if it needs filling up (power %s, enchant %s, bar %r)" % (power, name, self.bar_said[-40:]))
             return
         note("   %s is at %d%% power, filling it up" % (name, power))
         start, used, none = power, 0, False         # none: no relics left
@@ -826,8 +840,10 @@ class Night(ft.Traveler):
             was_on = self.see_favourites(True)
             while left > 0 and missed < 5 and not self.interrupted():
                 if not self.relic_held() and not self.pick_relic():
-                    none = True
-                    break
+                    self.put_away()                 # look once more with the bag newly opened
+                    if self.interrupted() or not self.open_items() or not self.pick_relic():
+                        none = True
+                        break
                 done = self.charge()
                 if done:
                     left, used, missed = left - 1, used + 1, 0
@@ -850,7 +866,8 @@ class Night(ft.Traveler):
             if none:
                 break
         note("   power now %d%% (%d relics)" % (power, used))
-        if power <= start or none:                  # it doesn't help here, so don't try before every round
+        self.dry = self.dry + 1 if none else 0
+        if self.dry >= 3 or power <= start and not none:    # it doesn't help, so don't try before every round
             note("   it stays as it is until the next rod")
             self.no_charge = True
 
@@ -1268,7 +1285,7 @@ class Night(ft.Traveler):
         if self.interrupted() == "stop" or not self.to_water():
             return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries, self.no_charge = 0, False
+        self.surge_tries, self.no_charge, self.dry = 0, False, 0
         since, idle = 0, 0
         while not self.enough():
             if self.buffs_due():
@@ -1400,7 +1417,7 @@ class Night(ft.Traveler):
             note("   couldn't get to %s, skipping it" % (q["place"],))
             return "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries, self.no_charge = 0, False
+        self.surge_tries, self.no_charge, self.dry = 0, False, 0
         first, total, idle, gained = now[0], 0, 0, 0
         while True:
             if self.enough():

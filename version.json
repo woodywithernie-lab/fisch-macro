@@ -1,5 +1,5 @@
 {
- "version": 17,
+ "version": 18,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixed: refilling an enchant's power now goes all the way up on slower Macs."
+ "notes": "Fixed: refilling an enchant's power on older Macs, which misread the Power bar and the search box."
 }
