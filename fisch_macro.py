@@ -448,6 +448,54 @@ def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
     return Reading(fish, edges if lit else None, progress, None if lit else edges)
 
 
+def pink_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
+    """
+    Fabulous Rod: the bar is white with a touch of pink while the fish is inside and see-through
+    dark red without it; the fish marker is a plain mauve line, without an outline, on the bar
+    and on the dark track alike. Read above and below the middle, where there are no arrows.
+    Returns a Reading. What isn't there is None in it.
+    """
+    def solid(on):
+        run = _largest_run(on, 12 * scale)
+        if run and 0.07 * track_w <= (run[1] - run[0]) / scale <= 0.92 * track_w \
+                and sum(1 for i in on if run[0] <= i <= run[1]) >= 0.7 * (run[1] - run[0]):
+            return run
+        return None
+
+    def both(runs):
+        """The same piece on both rows, or None."""
+        if None in runs or any(abs(a - b) > 0.03 * w for a, b in zip(*runs)):
+            return None
+        return left + sum(r[0] for r in runs) / 2.0 / scale, left + sum(r[1] for r in runs) / 2.0 / scale
+
+    found, reds, whites = [], [], []
+    for y in (rows[0], rows[2]):
+        row = _row(rgb, w, y)
+        whites.append(solid([i for i, p in enumerate(row) if min(p) >= 212]))
+        reds.append(solid([i for i, (r, g, b) in enumerate(row) if 60 <= r <= 150 and r - g >= 23 and r - b >= 19]))
+        out, start = [], None
+        for i in range(w + 1):
+            on = False
+            if i < w:
+                r, g, b = row[i]
+                on = 105 <= g <= 222 and 7 <= r - g <= 45 and 7 <= b - g <= 45
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                if 2 * scale <= i - start <= 11 * scale and start > 2 * scale and i < w - 2 * scale:
+                    out.append((start + i - 1) / 2.0)
+                start = None
+        found.append(out)
+    same = [x for x in found[0] if any(abs(x - y) <= 2.5 * scale for y in found[1])]
+    lit = both(whites)
+    cx, progress = w / 2.0, None
+    x0, x1 = max(0, int(cx - PROG_HALF * track_w * scale)), min(w, int(cx + PROG_HALF * track_w * scale))
+    for y in range(prog_row, min(h, prog_row + int(2 * scale) + 1)):               # it is only a few px high
+        row = _row(rgb, w, y, x0, x1)
+        progress = max(progress or 0.0, sum(1 for p in row if min(p) >= 185) / float(max(1, len(row))))
+    return Reading(left + same[0] / scale if len(same) == 1 else None, lit, progress, None if lit else both(reds))
+
+
 _BRIGHT_TABLE = None
 
 
@@ -777,6 +825,7 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
 
 
 FLIPPING = ("Dreambreaker",)                        # rods whose bar turns against you partway through
+PINK = ("Fabulous Rod",)                            # see pink_strip()
 
 
 class AdaptiveController(object):
@@ -1429,6 +1478,8 @@ class Macro(object):
         prog = int(round((y + po - top) * scale))
         h = shot.size.height
         rows = [min(max(0, r), h - 1) for r in rows]
+        if self.cfg.get("rod_name") in PINK:
+            return pink_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
         rd = None
         if self.style != "red":
             rd = analyze_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog,

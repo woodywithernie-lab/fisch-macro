@@ -109,7 +109,7 @@ They work in every app, and the game doesn't get them. On the panel, the big rou
 Two switches on the panel:
 
 - **Merlin buffs:** buys Merlin's Luck and Lure when they run out. At every Start it looks which ones are still on, and shows when it goes there next.
-- **Fish where I stand:** stand at the water yourself, turn this on and press Start. It never walks, teleports or goes to Merlin. Use it when it can't find the way.
+- **Fish where I stand:** stand at the water yourself, turn this on and press Start. It never walks, teleports or goes to Merlin. Use it when it can't find the way. It is also for quests that need a certain place: go there, move that quest to the top of the list, turn this on and press Start.
 
 The macro reads the screen, so the panel moves aside if it covers the game. While another app is in front, the macro waits by itself and sends no keys or clicks. It goes on when you click Roblox, or by itself once nobody has touched the keyboard or mouse for 3 minutes.
 

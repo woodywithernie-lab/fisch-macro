@@ -616,7 +616,234 @@
   ],
   "sky": "",
   "find": "tryhard",
-  "book": "a lot of fish",
+  "book": "a lot of fish"
+ },
+ {
+  "rod": "Evil Pitchfork",
+  "quest": "Spirits of Ruin",
+  "enchant": [
+   "Scavenger"
+  ],
+  "sky": "",
+  "find": "pitchfork",
+  "book": "spirits of ruin",
+  "patience": 2500,
+  "relics": 200
+ },
+ {
+  "rod": "Plaguereaver",
+  "quest": "A Great Disturbance",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "plaguereaver",
+  "book": "disturbance",
+  "patience": 300
+ },
+ {
+  "rod": "Depthseeker Rod",
+  "quest": "The Deep Dark",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality",
+   "Noir",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown"
+  ],
+  "sky": "",
+  "find": "depthseeker",
+  "book": "deep dark",
+  "place": [
+   "drive:grand reef",
+   "whistle:Atlantis:Sunken Depths"
+  ]
+ },
+ {
+  "rod": "Nico's Yarncaster",
+  "quest": ":3",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might",
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "night",
+  "find": "yarncaster",
+  "book": "yarncaster",
+  "place": [
+   "drive:mushgrove"
+  ],
+  "patience": 200
+ },
+ {
+  "rod": "Nico's Yarncaster",
+  "quest": "meow",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "",
+  "find": "yarncaster",
+  "book": "meow",
+  "place": [
+   "drive:open sea",
+   "whistle:Vertigo:Vertigo",
+   "whistle:Vertigo:Crystal Cove"
+  ],
+  "patience": 300
+ },
+ {
+  "rod": "Trident Rod",
+  "quest": "Captain's Fury",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "day",
+  "find": "trident",
+  "book": "fury",
+  "place": [
+   "drive:forsaken shores"
+  ],
+  "patience": 300
+ },
+ {
+  "rod": "Onirifalx",
+  "quest": "Floppy Floppy Floppy!",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "onirifalx",
+  "book": "floppy",
+  "place": [
+   "drive:ancient isle"
+  ],
+  "patience": 200
+ },
+ {
+  "rod": "Summit Rod",
+  "quest": "Peak Catches",
+  "enchant": [
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "night",
+  "find": "summit",
+  "book": "peak",
+  "stand": "the Glacial Grotto",
+  "patience": 300,
+  "off": true
+ },
+ {
+  "rod": "Summit Rod",
+  "quest": "Frostmaster of the Anchovy",
+  "enchant": [
+   "Mutated",
+   "Lucky",
+   "Glimmering Crown",
+   "Swift Might",
+   "Hasty",
+   "Swift",
+   "Breezed",
+   "Quality"
+  ],
+  "sky": "day",
+  "find": "summit",
+  "book": "frostmaster",
+  "stand": "the Overgrowth Caves",
+  "patience": 300,
+  "off": true
+ },
+ {
+  "rod": "Fabulous Rod",
+  "quest": "Divine Collection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "night",
+  "find": "fabulous",
+  "book": "divine coll",
+  "stand": "the Sunken Depths in Atlantis",
+  "patience": 300,
+  "off": true
+ },
+ {
+  "rod": "Ethereal Prism Rod",
+  "quest": "Crystallized Perfection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "",
+  "find": "ethereal prism",
+  "book": "crystallized",
+  "stand": "the Calm Zone",
+  "patience": 500,
+  "off": true
+ },
+ {
+  "rod": "Rod Of The Zenith",
+  "quest": "Royalty of Perfection",
+  "enchant": [
+   "Controlled",
+   "Herculean",
+   "Steady Crown",
+   "Magnitude Might",
+   "Hasty",
+   "Swift Might"
+  ],
+  "sky": "night",
+  "find": "zenith",
+  "book": "royalty",
+  "stand": "the Abyssal Zenith",
+  "patience": 500,
   "off": true
  }
 ]

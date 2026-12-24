@@ -107,7 +107,14 @@ def power_in(text):
 def sovereign_on(slot):
     """The Sovereign enchant in front of the rod's name on the hotbar, or None."""
     words = re.sub(r"^1", "", plain(slot))
-    return next((e for e in SOVEREIGN if words.startswith(plain(e))), None)
+    for e in SOVEREIGN:                             # one letter may be misread: "Glimmerng Crown", "Swift Migh"
+        name = plain(e)
+        for i in range(len(name) + 1):
+            if words.startswith(name) or (i and i < len(name) and words.startswith(name[:i] + name[i + 1:])) \
+                    or (i < len(name) and len(words) > i + 1 and words[:i] == name[:i]
+                        and words[i + 1:].startswith(name[i + 1:]) and len(name) - i > 1):
+                return e
+    return None
 
 
 def enchant_on(slot, name):
@@ -790,11 +797,19 @@ class Night(ft.Traveler):
         if not self.enchanting or self.no_charge or self.interrupted():
             return
         self.hold_rod()
-        power = self.power()
-        if power is None or power > POWER_LOW:
-            return
-        name = sovereign_on(self.text(SLOT_1))
-        if not name:
+        power, name = None, None
+        for look in range(4):                       # right after a catch things are still fading in
+            if power is None:
+                power = self.power()
+            if power is not None and power > POWER_LOW:
+                return
+            name = name or sovereign_on(self.text(SLOT_1)) or sovereign_on(self.text(SLOT_1, 3))
+            if (power is not None and name) or self.interrupted() or (look and power is None and not name):
+                break                               # after two looks: no such enchant on this rod
+            time.sleep(0.7)
+        if power is None or not name:
+            if power is not None or name:
+                note("   can't tell if it needs filling up (power %s, enchant %s)" % (power, name))
             return
         note("   %s is at %d%% power, filling it up" % (name, power))
         start, used = power, 0
@@ -1340,6 +1355,13 @@ class Night(ft.Traveler):
     def quest(self, q):
         """Work on one quest. Returns "done", "skipped" or "stopped"."""
         note("== %s: %s" % (q["rod"], q["quest"]))
+        if self.stay and (q.get("place") or q.get("stand")) and (q["rod"], q["quest"]) != self.placed_for:
+            note("   it needs another place, and you want to stay here, skipping it")
+            return "skipped"
+        if q.get("stand") and not self.stay:
+            note("   I can't get to %s by myself. Stand there, switch on Fish where I stand and move it to the top"
+                 % q["stand"])
+            return "skipped"
         now = self.tracked(q, 2) or self.progress(q, track=True)
         if self.interrupted() == "stop":
             return "stopped"
@@ -1365,13 +1387,11 @@ class Night(ft.Traveler):
                     return "stopped"
             else:
                 note("   better enchant for this: %s" % " or ".join(q["enchant"]))
-        if q.get("place"):
-            if self.stay:
-                note("   it needs another place, and you want to stay here, skipping it")
-                return "skipped"
-            if not self.go(q["place"]):
-                note("   couldn't get to %s, skipping it" % (q["place"],))
-                return "skipped"
+        if self.stay and (q.get("place") or q.get("stand")):
+            note("   fishing for it where you stand")        # it is first in the list: you went there for it
+        elif q.get("place") and not self.go(q["place"]):
+            note("   couldn't get to %s, skipping it" % (q["place"],))
+            return "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge = 0, False
         first, total, idle, gained = now[0], 0, 0, 0
@@ -1485,6 +1505,7 @@ def load_queue(only=None):
 def run_all(n, quests):
     """All quests in order. One that fails is written down and left for a second try at the end."""
     results, bad = {}, 0
+    n.placed_for = (quests[0]["rod"], quests[0]["quest"]) if quests else None
     for again in (False, True):
         failed = []
         for q in quests:
