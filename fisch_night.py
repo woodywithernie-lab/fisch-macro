@@ -771,13 +771,19 @@ class Night(ft.Traveler):
             go = self.find(r"^\W*confirm\W*$", BOX)
             if go or self.interrupted():
                 break
-        if not go or self.interrupted():
-            return None
+        for _ in range(12):                         # the last relic's message has to be gone first
+            if not go or self.interrupted():
+                return None
+            if not self.refilled():
+                break
+            time.sleep(0.5)
         self._click(go[1:])
         for look in range(10):
             time.sleep(0.4)
             if self.interrupted():
                 return None
+            if self.refilled():                     # first of all: it fades, and an old Mac reads slowly
+                return True
             okay = self.find(r"^\W*okay\W*$", BOX)
             if okay:                                # "The Altar is still recharging...", or no relic in hand
                 self._click(okay[1:])
@@ -786,11 +792,11 @@ class Night(ft.Traveler):
             go = self.find(r"enchant fishing rod", (0.33, 0.6, 0.19, 0.08))
             if go:                                  # the first time it asks once more
                 self._click(go[1:])
-                time.sleep(0.8)
-                continue
-            if look >= 2 and re.search(r"refilled the p[o0]wer", self.text(SAYS), re.I):
-                return True                         # not at once: the last message stays for a few seconds
         return None
+
+    def refilled(self):
+        """True while the game says "Successfully refilled the Power Level for ... by 5%!"."""
+        return re.search(r"refil+ed\W*the\W*p[o0]wer", self.text(SAYS), re.I) is not None
 
     def recharge(self):
         """Fill up the rod's Power Level with plain Enchant Relics, if it has one and it is low."""
@@ -812,15 +818,15 @@ class Night(ft.Traveler):
                 note("   can't tell if it needs filling up (power %s, enchant %s)" % (power, name))
             return
         note("   %s is at %d%% power, filling it up" % (name, power))
-        start, used = power, 0
-        for turn in range(2):                       # once more if some didn't count
+        start, used, none = power, 0, False         # none: no relics left
+        for turn in range(20):                      # as long as it goes up: the message can be missed
             left, missed = (100 - power) // POWER_EACH, 0
             if left <= 0 or not self.open_items():
                 break
             was_on = self.see_favourites(True)
             while left > 0 and missed < 5 and not self.interrupted():
                 if not self.relic_held() and not self.pick_relic():
-                    missed = 5                      # none left
+                    none = True
                     break
                 done = self.charge()
                 if done:
@@ -840,10 +846,11 @@ class Night(ft.Traveler):
             if now is None or now <= power:
                 break
             power = now
-            if missed >= 5:
+            used = max(used, (power - start) // POWER_EACH)
+            if none:
                 break
         note("   power now %d%% (%d relics)" % (power, used))
-        if power <= max(start, POWER_LOW):          # it doesn't help here, so don't try before every round
+        if power <= start or none:                  # it doesn't help here, so don't try before every round
             note("   it stays as it is until the next rod")
             self.no_charge = True
 

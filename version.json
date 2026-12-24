@@ -1,5 +1,5 @@
 {
- "version": 16,
+ "version": 17,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixed: refilling an enchant's power works while tracked quests show through the hotbar."
+ "notes": "Fixed: refilling an enchant's power now goes all the way up on slower Macs."
 }
