@@ -1,5 +1,5 @@
 {
- "version": 25,
+ "version": 26,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Merlin's boosts: recognizes his offer when its words are drawn over each other. Closes the list of changes after a game update. Auroras and better enchants for the quests that need rare fish"
+ "notes": "Fixes the macro getting stuck with a menu button highlighted: it switches Roblox's UI navigation off again, and frees itself if its walking keys do nothing"
 }

@@ -881,6 +881,7 @@ class Traveler(fm.Macro):
     def face(self, want):
         """Turn the camera to a heading with the arrow keys."""
         rate = 120.0                                # degrees per second, corrected as it turns
+        dead = 0
         for _ in range(12):
             have = self.heading()
             if have is None:
@@ -894,6 +895,10 @@ class Traveler(fm.Macro):
             self.press("right" if err > 0 else "left", hold)
             time.sleep(0.3)
             now = self.heading()
+            if now is not None and hold >= 0.08:
+                dead = dead + 1 if abs(turn_error(now, have)) < 2 else 0
+                if dead == 3 and not self.free_keys():
+                    return False
             if now is not None and abs(err) > 25:
                 turned = abs(turn_error(now, have))
                 if turned > 5:
@@ -901,6 +906,19 @@ class Traveler(fm.Macro):
             if self.interrupted():
                 return False
         return False
+
+    def free_keys(self):
+        """The keys do nothing: Roblox's UI navigation is on and moves its highlight instead.
+        Opening and closing the game's menu ends that. False if it was interrupted."""
+        if self.interrupted() or not self.gate():
+            return False
+        print("   the walking keys do nothing, opening and closing the menu", flush=True)
+        self.tap(53)                                # Escape
+        time.sleep(1.2)
+        if self.find(r"respawn", (0, 0.6, 1, 0.4)):    # open now; if not, that just closed it
+            self.tap(53)
+            time.sleep(1.0)
+        return not self.interrupted()
 
     def soft_gps(self, last, low=110, high=235, box=None):
         """GPS on an ordinary screen: dot by dot, or else two looks of the Mac's text reader that

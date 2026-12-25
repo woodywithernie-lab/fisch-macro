@@ -1689,12 +1689,14 @@ class Macro(object):
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
+                        self.nav_on = self.nav_on and self.nav_confirmed
                         return "reel"
             else:
                 rd = self.read_reel()
                 if rd.bar is not None and rd.fish is not None:
                     seen += 1
                     if seen >= 2:   # two frames in a row, so scenery doesn't fool us
+                        self.nav_on = self.nav_on and self.nav_confirmed    # the reel ends it
                         return "reel"
                 else:
                     seen = 0
@@ -1706,18 +1708,20 @@ class Macro(object):
                     self.nav_unconfirmed = 0
                     self.nav_confirmed = True     # navigation is on; never toggle it again
                     self.tap("enter")
-                elif (not shake_seen and not toggled and not self.nav_confirmed
+                elif (not shake_seen and not toggled and not self.nav_confirmed and not self.nav_on
                       and self.nav_unconfirmed < 2
                       and now - start > c["shake_toggle_after_seconds"]):
                     # No reel yet and no selected Shake button: Roblox UI navigation is
                     # probably off, so the button is somewhere random. Toggle it.
                     self.tap("\\")
-                    self.nav_on = not self.nav_on
+                    self.nav_on = True
                     self.nav_unconfirmed += 1
                     toggled = True
-                    print("   turned Roblox UI navigation %s for shaking"
-                          % ("on" if self.nav_on else "off"), flush=True)
+                    print("   turned Roblox UI navigation on for shaking", flush=True)
             time.sleep(0.01)
+        if self.nav_on and not self.nav_confirmed and roblox_in_front():
+            self.tap("\\")                # no Shake button: off again, or it swallows the walking keys
+            self.nav_on = False
         return "timeout"
 
     def reel(self):
