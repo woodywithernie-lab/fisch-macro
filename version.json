@@ -1,5 +1,5 @@
 {
- "version": 27,
+ "version": 28,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixes: the reel bar's colour is learned anew when nothing bites, catches that end early count, one Merlin visit fills both boosts"
+ "notes": "Fix: a bar that is plainly white is no longer taken for one that turns red (Evil Pitchfork)"
 }

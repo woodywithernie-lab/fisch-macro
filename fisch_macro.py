@@ -1379,7 +1379,7 @@ class Macro(object):
         self.in_front = True
         self.icons = fisch_sky.load_icons()
         self.style = None
-        self.reds = 0
+        self.reds = self.pinks = 0
         self.blood = False
         self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
@@ -1603,9 +1603,15 @@ class Macro(object):
             if self.style == "white" and self.cfg.get("rod_name") not in FLIPPING:
                 red = blood_strip(shot.rgb, shot.size.width, h, scale, left, rows, tw)
                 if red is not None:
-                    if red[2] >= 0.3:
+                    self.pinks = self.pinks + 1 if red[2] >= 0.3 else 0
+                    if self.pinks >= 3:             # one odd look isn't enough
                         self.blood = True           # this rod's bar turns red
-                    if self.blood:
+                    # Once it has been red, read it that way: slashes and pink confuse the plain
+                    # look. But not a bar that is white now and plain to see (Evil Pitchfork's
+                    # fish marker is red, which this look doesn't know).
+                    plain = red[2] < 0.1 and rd.fish is not None and rd.bar is not None
+                    if self.blood and not (plain and (not self.reeling or rd.bar[1] - rd.bar[0] >=
+                                                      0.7 * (red[1][1] - red[1][0]))):
                         rd.fish, rd.bar, rd.dim = red[0], red[1], None
         if self.style != "white":
             red = red_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
@@ -1835,7 +1841,7 @@ class Macro(object):
     def run(self, countdown=5):
         c, k = self.cfg, self.keys
         self.style = None                           # look of this rod's reel: "white" or "red"
-        self.reds = 0
+        self.reds = self.pinks = 0
         self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
         k.reset()
         if not self.refresh_window():
@@ -1930,7 +1936,7 @@ class Macro(object):
                 self.after_catch = False
                 # Maybe there was a reel and it couldn't read it: one odd look had settled on
                 # the wrong colour for the bar (Evil Pitchfork: white on dark red). Learn it anew.
-                self.style, self.blood, self.reds = None, False, 0
+                self.style, self.blood, self.reds, self.pinks = None, False, 0, 0
                 if timeouts == 4:
                     self.geom = None      # or it looks in the wrong place
                 if timeouts == 2:
