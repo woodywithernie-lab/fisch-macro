@@ -350,7 +350,7 @@
    "Lucky",
    "Glimmering Crown"
   ],
-  "sky": "",
+  "sky": "aurora",
   "find": "mossripper",
   "book": "shadows in",
   "patience": 300
@@ -360,14 +360,12 @@
   "quest": "Expression of Wrath",
   "enchant": [
    "Immortal Might",
-   "Immortal",
-   "Divine",
-   "Breezed",
-   "Storming"
+   "Immortal"
   ],
-  "sky": "",
+  "sky": "aurora",
   "find": "zenith",
-  "book": "expression"
+  "book": "expression",
+  "relics": 40
  },
  {
   "rod": "Poseidon Rod",
@@ -451,7 +449,7 @@
    "Breezed",
    "Storming"
   ],
-  "sky": "",
+  "sky": "aurora",
   "find": "duskwire",
   "book": "pure chaos"
  },
@@ -472,6 +470,7 @@
   "rod": "Seraphic Rod",
   "quest": "Perfection of the Skies",
   "enchant": [
+   "Swift",
    "Controlled",
    "Herculean",
    "Steady Crown",
@@ -526,7 +525,7 @@
    "Controlled",
    "Herculean"
   ],
-  "sky": "",
+  "sky": "aurora",
   "find": "dreambreaker",
   "book": "nightmare",
   "patience": 500
@@ -629,7 +628,10 @@
   "find": "pitchfork",
   "book": "spirits of ruin",
   "patience": 2500,
-  "relics": 200
+  "relics": 200,
+  "replace": [
+   "Herculean"
+  ]
  },
  {
   "rod": "Plaguereaver",
@@ -651,14 +653,7 @@
   "quest": "The Deep Dark",
   "enchant": [
    "Swift Might",
-   "Hasty",
-   "Swift",
-   "Breezed",
-   "Quality",
-   "Noir",
-   "Mutated",
-   "Lucky",
-   "Glimmering Crown"
+   "Swift"
   ],
   "sky": "",
   "find": "depthseeker",
@@ -720,6 +715,7 @@
   "rod": "Trident Rod",
   "quest": "Captain's Fury",
   "enchant": [
+   "Divine",
    "Mutated",
    "Lucky",
    "Glimmering Crown",
@@ -729,7 +725,7 @@
    "Breezed",
    "Quality"
   ],
-  "sky": "day",
+  "sky": "aurora",
   "find": "trident",
   "book": "fury",
   "place": [

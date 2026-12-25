@@ -231,16 +231,22 @@ def buffs_in(words):
     return out
 
 
+def names_boost(name):
+    """The boost's name in an offer. Its end is often read together with the next line, which is
+    drawn over it while it fades: "Temporary Lure Bodstould use 5,000CS."."""
+    word = BOOST_WORDS[name]
+    return r"temp\w*\W*%s|%s\W*b[o0]" % (word, word)
+
+
 def is_offer(text, name):
     """Is this Merlin's offer for the boost `name`? True, False (another offer) or None (no offer)."""
     if not re.search(r"\bdeal\b", text, re.I):
         return None
     if re.search(r"mirror|relic|staff|\bxp\b", text, re.I):
         return False
-    other = BOOST_WORDS["lure" if name == "luck" else "luck"]
-    if re.search(other + r"\W*b[o0]{2}", text, re.I):
+    if re.search(names_boost("lure" if name == "luck" else "luck"), text, re.I):
         return False
-    if re.search(BOOST_WORDS[name] + r"\W*b[o0]{2}", text, re.I) and re.search(r"(?<![\d.,])5[.,]?000", text):
+    if re.search(names_boost(name), text, re.I) and re.search(r"(?<![\d.,])5[.,]?000", text):
         return True
     return None                                     # his words are still appearing
 
@@ -251,7 +257,7 @@ def offered(words):
     text = " ".join(words)
     if re.search(r"never\s?mind|see your shop|thinking", text, re.I) and not re.search(r"\bdeal\b", text, re.I):
         return ""
-    if len(re.findall(r"[li1|]u(?:ck|re)\W*b[o0]{2}|\bxp\b", text, re.I)) > 1:
+    if len(re.findall(r"[li1|]u(?:ck|re)\W*b[o0]|\bxp\b", text, re.I)) > 1:
         return ""
     return " ".join(w for w in words if not re.match(r"\W*\d\s*\.|\W*[\[\"]", w))
 

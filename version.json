@@ -1,5 +1,5 @@
 {
- "version": 24,
+ "version": 25,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Buys Merlin's boosts again: reads his offer sooner and tries again when his list is already open"
+ "notes": "Merlin's boosts: recognizes his offer when its words are drawn over each other. Closes the list of changes after a game update. Auroras and better enchants for the quests that need rare fish"
 }

@@ -201,6 +201,13 @@ def count_in(text):
     return (have, need) if 0 <= have <= need and need else None
 
 
+def same_goal(got, before):
+    """The ")" after a count can be read as one more digit: "(282/3001" is 282 of 300."""
+    if isinstance(got, tuple) and got[1] != before[1] and str(got[1])[:-1] == str(before[1]) and got[0] <= before[1]:
+        return got[0], before[1]
+    return got
+
+
 def rod_key(q):
     """Enough of the rod's name to know it by. Many begin with "Rod Of The"."""
     name = plain(q["rod"])
@@ -471,9 +478,13 @@ class Night(ft.Traveler):
 
     def dismiss(self):
         """Close a notice such as "You have reached the maximum number of Treasure Maps"."""
-        hit = self.find(r"^\W*dismiss\W*$", (0.7, 0.3, 0.3, 0.4))
-        if hit:
+        for _ in range(3):                          # the list of changes after an update can miss a click
+            hit = self.find(r"^\W*dismiss\W*$", (0.7, 0.3, 0.3, 0.5))
+            if not hit or self.interrupted():
+                return
             self._click(hit[1:])
+            x, y, w, h = self.win
+            self.mouse.position = (x + w * 0.5, y + h * 0.45)     # the pointer would cover the word
             time.sleep(0.8)
 
     def daily_reward(self):
@@ -952,7 +963,8 @@ class Night(ft.Traveler):
             note("   can't read this rod's enchant on the hotbar (%r, rod %s), so no enchanting" % (slot[-40:], name))
         if have is None or have in want or not want & (common | exalted):
             return have
-        if have and have not in common and have != mine.get(name):
+        spare = {plain(e) for e in q.get("replace", ())}        # good ones you said may go
+        if have and have not in common | spare and have != mine.get(name):
             note("   keeping %s on it, too good to replace" % have)
             return have
         if not self.open_items():
@@ -1510,7 +1522,7 @@ class Night(ft.Traveler):
                 note("   loses too many fish (%d caught, %d lost), skipping it for now" % (caught, lost))
                 return "skipped"
             before = now
-            got = self.tracked(q)                   # a finished quest is looked up in the book
+            got = same_goal(self.tracked(q), now)   # a finished quest is looked up in the book
             if not got or got[0] >= got[1]:
                 got = self.progress(q) or self.progress(q) or got
             if got == "done" or (isinstance(got, tuple) and got[0] >= got[1]):
