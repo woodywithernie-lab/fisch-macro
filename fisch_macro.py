@@ -770,112 +770,92 @@ def _is_ring_blue(r, g, b):
     return b >= 190 and b - r >= 60 and g >= r
 
 
+def _bits(row):
+    """A list of 0/1 as one big number: position n is bit n."""
+    return int(bytes(row[::-1]).translate(_ASCII), 2)
+
+
+_ASCII = bytes([48, 49]) + bytes(254)
+_BLUE_B = bytes(1 if v >= 190 else 0 for v in range(256))
+
+
 def find_shake(rgb, w, h, scale):
     """
     Find Fisch's Shake button anywhere in a capture of the Roblox window. With Roblox
     UI navigation on, the button carries a light-blue selection ring (about 0.1-0.2 of
     the window height across) around a dark disc, wherever the button is placed.
     Returns (x, y, radius) in capture pixels, or None.
+
+    Blue water by day used to make this so slow that bites came before the button was found.
+    So every third pixel is looked at, each row is packed into one big number, and all places
+    in a row are tried at the same time by shifting those numbers.
     """
-    step = max(2, int(3 * scale))
-    cell = int(24 * scale)
-    cells = {}
-    for y in range(int(h * 0.12), int(h * 0.97), step):
+    step = max(2, int(round(3 * scale)))
+    top, bottom = int(h * 0.12), int(h * 0.97)
+    cols = (w + step - 1) // step
+    blue, dark = [], []
+    for y in range(top, bottom, step):
         base = y * w * 3
-        for x in range(0, w, step):
-            k = base + x * 3
-            if _is_ring_blue(rgb[k], rgb[k + 1], rgb[k + 2]):
-                cells.setdefault((x // cell, y // cell), []).append((x, y))
-    seen, best = set(), None
-    rmin, rmax = 0.045 * h, 0.1 * h
-    for key in cells:
-        if key in seen:
-            continue
-        stack, pts = [key], []
-        seen.add(key)
-        while stack:
-            cx, cy = stack.pop()
-            pts.extend(cells[(cx, cy)])
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    nb = (cx + dx, cy + dy)
-                    if nb in cells and nb not in seen:
-                        seen.add(nb)
-                        stack.append(nb)
-        if len(pts) < 30:
-            continue
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        if max(xs) - min(xs) < 2 * rmin or max(ys) - min(ys) < 2 * rmin:
-            continue
-        if max(xs) - min(xs) > 3 * rmax or max(ys) - min(ys) > 3 * rmax or len(pts) > 1500:
-            # Blue water or sky, not just a ring. The full fit below would take many
-            # seconds on it, long enough to miss a bite, so probe it cheaply instead.
-            hit = _ring_in_blue(rgb, w, h, scale, min(xs), min(ys), max(xs), max(ys), rmin, rmax)
-            if hit and (best is None or hit[0] > best[0]):
-                best = hit
-            continue
-        # coarse circle fit: the centre/radius whose ring covers most of the circumference
-        gs = max(2, int(4 * scale))
-        for my in range(min(ys) + int(rmin), max(ys) - int(rmin) + 1, gs):
-            for mx in range(min(xs) + int(rmin), max(xs) - int(rmin) + 1, gs):
-                hist = {}
-                for x, y in pts:
-                    d = int(math.hypot(x - mx, y - my) / (3 * scale))
-                    hist.setdefault(d, []).append((x, y))
-                for d, ring in hist.items():
-                    rad = (d + 0.5) * 3 * scale
-                    if not (rmin <= rad <= rmax) or len(ring) < 20:
-                        continue
-                    ring = ring + hist.get(d + 1, [])
-                    bins = set(int((math.atan2(y - my, x - mx) + math.pi) / (2 * math.pi) * 24) % 24
-                               for x, y in ring)
-                    if len(bins) >= 16 and (best is None or len(bins) > best[0]):
-                        best = (len(bins), mx, my, rad)
-    if best is None:
-        return None
-    _, mx, my, rad = best
-    if not _dark_inside(rgb, w, h, mx, my, rad):
-        return None
-    return mx, my, rad
+        end = base + w * 3
+        r, g, b = rgb[base:end:3 * step], rgb[base + 1:end:3 * step], rgb[base + 2:end:3 * step]
+        if 1 in b.translate(_BLUE_B):
+            blue.append(_bits([1 if bb >= 190 and bb - rr >= 60 and gg >= rr else 0 for rr, gg, bb in zip(r, g, b)]))
+        else:
+            blue.append(0)
+        dark.append(_bits([1 if rr + gg + bb < 330 else 0 for rr, gg, bb in zip(r, g, b)]))
+    rows, full = len(blue), (1 << cols) - 1
+    # the ring can be thinner than the gap between two looks: each blue spot counts for its neighbours too
+    wide = [m | m << 1 | m >> 1 for m in blue]
+    wide = [wide[i] | (blue[i - 1] if i else 0) | (blue[i + 1] if i + 1 < rows else 0) for i in range(rows)]
+    best = None
+    lo, hi = 0.045 * h / step, 0.1 * h / step
+    rad = lo
+    while rad <= hi:
+        ring = [(int(round(rad * cx)), int(round(rad * cy))) for cx, cy in _RING_DIRS]
+        inner = [(int(round(0.75 * rad * cx)), int(round(0.75 * rad * cy))) for cx, cy in _RING_DIRS]
+        disc = [(int(round(fx * rad)), int(round(fy * rad))) for fx, fy in _DISC]
+        edge = int(rad) + 1
+        for my in range(edge, rows - edge):
+            # dark in at least 4 of 6 places inside: throws out nearly everything
+            ones = twos = fours = 0
+            for dx, dy in disc:
+                m = dark[my + dy]
+                m = m >> dx if dx >= 0 else m << -dx
+                carry = ones & m
+                ones ^= m
+                fours |= twos & carry
+                twos ^= carry
+            here = fours & full
+            if not here:
+                continue
+            # count the directions in which there is blue, and none just inside of it
+            count = [0, 0, 0, 0, 0]
+            for (dx, dy), (ix, iy) in zip(ring, inner):
+                m, n = wide[my + dy], blue[my + iy]
+                m = m >> dx if dx >= 0 else m << -dx
+                n = n >> ix if ix >= 0 else n << -ix
+                m &= here & ~n
+                for i in range(5):
+                    if not m:
+                        break
+                    count[i], m = count[i] ^ m, count[i] & m
+            good = count[4]                         # 16 or more of 24
+            while good:
+                low = good & -good
+                good ^= low
+                score = sum(1 << i for i in range(5) if count[i] & low)
+                if best is None or score > best[0]:
+                    best = (score, (low.bit_length() - 1) * step, top + my * step, rad * step)
+        rad += 1
+    return best and best[1:]
+
+
+_DISC = ((-.45, -.45), (.45, -.45), (-.45, .45), (.45, .45), (0, -.6), (0, .6))
 
 
 _RING_DIRS = [(math.cos(a * math.pi / 12), math.sin(a * math.pi / 12)) for a in range(24)]
 _RING_DIRS = [_RING_DIRS[a] for a in (0, 6, 12, 18)] + [
     _RING_DIRS[a] for a in range(24) if a % 6]        # the four compass points first
-
-
-def _ring_in_blue(rgb, w, h, scale, x0, y0, x1, y1, rmin, rmax):
-    """Look for a thin blue ring around a dark disc inside a big blue area.
-    Returns (score, x, y, radius) or None. Gives up after a quarter of a second."""
-    def blue(x, y):
-        if not (0 <= x < w and 0 <= y < h):
-            return False
-        k = (int(y) * w + int(x)) * 3
-        return _is_ring_blue(rgb[k], rgb[k + 1], rgb[k + 2])
-
-    deadline = time.time() + 0.25
-    grid, rstep = max(2, int(4 * scale)), max(2.0, 3 * scale)
-    best = None
-    for my in range(int(y0 + rmin), int(y1 - rmin) + 1, grid):
-        if time.time() > deadline:
-            break
-        for mx in range(int(x0 + rmin), int(x1 - rmin) + 1, grid):
-            k = (my * w + mx) * 3
-            if rgb[k] + rgb[k + 1] + rgb[k + 2] >= 330 and blue(mx, my):
-                continue                                # open water: no dark disc here
-            rad = rmin
-            while rad <= rmax:
-                score = 0
-                for n, (cx, cy) in enumerate(_RING_DIRS):
-                    if blue(mx + rad * cx, my + rad * cy) and not blue(mx + 0.75 * rad * cx, my + 0.75 * rad * cy):
-                        score += 1
-                    if n == 3 and score < 3:
-                        break
-                if score >= 16 and (best is None or score > best[0]) and _dark_inside(rgb, w, h, mx, my, rad):
-                    best = (score, mx, my, rad)
-                rad += rstep
-    return best
 
 
 def _dark_inside(rgb, w, h, mx, my, rad):
@@ -1350,7 +1330,9 @@ def standard_window():
                 AS.AXUIElementSetAttributeValue(wins[0], "AXFullScreen", False)
                 time.sleep(2.5)
             size = AS.AXValueCreate(AS.kAXValueCGSizeType, Quartz.CGSizeMake(1000, 693))
-            spot = AS.AXValueCreate(AS.kAXValueCGPointType, Quartz.CGPointMake(222, 152))
+            tall = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size.height
+            top = 152 if tall >= 930 else max(25, min(152, tall - 767))     # not behind the Dock
+            spot = AS.AXValueCreate(AS.kAXValueCGPointType, Quartz.CGPointMake(222, top))
             AS.AXUIElementSetAttributeValue(wins[0], "AXPosition", spot)
             AS.AXUIElementSetAttributeValue(wins[0], "AXSize", size)
             time.sleep(1.0)
@@ -1397,6 +1379,7 @@ class Macro(object):
         self.in_front = True
         self.icons = fisch_sky.load_icons()
         self.style = None
+        self.reds = 0
         self.blood = False
         self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
@@ -1626,8 +1609,13 @@ class Macro(object):
                         rd.fish, rd.bar, rd.dim = red[0], red[1], None
         if self.style != "white":
             red = red_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
-            if red is not None and red.bar is not None and red.fish is not None:
-                self.style = "red"                  # a reel starts with the fish inside the bar
+            if red is not None and red.bar is not None and red.fish is not None and \
+                    (rd is None or rd.bar is None):
+                self.reds += 1                      # a reel starts with the fish inside the bar
+                if self.reds >= 3:                  # one odd look isn't enough: it stays that way
+                    self.style = "red"
+                return red
+            self.reds = 0
             if self.style == "red":
                 return red or Reading(None, None, None)
         return rd
@@ -1847,6 +1835,7 @@ class Macro(object):
     def run(self, countdown=5):
         c, k = self.cfg, self.keys
         self.style = None                           # look of this rod's reel: "white" or "red"
+        self.reds = 0
         self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
         k.reset()
         if not self.refresh_window():
@@ -1939,6 +1928,11 @@ class Macro(object):
                     self.wait += 0.4          # cast too soon after the catch
                     print("   waiting %.1fs after catches from now on" % self.wait, flush=True)
                 self.after_catch = False
+                # Maybe there was a reel and it couldn't read it: one odd look had settled on
+                # the wrong colour for the bar (Evil Pitchfork: white on dark red). Learn it anew.
+                self.style, self.blood, self.reds = None, False, 0
+                if timeouts == 4:
+                    self.geom = None      # or it looks in the wrong place
                 if timeouts == 2:
                     say(c, "No bites for a while. Check that your rod is equipped and you are facing water.")
                     known = c.get("reel_proved")
@@ -1966,6 +1960,8 @@ class Macro(object):
                 continue
             if stats["seconds"] < 1.0:        # a leftover glimpse of the last reel, not a fish
                 continue
+            if r == "lost" and self.says_caught():
+                r = "caught"                  # an enchant like Rage finished it before the bar was full
             if r == "caught":
                 self.caught += 1
             else:
@@ -1990,6 +1986,10 @@ class Macro(object):
                 break
             self.after_catch = True
             time.sleep(self.wait)
+
+    def says_caught(self):
+        """Hook for fisch_travel.py, which can read the game's "You just caught a ..." line."""
+        return False
 
     def rejoined(self):
         """Hook for fisch_night.py, which can get back into the game after a disconnect."""

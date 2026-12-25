@@ -1,5 +1,5 @@
 {
- "version": 26,
+ "version": 27,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fixes the macro getting stuck with a menu button highlighted: it switches Roblox's UI navigation off again, and frees itself if its walking keys do nothing"
+ "notes": "Fixes: the reel bar's colour is learned anew when nothing bites, catches that end early count, one Merlin visit fills both boosts"
 }

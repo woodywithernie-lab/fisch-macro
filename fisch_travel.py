@@ -39,10 +39,12 @@ HOME_FACING = 168                          # looks over the railing at the water
 HOME_TRAIL = [(-955, -1040), (-938, -1078), (-918, -1117)]     # Merlin -> harbour deck (seen)
 BUFFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buffs.json")
 BUFF_HOURS = fm.BUFF_HOURS                  # when to buy again; they last 8 hours
+TOP_UP_HOURS = 1.0                          # at Merlin anyway: fill up whatever is older than this
 BUFF_ICONS = (0.0, 0.70, 0.185, 0.27)      # bottom left: "Lucky V" and "Lure IV" are Merlin's
 BUFF_NAMES = {"luck": r"l[uv]c[kr]y\s*v\b", "lure": r"l[uv]re\s*[il1|]v\b"}
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
-MERLIN_TALK = (0.3, 0.15, 0.55, 0.55)       # his words and the answers
+MERLIN_TALK = (0.3, 0.15, 0.69, 0.6)        # his words and the answers: wide, for they are drawn
+ANSWERS = (0.38, 0.3, 0.61, 0.45)           # bigger the closer the camera is
 BOOST_WORDS = {"luck": r"[li1|]uck", "lure": r"[li1|]ure"}
 COMPASS = {"N": 0, "NW": 45, "W": 90, "SW": 135, "S": 180, "SE": 225, "E": 270, "NE": 315}
 WHISTLE_KEY, MYSTIC_KEY = "6", "8"
@@ -573,6 +575,13 @@ def typed_right(name, text):
     return 1 if near or n > 9 and want[:9] in got else 0
 
 
+CAUGHT_LINE = (0.33, 0.715, 0.5, 0.085)              # "You just caught a Red Tang at 0.4kg! (1/8)"
+
+
+def caught_line(texts):
+    return any(re.search(r"cau[a-z]{1,3}t|just\s*ca|\d\s*k[gq]", t, re.I) for t, _, _ in texts)
+
+
 class Traveler(fm.Macro):
     here = None                                     # where the last walk ended
     home_slots = {}                                 # item -> the hotbar slot where the macro keeps it
@@ -632,6 +641,17 @@ class Traveler(fm.Macro):
                             area[0] + area[2] * (b.origin.x + b.size.width / 2.0),
                             area[1] + area[3] * (1 - b.origin.y - b.size.height / 2.0)))
         return out
+
+    def says_caught(self):
+        """True if the game says "You just caught a ..." after a reel. The line is hidden while
+        reeling, so it can't be the one of the fish before."""
+        for wait in (0, 0.3, 0.4):
+            time.sleep(wait)
+            if self.interrupted():
+                return False
+            if caught_line(self.read(CAUGHT_LINE, 2)):
+                return True
+        return False
 
     def find(self, pattern, area=(0, 0, 1, 1)):
         for t, x, y in self.read(area):
@@ -1066,7 +1086,7 @@ class Traveler(fm.Macro):
         for name in names:
             self.key(name, False)
 
-    def steady(self, pattern, wait=10, area=(0.4, 0.33, 0.45, 0.35)):
+    def steady(self, pattern, wait=10, area=ANSWERS):
         """Where a line of a conversation is, once it has stopped moving. The answers appear
         one by one and push each other along, so an early look gives the wrong place."""
         end, was, since = time.time() + wait, None, 0
@@ -1098,7 +1118,10 @@ class Traveler(fm.Macro):
         If one can't be bought, he is left alone for an hour: fishing works without boosts."""
         done, missed = [], False
         self.set_zoom()
-        for name in self.buffs_wanted():
+        names = self.buffs_wanted()
+        if names:                                   # the walk is long: fill up the other one too
+            names = self.buffs_wanted(TOP_UP_HOURS)
+        for name in names:
             for _ in range(3):
                 self.face(MERLIN_FACING)
                 step = self.buy_boost(name)
@@ -1108,7 +1131,7 @@ class Traveler(fm.Macro):
                     break
                 seen = " | ".join(t for t, _, _ in self.read(MERLIN_TALK))
                 print("   %s boost: no '%s' in: %s" % (name, step, seen[:300]), flush=True)
-                if self.say_to(r"nevermind|see you\.", 3):
+                if self.say_to(r"never\s?mind|see you\b", 8):
                     self.shop_open(4)               # after an offer he shows his list again
                 if self.interrupted() == "stop":
                     return done
@@ -1123,7 +1146,7 @@ class Traveler(fm.Macro):
         """Is his list of boosts on the screen, within `wait` seconds?"""
         end = time.time() + wait
         while self.interrupted() != "stop":
-            if self.find(r"b[o0]{2}st", (0.4, 0.33, 0.45, 0.35)) and not self.find(r"\bdeal\b", MERLIN_TALK):
+            if self.find(r"b[o0]{2}st", ANSWERS) and not self.find(r"\bdeal\b", MERLIN_TALK):
                 return True
             if time.time() >= end:
                 return False
@@ -1163,9 +1186,9 @@ class Traveler(fm.Macro):
             return "5,000" if right is None else "%s offer (another one opened)" % name
         if not self.say_to(r"\bdeal\b"):
             return "deal"
-        if not self.say_to(r"entire stock"):
+        if not self.say_to(r"entire\s?st|your entire"):
             return "entire stock"
-        self.say_to(r"nevermind|see you\.", 4)
+        self.say_to(r"never\s?mind|see you\b", 6)
         time.sleep(1.0)
         return None
 
@@ -1229,7 +1252,7 @@ class Traveler(fm.Macro):
         except (OSError, ValueError, AttributeError, TypeError):
             return {"luck": 0.0, "lure": 0.0}
 
-    def buffs_wanted(self):
+    def buffs_wanted(self, hours=BUFF_HOURS):
         try:                                        # can be switched off in the app's settings
             with open(SETTINGS_PATH) as f:
                 if not json.load(f).get("boosts", True):
@@ -1237,7 +1260,7 @@ class Traveler(fm.Macro):
         except (OSError, ValueError, AttributeError):
             pass
         times = self.buff_times()
-        return [k for k in ("luck", "lure") if time.time() - times[k] > BUFF_HOURS * 3600]
+        return [k for k in ("luck", "lure") if time.time() - times[k] > hours * 3600]
 
     def save_buff(self, name, when):
         times = self.buff_times()

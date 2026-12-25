@@ -1440,6 +1440,8 @@ class Night(ft.Traveler):
         if not q.get("place") and not self.aim():
             self.home()
         self.fishing = not q.get("place")
+        # On the deck a fresh start from Merlin cures it when nothing bites, so don't wait long.
+        c["give_up_after_no_bites"] = 6 if self.fishing and not self.stay else 12
         self.run(countdown=0)
         self.fishing = False
         self.landed += self.caught
@@ -1499,17 +1501,27 @@ class Night(ft.Traveler):
             left = now[1] - now[0]
             rate = (now[0] - first) / float(total) if total else 0
             batch = 10 if not total else int(min(40, max(10, left / rate if rate else 25)))
+            if left <= 2:
+                batch = min(batch, 15)              # nearly done: don't fish on for long after it is
             batch = self.at_most(batch)
             self.recharge()
             if self.interrupted() == "stop":
                 return "stopped"
             caught, lost = self.fish(q, batch)
+            if lost > caught and not self.keys.stop.is_set():
+                seen = same_goal(self.tracked(q), now)      # does the quest's own count agree?
+                more = min(lost, (seen[0] - now[0] if seen else 0) - caught)
+                if more > 0:
+                    note("   the quest counted %d of the lost ones" % more)
+                    caught, lost = caught + more, lost - more
             total += caught
             self.keep_place()
             if self.keys.stop.is_set() or self.halted:
                 return "stopped"
             if caught + lost < batch and caught < batch:      # it gave up: no bites
                 note("   it stopped early (%d caught, %d lost)" % (caught, lost))
+                if caught:
+                    idle = 0                        # only counts if nothing at all bites
                 if idle >= 2:
                     return "skipped"
                 idle += 1
