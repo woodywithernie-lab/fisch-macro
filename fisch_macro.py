@@ -31,6 +31,8 @@ import faulthandler
 import json
 import math
 import os
+import random
+import re
 import subprocess
 import sys
 import threading
@@ -38,6 +40,7 @@ import time
 
 try:
     import mss
+    import mss.tools
     import Quartz  # comes with pynput
     from pynput import keyboard, mouse
     _IMPORT_ERROR = None
@@ -248,11 +251,12 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim", "ink")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
         self.ink = None           # see ink_fill()
+        self.raw = None           # Duskwire: both edges as found, before the known width is used, and how clear
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -665,6 +669,8 @@ def ink_strip(rgb, w, h, scale, left, track, y, known=None):
         and sum(1 for p in row[:k] if max(p) <= 48) >= 0.9 * k
     rd = Reading(left + (mark[0] + mark[1]) / 2.0 / scale if mark else None, bar,
                  k / float(max(1, len(row))))
+    if best[1]:
+        rd.raw = (left + best[1][0] / scale, left + best[1][1] / scale, best[0])
     return rd, looks, best[0]
 
 
@@ -1024,6 +1030,8 @@ TAP_GAP, TAP_LEAST = 400, 0.30                      # Requiem: first interval be
 TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds being away from the fish
 REELS_LOG = os.path.join(HERE, "reels.jsonl")        # every look at Duskwire's and Requiem's reels; see keep_film()
 REELS_MOST = 25000000                               # bytes; then it starts a new file and keeps the last one
+REEL_PICS = os.path.join(HERE, "reel_pictures")     # a few of those looks as pictures, to check the reading by eye
+PICS_MOST = 400                                     # the oldest go first
 TAP_LOG = os.path.join(HERE, "tap_log.csv")         #   the fastest it tries in seconds; see learn_taps()
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
@@ -1079,6 +1087,7 @@ class AdaptiveController(object):
         self.v_start = 0.0
         self.half = 0.1
         self.action = False
+        self.speeds = None                # bar and fish now, for the recording only
         self.turn = None                  # when the plan wants the button the other way round
 
     # what the rest of the program reports and remembers between reels
@@ -1279,6 +1288,7 @@ class AdaptiveController(object):
             var = sum((p[0] - mt) ** 2 for p in pts)
             fv = sum((p[0] - mt) * (p[2] - mf) for p in pts) / var if var > 0 else 0.0
         lead = now + dly - t
+        self.speeds = (v0, fv)
         if self.gap:
             return self._taps(now, x0, v0, acc, f, fv, lead)
 
@@ -1590,7 +1600,7 @@ class Macro(object):
         self.blood = False
         self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
-        self.film = self.clicks = None              # see keep_film()
+        self.film = self.clicks = self.strip = None          # see keep_film()
         self.bar_known = None                       # the bar's width in this reel
         self.halted = False
         self.click_time = 0.13                      # menus miss shorter clicks when the game is slow
@@ -1776,6 +1786,7 @@ class Macro(object):
         tw = right - left
         x0, y0 = left - 0.04 * tw, y - 0.045 * tw
         shot, scale = self.scr.grab(x0, y0, 1.08 * tw, 0.14 * tw)
+        self.strip = shot
         x0, y0, best = round(x0), round(y0), None
         for off in ((0, -1, 1, -2, 2) if self.ink_off is None else (self.ink_off,)):
             got = ink_strip(shot.rgb, shot.size.width, shot.size.height, scale, x0, (left, right),
@@ -1802,6 +1813,7 @@ class Macro(object):
         tw = right - left
         x0, y0 = left - 0.02 * tw, y - 0.045 * tw
         shot, scale = self.scr.grab(x0, y0, 1.04 * tw, 0.14 * tw)
+        self.strip = shot
         rd, looks = glass_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0), (left, right),
                                 int(round((y - round(y0)) * scale)), self.bar_known if self.reeling else None)
         if not self.reeling:
@@ -2026,7 +2038,8 @@ class Macro(object):
         start = last_seen = time.time()
         self.trace = [] if c.get("_trace") else None
         self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") else (None, None)
-        self.film_from = start
+        self.film_from, self.film_pics, self.film_held = start, [None] * 4, int(self.holding)
+        self.film_odd = 0
         frames = inside = tracked = 0
         progress_hist = []
         fish_v = bar_v = 0.0
@@ -2055,7 +2068,8 @@ class Macro(object):
             frames += 1
             if self.film is not None:               # what it saw, before anything is guessed
                 self.film.append([t0, getattr(self.scr, "shot_at", now), now, rd.fish, rd.bar, rd.dim, rd.progress,
-                                  int(self.holding), None, None])
+                                  int(self.holding), None, None, rd.raw, None])
+                self.keep_strip(rd)
             if rd.bar is not None:
                 bar_w = rd.bar[1] - rd.bar[0]
                 if len(widths) < 5:
@@ -2143,6 +2157,7 @@ class Macro(object):
             self.hold(want)
             if self.film:
                 self.film[-1][6], self.film[-1][8], self.film[-1][9] = rd.progress, int(want), ctl.turn
+                self.film[-1][11] = (time.time(), ctl.accel, ctl.delay) + (ctl.speeds or (None, None))
             if taps and self.holding != was_held:
                 edges.append([time.time(), on_fish, None])
                 was_held = self.holding
@@ -2332,6 +2347,40 @@ class Macro(object):
             self.after_catch = True
             time.sleep(max(0.0, rest - time.time()))
 
+    def keep_strip(self, rd):
+        """Hold on to the picture of a few looks: one at random, and up to three odd ones (no fish, no
+        bar, or a bar of another width). They are only written to disk after the reel."""
+        n, shot = len(self.film) - 1, self.strip
+        if shot is None:
+            return
+        if random.random() * (n + 1) < 1:
+            self.film_pics[0] = (n, shot)
+        wide = self.bar_known
+        odd = (rd.bar is None) != (rd.fish is None) or bool(
+            wide and rd.raw and abs(rd.raw[1] - rd.raw[0] - wide) > 0.06 * wide)
+        if odd:
+            self.film_odd += 1
+            k = self.film_odd if self.film_odd <= 3 else 1 + int(random.random() * self.film_odd)
+            if k <= 3:
+                self.film_pics[k] = (n, shot)
+
+    def save_strips(self, stamp):
+        """Write those pictures. Returns [[which look, file name], ...]"""
+        out = []
+        try:
+            if not os.path.isdir(REEL_PICS):
+                os.mkdir(REEL_PICS)
+            for n, shot in {p[0]: p[1] for p in self.film_pics if p}.items():
+                name = "%s_%03d.png" % (stamp, n)
+                mss.tools.to_png(shot.rgb, (shot.size.width, shot.size.height), output=os.path.join(REEL_PICS, name))
+                out.append([n, name])
+            there = sorted(f for f in os.listdir(REEL_PICS) if re.match(r"\d{8}_\d{6}_\d+\.png$", f))
+            for f in there[:-PICS_MOST]:
+                os.remove(os.path.join(REEL_PICS, f))
+        except (OSError, ValueError):
+            pass
+        return out
+
     def keep_film(self, result, stats, line):
         """Write down everything about this reel, to compare the simulator with the real game.
         Places are parts of the track (0 is its left end), times are seconds since the reel began."""
@@ -2343,14 +2392,20 @@ class Macro(object):
         def sec(v):
             return None if v is None else round(v - t, 4)
         looks = [[sec(a), sec(b), sec(c), at(fish), at(bar and bar[0]), at(bar and bar[1]), at(dim and dim[0]),
-                  at(dim and dim[1]), None if p is None else round(p, 4), held, want, sec(turn)]
-                 for a, b, c, fish, bar, dim, p, held, want, turn in self.film]
-        reel = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "rod": self.cfg.get("rod_name", ""), "result": result,
+                  at(dim and dim[1]), None if p is None else round(p, 4), held, want, sec(turn),
+                  at(raw and raw[0]), at(raw and raw[1]), raw and round(raw[2], 2)]
+                 + ([sec(plan[0])] + [None if v is None else round(v, 3) for v in plan[1:]] if plan else [None] * 5)
+                 for a, b, c, fish, bar, dim, p, held, want, turn, raw, plan in self.film]
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        reel = {"format": 2, "version": self.version(), "held_at_start": self.film_held, "row": self.ink_off,
+                "bar_known": self.bar_known and round(self.bar_known / wide, 4), "horizon": self.cfg["horizon_seconds"],
+                "pictures": self.save_strips(stamp), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "rod": self.cfg.get("rod_name", ""), "result": result,
                 "seconds": round(stats["seconds"], 2), "inside": round(stats["inside"], 4), "line": line,
                 "track": wide, "accel": [round(stats["a_hold"], 3), round(stats["a_rel"], 3)],
                 "sky": [self.sky["time"], self.sky["weather"], self.sky["event"]],
                 "looks": looks, "mouse": [[sec(a), sec(b), d] for a, b, d in self.clicks]}
-        self.film = self.clicks = None
+        self.film = self.clicks = self.strip = None
+        self.film_pics = []
         try:
             if os.path.exists(REELS_LOG) and os.path.getsize(REELS_LOG) > REELS_MOST:
                 os.replace(REELS_LOG, REELS_LOG + ".old")
@@ -2358,6 +2413,14 @@ class Macro(object):
                 f.write(json.dumps(reel, separators=(",", ":")) + "\n")
         except (OSError, TypeError, ValueError):
             pass
+
+    @staticmethod
+    def version():
+        try:
+            with open(os.path.join(HERE, "version.json")) as f:
+                return json.load(f).get("version")
+        except (OSError, ValueError, AttributeError):
+            return None
 
     def catch_line(self):
         """Hook for fisch_travel.py: what the game says about the fish just caught."""
