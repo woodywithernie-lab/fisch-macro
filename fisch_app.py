@@ -60,12 +60,17 @@ Places (fish, bar) are parts of the track: 0 is its left end, 1 its right end. B
 Empty means it wasn't seen in that look. "dim" is the bar while the fish is outside it.
 Values are as they were seen, before the macro guesses anything. Exception: progress.
 raw_left, raw_right, raw_score: Duskwire's bar edges as found, before the known width is used to correct one of them,
-and how clearly the bar stood out. bar_left and bar_right are after that correction.
-decided_s: when the macro had decided and clicked. accel, delay, bar_speed, fish_speed: what it believed at that
+and how clearly the bar stood out. fish_marks: how many things looked like the fish (it needs exactly 1). bar_left and bar_right are after that correction.
+decided_s: when it was done deciding and any click had been sent (the end, not the beginning). accel, delay, bar_speed, fish_speed: what it believed at that
 moment, in track widths and seconds (delay is one of 0.05, 0.085 and 0.12, whichever fits best).
 held_at_start: the button when the reel began. With mouse.csv that gives the button at every moment.
-pictures: a few looks as pictures: one at random per reel, and up to three odd ones (no fish, no bar, or a bar of
-another width). picture_look counts the rows of that reel in looks.csv from 0. The odd ones are no fair sample.
+learned_before: the push it had learned from earlier reels with this rod (track widths per second squared); empty
+means it began with the usual 1.6. The delay always begins at 0.085.
+pictures: one random look per reel out of ALL its looks (rows in looks.csv), also those without a fish or bar and the
+few after the reel has gone; and up to three odd ones (no fish, no bar, or a bar of another width). For error rates use
+only kind "random". Every reel counts the same there, however long it was. picture_look counts that reel's rows from 0.
+The known width is used from the look after the third one with a bar; row_offset is fixed soon after that.
+Not recorded: enchants and mastery. The person sending this should say which ones were on.
 button_down: the state just after that picture was read, not when it was taken. wants_button_down: what the macro decided after it.
 planned_switch_s: when it planned to press or release before the next look (the real time is in mouse.csv).
 
@@ -401,20 +406,20 @@ def reels_zip(out, paths=(REELS + ".old", REELS), most=400):
     each, looks, mouse = [csv.writer(t) for t in tables]
     each.writerow(["reel", "time", "rod", "result", "seconds", "looks_with_fish_inside", "game_text", "track_px",
                    "learned_accel_hold", "learned_accel_release", "time_of_day", "weather", "event", "version",
-                   "held_at_start", "row_offset", "known_bar_width", "horizon"])
+                   "held_at_start", "row_offset", "known_bar_width", "horizon", "learned_before"])
     looks.writerow(["reel", "look_start_s", "picture_taken_s", "picture_read_s", "fish", "bar_left", "bar_right",
                     "dim_bar_left", "dim_bar_right", "progress", "button_down", "wants_button_down", "planned_switch_s",
-                    "raw_left", "raw_right", "raw_score", "decided_s", "accel", "delay", "bar_speed", "fish_speed"])
-    shots, pics = [["reel", "picture_look", "file"]], []
+                    "raw_left", "raw_right", "raw_score", "fish_marks", "decided_s", "accel", "delay", "bar_speed", "fish_speed"])
+    shots, pics = [["reel", "picture_look", "file", "kind", "is_odd"]], []
     mouse.writerow(["reel", "sent_s", "done_s", "button_down"])
     for n, r in enumerate(reels, 1):
         each.writerow([n, r.get("time"), r["rod"], r.get("result"), r.get("seconds"), r.get("inside"), r.get("line"),
                        r.get("track")] + list(r.get("accel") or ["", ""]) + list(r.get("sky") or ["", "", ""])
-                      + [r.get(k) for k in ("version", "held_at_start", "row", "bar_known", "horizon")])
-        looks.writerows([n] + (list(v) + [None] * 20)[:20] for v in r["looks"])
-        for look, name in r.get("pictures") or []:
-            if re.match(r"\d{8}_\d{6}_\d+\.png$", str(name)) and os.path.exists(os.path.join(REEL_PICS, name)):
-                shots.append([n, look, name])
+                      + [r.get(k) for k in ("version", "held_at_start", "row", "bar_known", "horizon", "learned")])
+        looks.writerows([n] + (list(v) + [None] * 21)[:21] for v in r["looks"])
+        for look, name, odd in r.get("pictures") or []:
+            if re.match(r"(random|odd)_\d{8}_\d{6}_\d+\.png$", str(name)) and os.path.exists(os.path.join(REEL_PICS, name)):
+                shots.append([n, look, name, name.split("_")[0], odd])
                 pics.append(name)
         mouse.writerows([n] + list(v) for v in r["mouse"])
     with zipfile.ZipFile(out + ".new", "w", zipfile.ZIP_DEFLATED) as z:

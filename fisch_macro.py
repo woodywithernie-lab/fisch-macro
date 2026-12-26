@@ -256,7 +256,8 @@ class Reading(object):
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
         self.ink = None           # see ink_fill()
-        self.raw = None           # Duskwire: both edges as found, before the known width is used, and how clear
+        self.raw = None           # Duskwire: both edges as found, before the known width is used, how clear they
+                                  # were, and how many marks looked like the fish
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -669,8 +670,8 @@ def ink_strip(rgb, w, h, scale, left, track, y, known=None):
         and sum(1 for p in row[:k] if max(p) <= 48) >= 0.9 * k
     rd = Reading(left + (mark[0] + mark[1]) / 2.0 / scale if mark else None, bar,
                  k / float(max(1, len(row))))
-    if best[1]:
-        rd.raw = (left + best[1][0] / scale, left + best[1][1] / scale, best[0])
+    a, b = [left + v / scale for v in best[1]] if best[1] else (None, None)
+    rd.raw = (a, b, best[0], len(marks))
     return rd, looks, best[0]
 
 
@@ -1031,7 +1032,7 @@ TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds be
 REELS_LOG = os.path.join(HERE, "reels.jsonl")        # every look at Duskwire's and Requiem's reels; see keep_film()
 REELS_MOST = 25000000                               # bytes; then it starts a new file and keeps the last one
 REEL_PICS = os.path.join(HERE, "reel_pictures")     # a few of those looks as pictures, to check the reading by eye
-PICS_MOST = 400                                     # the oldest go first
+PICS_MOST = {"random": 1000, "odd": 300}            # of each kind, so the odd ones never push out the fair sample
 TAP_LOG = os.path.join(HERE, "tap_log.csv")         #   the fastest it tries in seconds; see learn_taps()
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
@@ -2039,7 +2040,7 @@ class Macro(object):
         self.trace = [] if c.get("_trace") else None
         self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") else (None, None)
         self.film_from, self.film_pics, self.film_held = start, [None] * 4, int(self.holding)
-        self.film_odd = 0
+        self.film_odd, self.film_learned = 0, self.learned
         frames = inside = tracked = 0
         progress_hist = []
         fish_v = bar_v = 0.0
@@ -2357,7 +2358,7 @@ class Macro(object):
             self.film_pics[0] = (n, shot)
         wide = self.bar_known
         odd = (rd.bar is None) != (rd.fish is None) or bool(
-            wide and rd.raw and abs(rd.raw[1] - rd.raw[0] - wide) > 0.06 * wide)
+            wide and rd.raw and rd.raw[0] is not None and abs(rd.raw[1] - rd.raw[0] - wide) > 0.06 * wide)
         if odd:
             self.film_odd += 1
             k = self.film_odd if self.film_odd <= 3 else 1 + int(random.random() * self.film_odd)
@@ -2365,18 +2366,23 @@ class Macro(object):
                 self.film_pics[k] = (n, shot)
 
     def save_strips(self, stamp):
-        """Write those pictures. Returns [[which look, file name], ...]"""
+        """Write those pictures. Returns [[which look, file name, is it an odd one], ...]"""
         out = []
         try:
             if not os.path.isdir(REEL_PICS):
                 os.mkdir(REEL_PICS)
-            for n, shot in {p[0]: p[1] for p in self.film_pics if p}.items():
-                name = "%s_%03d.png" % (stamp, n)
+            odd, done = {p[0] for p in self.film_pics[1:] if p}, set()
+            for i, (n, shot) in [(i, p) for i, p in enumerate(self.film_pics) if p]:
+                if n in done:                       # the random one was an odd one too
+                    continue
+                done.add(n)
+                name = "%s_%s_%03d.png" % ("odd" if i else "random", stamp, n)
                 mss.tools.to_png(shot.rgb, (shot.size.width, shot.size.height), output=os.path.join(REEL_PICS, name))
-                out.append([n, name])
-            there = sorted(f for f in os.listdir(REEL_PICS) if re.match(r"\d{8}_\d{6}_\d+\.png$", f))
-            for f in there[:-PICS_MOST]:
-                os.remove(os.path.join(REEL_PICS, f))
+                out.append([n, name, int(n in odd)])
+            for kind, most in PICS_MOST.items():    # the oldest of each kind go first
+                there = sorted(f for f in os.listdir(REEL_PICS) if re.match(kind + r"_\d{8}_\d{6}_\d+\.png$", f))
+                for f in there[:-most]:
+                    os.remove(os.path.join(REEL_PICS, f))
         except (OSError, ValueError):
             pass
         return out
@@ -2393,11 +2399,11 @@ class Macro(object):
             return None if v is None else round(v - t, 4)
         looks = [[sec(a), sec(b), sec(c), at(fish), at(bar and bar[0]), at(bar and bar[1]), at(dim and dim[0]),
                   at(dim and dim[1]), None if p is None else round(p, 4), held, want, sec(turn),
-                  at(raw and raw[0]), at(raw and raw[1]), raw and round(raw[2], 2)]
+                  at(raw and raw[0]), at(raw and raw[1]), raw and round(raw[2], 2), raw and raw[3]]
                  + ([sec(plan[0])] + [None if v is None else round(v, 3) for v in plan[1:]] if plan else [None] * 5)
                  for a, b, c, fish, bar, dim, p, held, want, turn, raw, plan in self.film]
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        reel = {"format": 2, "version": self.version(), "held_at_start": self.film_held, "row": self.ink_off,
+        reel = {"format": 2, "version": self.version(), "held_at_start": self.film_held, "learned": self.film_learned, "row": self.ink_off,
                 "bar_known": self.bar_known and round(self.bar_known / wide, 4), "horizon": self.cfg["horizon_seconds"],
                 "pictures": self.save_strips(stamp), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "rod": self.cfg.get("rod_name", ""), "result": result,
                 "seconds": round(stats["seconds"], 2), "inside": round(stats["inside"], 4), "line": line,
