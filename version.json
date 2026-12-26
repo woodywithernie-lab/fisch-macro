@@ -1,5 +1,5 @@
 {
- "version": 28,
+ "version": 29,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Fix: a bar that is plainly white is no longer taken for one that turns red (Evil Pitchfork)"
+ "notes": "Merlin: both boosts get filled even when his lines are hard to read"
 }

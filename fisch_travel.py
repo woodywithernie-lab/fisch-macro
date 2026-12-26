@@ -1088,17 +1088,22 @@ class Traveler(fm.Macro):
 
     def steady(self, pattern, wait=10, area=ANSWERS):
         """Where a line of a conversation is, once it has stopped moving. The answers appear
-        one by one and push each other along, so an early look gives the wrong place."""
-        end, was, since = time.time() + wait, None, 0
-        while time.time() < end and self.interrupted() != "stop":
+        one by one and push each other along, so an early look gives the wrong place.
+        Only the height has to agree: the reader takes the quotes and brackets around a line along
+        in one look and not in the next, which shifts its middle sideways. It also misses the line
+        now and then, so looks without it don't count against it."""
+        end, hits = time.time() + wait, []
+        while self.interrupted() != "stop":
             hit = pattern(self.read(area)) if callable(pattern) else self.find(pattern, area)
-            now = hit and hit[1:]
-            if not (now and was and all(abs(a - b) < 0.008 for a, b in zip(now, was))):
-                since, looks = time.time(), 0
-            looks += 1
-            if now and looks >= 3 and time.time() - since > 0.7:
-                return now
-            was = now
+            now = time.time()
+            if hit:
+                if hits and abs(hits[-1][2] - hit[2]) >= 0.012:
+                    hits = []                       # it moved
+                hits.append((now, hit[1], hit[2]))
+                if len(hits) >= 3 and now - hits[0][0] > 0.7:
+                    return hit[1:]
+            if now >= end + (5 if hits else 0):     # seen, but not often enough yet: a bit longer
+                return None
             time.sleep(0.2)
         return None
 
