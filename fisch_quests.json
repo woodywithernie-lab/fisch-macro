@@ -637,8 +637,10 @@
   "rod": "Plaguereaver",
   "quest": "A Great Disturbance",
   "enchant": [
+   "Swift Might",
    "Hunter"
   ],
+  "bait": "Obsidian",
   "sky": "",
   "find": "plaguereaver",
   "book": "disturbance",
