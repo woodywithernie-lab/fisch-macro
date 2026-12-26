@@ -1074,10 +1074,11 @@ class Night(ft.Traveler):
         for i, line in enumerate(lines):
             if "masteryquests" in plain(line):
                 got = count_in(" ".join(lines[i:i + 2]))
-                if got and got[1] >= 50 and got == self.mastery_seen and got != self.mastery:
-                    self.mastery = got
-                    note("   mastery quests: %d of %d" % got)
-                self.mastery_seen = got
+                have = got[0] if got and got[0] <= 98 else None     # the 98 itself is often misread: "(93/93)"
+                if have is not None and have == self.mastery_seen and have != self.mastery:
+                    self.mastery = have
+                    note("   mastery quests: %d done" % have)
+                self.mastery_seen = have
                 return
 
     def progress(self, q, track=False, stay=False):

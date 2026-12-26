@@ -668,6 +668,108 @@ def ink_strip(rgb, w, h, scale, left, track, y, known=None):
     return rd, looks, best[0]
 
 
+def glass_strip(rgb, w, h, scale, left, track, y, known=None):
+    """
+    Requiem: a see-through black bar with a thin teal outline, a thin teal box for the fish, and
+    a teal progress bar. Nothing in it is bright, so only the outline tells where the bar is.
+    left: where the strip starts; track: (left, right) of the track, all in screen points;
+    y: pixel row of the track's middle; known: how wide the bar was before.
+    Returns (Reading, does the rest look like this reel too).
+    """
+    tw = (track[1] - track[0]) * scale
+    x0, x1 = max(0, int((track[0] - left) * scale)), min(w, int((track[1] - left) * scale) + 1)
+
+    def green(p):                           # how far green sticks out: water scores low, the outline high
+        return 2 * p[1] - p[0] - p[2]
+
+    def teal(p):
+        return green(p) >= 60 and p[1] >= p[2]
+
+    def line(off):
+        return _row(rgb, w, min(max(0, int(round(y + off))), h - 1), x0, x1)
+
+    def outline(side):
+        """The top or bottom edge of the bar: greener than what is just outside it, even over
+        green water. Returns (how sure, (start, end))."""
+        best = (0.0, None)
+        away = int(round(5 * scale))
+        for k in range(int(0.024 * tw), int(0.038 * tw) + 2):
+            hits = [i for i, (p, q) in enumerate(zip(line(side * k), line(side * (k + away))))
+                    if p[1] >= p[2] and p[1] > p[0] and green(p) >= max(25, green(q) + 45)]
+            run = _largest_run(hits, 6 * scale)
+            if run and 0.2 * tw <= run[1] - run[0] <= 0.62 * tw:
+                full = sum(1 for i in hits if run[0] <= i <= run[1]) / float(run[1] - run[0] + 1)
+                score = full * (1.0 if not known else 1.0 - min(0.5, abs(run[1] - run[0] - known * scale) / (0.2 * tw)))
+                if full >= 0.6 and score > best[0]:
+                    best = (score, run)
+        return best
+
+    top, low = outline(-1), outline(1)
+    bar, near = None, 5 * scale
+    if top[1] and low[1] and abs(top[1][0] - low[1][0]) <= near and abs(top[1][1] - low[1][1]) <= near:
+        bar = (min(top[1][0], low[1][0]), max(top[1][1], low[1][1]))
+    else:                                   # one of its edges can get lost in the scenery
+        bar = max(top, low, key=lambda e: e[0])[1]
+        if bar and known and abs(bar[1] - bar[0] - known * scale) > near:
+            bar = None
+    rows = [line(k * tw) for k in (-0.0124, 0, 0.0124)]
+    looks = False                           # is the progress bar there as well?
+    for off in (0.0706, 0.0746, 0.0786):
+        under = line(off * tw)[int(0.24 * (x1 - x0)):int(0.76 * (x1 - x0))]
+        looks = looks or sum(1 for p in under if max(p) <= 70 or teal(p)) >= 0.7 * len(under)
+    if bar:
+        inner = [max(p) for r in rows for p in r[bar[0] + int(4 * scale):bar[1] - int(4 * scale)] if not teal(p)]
+        inner.sort()
+        if not inner or inner[len(inner) // 2] > 95:
+            bar, looks = None, False
+
+    # the fish: two thin teal lines about 7 points apart, on at least two of the three rows
+    side, last = int(round(10 * scale)), len(rows[0]) - 1
+
+    def thin(r, x):                         # greener than what is a little to the left or right
+        p, a, b = r[x], r[max(0, x - side)], r[min(last, x + side)]
+        return p[1] >= p[2] and p[1] > p[0] and green(p) >= max(25, green(a) + 30, green(b) + 30)
+
+    hits = [sum(1 for r in rows if thin(r, x)) >= 2 for x in range(len(rows[0]))]
+    if bar:
+        for edge in bar:
+            for x in range(max(0, int(edge - 3 * scale)), min(len(hits), int(edge + 3 * scale) + 1)):
+                hits[x] = False
+    marks = []
+    for x, on in enumerate(hits):
+        if on:
+            if marks and x - marks[-1][1] <= 7 * scale:
+                marks[-1][1] = x
+            else:
+                marks.append([x, x])
+    marks = [m for m in marks if m[1] - m[0] <= 13 * scale]
+    fish = None
+    if len(marks) == 1:
+        a, b = marks[0]
+        fish = (a + b) / 2.0
+        if bar and b - a < 4 * scale:       # the other line hides behind an edge of the bar
+            for edge in bar:
+                if abs(fish - edge) <= 10 * scale:
+                    fish += (3 if edge > fish else -3) * scale
+
+    # the progress bar fills with teal from the left
+    mid, half = (x0 + x1) / 2.0, 0.27 * tw
+    full = 0.0
+    for off in (0.070, 0.074, 0.078):
+        row = _row(rgb, w, min(h - 1, int(round(y + off * tw))), max(0, int(mid - half)), min(w, int(mid + half)))
+        k = miss = 0
+        for i, p in enumerate(row):
+            if teal(p):
+                k, miss = i + 1, 0
+            else:
+                miss += 1
+                if miss > 3 * scale:
+                    break
+        full = max(full, k / float(max(1, len(row))))
+    at = lambda v: left + (x0 + v) / scale
+    return Reading(None if fish is None else at(fish), (at(bar[0]), at(bar[1])) if bar else None, full), looks
+
+
 def locate_reel(rgb, w, h, scale, bright=236):
     """
     Find the reel in a capture of the Roblox window (only works while a reel is showing).
@@ -905,17 +1007,22 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
 
 # How a rod's reel works. Nearly all rods need nothing here: the macro works out their look by itself.
 REELS = [("", "Works it out by itself"), ("normal", "Like most rods"), ("flips", "Turns against you partway"),
-         ("pink", "Pink and glittering"), ("ink", "Black, fills up with ink")]
-KNOWN_RODS = {                                      # "pink": see pink_strip(), "ink": see ink_strip()
+         ("pink", "Pink and glittering"), ("ink", "Black, fills up with ink"),
+         ("glass", "Dark glass, timed taps")]
+KNOWN_RODS = {                                      # "pink": see pink_strip(), and so on
     "Dreambreaker": {"reel": "flips", "notes": "Partway through, its bar does the opposite of what you press."},
     "Fabulous Rod": {"reel": "pink", "notes": "A pink bar with glitter on it."},
     "Duskwire": {"reel": "ink", "notes": "A black reel with a white line for the fish."},
     "Ruinous Oath": {"notes": "The bar turns red and shrinks the longer you hold the fish. The macro follows it."},
     "Tryhard Rod": {"notes": "A small red bar that can only be read at night. Many fish get away."},
     "Onirifalx": {"notes": "Its reel ends early, so the macro reads the catch from the game's own message."},
-    "Requiem": {"notes": "Hard to control, and the macro has no special handling for it yet."},
+    "Requiem": {"reel": "glass", "notes": "Every press and release on the fish adds 5%, but quick ones snap the reel. "
+                                          "The macro finds out how fast it can go."},
 }
 RODS_PATH = os.path.join(HERE, "rods.json")         # what you set yourself: {"rod": {"reel": ..., "bait": ...}}
+TAP_GAP, TAP_LEAST = 400, 0.30                      # Requiem: first interval between press and release in ms, and
+TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds being away from the fish
+TAP_LOG = os.path.join(HERE, "tap_log.csv")         #   the fastest it tries in seconds; see learn_taps()
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
 
@@ -927,7 +1034,7 @@ def rod_profile(rod, mine=None):
                 mine = json.load(f)
         except (OSError, ValueError):
             mine = {}
-    out = {"reel": "", "enchant": [], "bait": "", "sky": "", "notes": ""}
+    out = {"reel": "", "enchant": [], "bait": "", "sky": "", "notes": "", "gap": 0}
     own = mine.get(rod) if isinstance(mine, dict) else None
     for part in (KNOWN_RODS.get(rod), own):
         if isinstance(part, dict):
@@ -952,7 +1059,8 @@ class AdaptiveController(object):
     BOUNCE = 0.6
     DT = 0.02
 
-    def __init__(self, left, right, horizon=0.6, flips=False):
+    def __init__(self, left, right, horizon=0.6, flips=False, gap=0.0):
+        self.gap = gap                    # Requiem: never press or release sooner than this after the last time
         self.left, self.right = float(left), float(right)
         self.flips = flips                # Dreambreaker: partway through, holding pushes it left
         self.push, self.stuck = None, None
@@ -1110,6 +1218,14 @@ class AdaptiveController(object):
         if self.first is None:
             self.first = x
         if not self.moving:               # the bar stands still for the first second or two
+            if self.gap and abs(x - self.first) < 0.012:
+                self.hist = [(t, x, f)]
+                due = self.cmds[-1][0] + self.gap
+                if now >= due and (abs(f - x) <= 0.03 or self.action != (f > x)):
+                    self.action = not self.action
+                    self.cmds.append((now, self.action))
+                    del self.cmds[:-40]
+                return self.action
             if abs(x - self.first) < 0.012:
                 # Alternate, so that it doesn't shoot off to one side when it's let go.
                 self.hist = [(t, x, f)]
@@ -1161,6 +1277,8 @@ class AdaptiveController(object):
             var = sum((p[0] - mt) ** 2 for p in pts)
             fv = sum((p[0] - mt) * (p[2] - mf) for p in pts) / var if var > 0 else 0.0
         lead = now + dly - t
+        if self.gap:
+            return self._taps(now, x0, v0, acc, f, fv, lead)
 
         # try "this now, then the other from time s on" for several s, both ways round
         lo, hi = self.half, 1.0 - self.half
@@ -1191,6 +1309,64 @@ class AdaptiveController(object):
         if self.cmds[-1][1] != self.action:
             self.cmds.append((now, self.action))
             del self.cmds[:-40]
+        return self.action
+
+
+    def _taps(self, now, x, v, acc, f, fv, lead):
+        """Requiem: every press and every release while the fish is on the bar adds 5%, and any
+        that comes too soon snaps the reel. So plan the next three switches at least a gap
+        apart: as many as fit, as long as the bar stays on the fish."""
+        dt, gap = 0.025, self.gap
+        lo, hi, half = self.half, 1.0 - self.half, self.half
+        steps = 44
+        wait = max(0.0, self.cmds[-1][0] + gap - now)
+        fish = [min(1.0, max(0.0, f + fv * min(lead + k * dt, 0.3))) for k in range(steps)]
+        worth = [0.2 * (1.0 - 0.6 * k / steps) for k in range(steps)]     # sooner is better, or it puts taps off for ever
+        near = [min(hi, max(lo, p)) for p in fish]      # as close as the bar can get to it
+        best = None
+
+        def run(x, v, push, k, until):
+            cost = 0.0
+            while k < min(until, steps):
+                v += push * dt
+                x += v * dt
+                if x < lo:
+                    x, v = lo, -self.BOUNCE * v
+                elif x > hi:
+                    x, v = hi, -self.BOUNCE * v
+                over = abs(x - near[k]) - 0.55 * half
+                if over > 0:
+                    cost += TAP_NEAR * over * over
+                if abs(x - fish[k]) > 0.93 * half:      # off the fish: progress runs back
+                    cost += TAP_OFF
+                k += 1
+            return x, v, k, cost
+
+        push = acc if self.action else -acc
+        g = int(math.ceil(gap / dt - 1e-6))
+        for w1 in (0.0, 0.05, 0.1, 0.175, 0.25, 0.35, 0.5, 0.8):
+            k1 = int(round((wait + w1) / dt))
+            xa, va, ka, ca = run(x, v, push, 0, k1)
+            if ka < steps:
+                ca -= worth[ka] if abs(xa - fish[ka]) < 0.9 * half else 0.0
+            for w2 in (0, 2, 5, 9, 16):
+                xb, vb, kb, cb = run(xa, va, -push, ka, k1 + g + w2)
+                if kb < steps:
+                    cb -= worth[kb] if abs(xb - fish[kb]) < 0.9 * half else 0.0
+                for w3 in (0, 3, 8):
+                    xc, vc, kc, cc = run(xb, vb, push, kb, k1 + 2 * g + w2 + w3)
+                    if kc < steps:
+                        cc -= worth[kc] if abs(xc - fish[kc]) < 0.9 * half else 0.0
+                    xd, vd, _, cd = run(xc, vc, -push, kc, steps)
+                    cost = ca + cb + cc + cd + 0.3 * vd * vd + (xd - near[-1]) ** 2
+                    if best is None or cost < best[0]:
+                        best = (cost, wait + w1)
+        if best[1] <= 0.0:
+            self.action = not self.action
+            self.cmds.append((now, self.action))
+            del self.cmds[:-40]
+        else:
+            self.turn = now + best[1]
         return self.action
 
 
@@ -1426,6 +1602,7 @@ class Macro(object):
         self.wait = float(cfg["after_catch_wait_seconds"])
         self.after_catch = False     # is this the first cast after a catch
         self.reeling, self.bar_known, self.ink_off = False, None, None      # see read_ink()
+        self.tap_run = 0                            # see learn_taps()
 
     # --- input
     def come_back(self):
@@ -1605,14 +1782,88 @@ class Macro(object):
             self.geom = (left, right, y)
         return rd
 
+    def read_glass(self):
+        """The reel of Requiem: see glass_strip()."""
+        if self.geom:
+            left, right, y = self.geom
+        else:                                       # no other rod has shown yet where the reel is
+            x, top, w, h = self.win
+            left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
+        tw = right - left
+        x0, y0 = left - 0.02 * tw, y - 0.045 * tw
+        shot, scale = self.scr.grab(x0, y0, 1.04 * tw, 0.14 * tw)
+        rd, looks = glass_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0), (left, right),
+                                int(round((y - round(y0)) * scale)), self.bar_known if self.reeling else None)
+        if not self.reeling:
+            if not looks:                           # scenery, not a reel
+                rd.bar = None
+            elif rd.fish is not None and not self.geom:
+                self.geom = (left, right, y)
+        return rd
+
+    def tap_limits(self):
+        """Requiem: (seconds between press and release now, the least it may go down to)."""
+        c = self.cfg
+        start = (rod_profile(c.get("rod_name", ""))["gap"] or TAP_GAP) / 1000.0
+        if c.get("tap_start") != start:             # new, or you chose another interval: begin there
+            c["tap_start"], c["tap_gap"], c["tap_floor"] = start, start, min(start, TAP_LEAST)
+        return c["tap_gap"], c["tap_floor"]
+
+    def learn_taps(self, result, stats):
+        """Requiem: tap a little faster while everything is caught, 50 ms slower after a snap and
+        never that fast again. Writes down how each reel went."""
+        c = self.cfg
+        gap, floor = self.tap_limits()
+        taps, seconds = stats["taps"], stats["seconds"]
+        gaps = [q[0] - p[0] for p, q in zip(taps, taps[1:])]
+        gains = sorted(q[2] for q in taps if q[1] and q[2] is not None)
+        snapped = result != "caught" and stats["snapped"]
+        c["tap_last"] = last = (c.get("tap_last") or [])[-49:] + [1 if result == "caught" else 0]
+        each = gains[len(gains) // 2] if gains else 0.0
+        on = sum(1 for q in taps if q[1])
+        print("   %s after %.1f s: %d taps, %d on the fish (about +%.0f%% each), %s apart; %d of the last %d caught%s"
+              % (result, seconds, len(taps), on, 100 * each,
+                 "%.2f to %.2f s" % (min(gaps), max(gaps)) if gaps else "none", sum(last), len(last),
+                 "; the reel snapped" if snapped else ""), flush=True)
+        try:
+            new = not os.path.exists(TAP_LOG)
+            with open(TAP_LOG, "a", newline="") as f:
+                wr = csv.writer(f)
+                if new:
+                    wr.writerow(["time", "rod", "result", "seconds", "taps", "taps_on_fish", "gain_per_tap_pct",
+                                 "shortest_interval_ms", "average_interval_ms", "interval_limit_ms", "snapped",
+                                 "caught_of_last_50_pct"])
+                wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), c.get("rod_name", ""), result, "%.1f" % seconds,
+                             len(taps), on, "%.1f" % (100 * each), "%.0f" % (1000 * min(gaps)) if gaps else "",
+                             "%.0f" % (1000 * sum(gaps) / len(gaps)) if gaps else "", "%.0f" % (1000 * gap),
+                             int(snapped), "%.0f" % (100.0 * sum(last) / len(last))])
+        except OSError:
+            pass
+        if result == "caught":
+            self.tap_run += 1
+            if self.tap_run % 5 == 0:
+                gap = max(floor, gap - 0.02)
+        else:
+            self.tap_run = 0
+            if snapped:
+                gap = min(0.9, gap + 0.05)
+                floor = gap
+        gap, floor = round(gap, 3), round(floor, 3)
+        if gap != c["tap_gap"]:
+            print("   from now on at least %.0f ms between press and release" % (1000 * gap), flush=True)
+        c["tap_gap"], c["tap_floor"] = gap, floor
+        save_config(c)
+
     def reel_kind(self):
-        """"flips", "pink", "ink" or "": see REELS."""
+        """"flips", "pink", "ink", "glass" or "": see REELS."""
         kind = self.cfg.get("_reel")
         return KNOWN_RODS.get(self.cfg.get("rod_name"), {}).get("reel", "") if kind is None else kind
 
     def read_reel(self):
         if self.reel_kind() == "ink":
             return self.read_ink()
+        if self.reel_kind() == "glass":
+            return self.read_glass()
         left, right, y = self.geom
         tw = right - left
         ro = max(2.0, ROW_OFF * tw)
@@ -1712,7 +1963,7 @@ class Macro(object):
             if r:
                 return r
             now = time.time()
-            if self.geom is None and self.reel_kind() != "ink":
+            if self.geom is None and self.reel_kind() not in ("ink", "glass"):
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
@@ -1756,7 +2007,10 @@ class Macro(object):
         c = self.cfg
         self.reeling, self.ink_off = True, None
         left, right = self.geom[0], self.geom[1]
-        ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips")
+        taps = self.reel_kind() == "glass"
+        ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips",
+                                 self.tap_limits()[0] if taps else 0.0)
+        edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned)
         start = last_seen = time.time()
@@ -1765,8 +2019,11 @@ class Macro(object):
         progress_hist = []
         fish_v = bar_v = 0.0
         prev = last_fish = odd = None
+        seen_fish = None
         bar_w = None                      # width of the bar while it was bright
         self.bar_known, widths = None, []
+        on_fish = False
+        slip, unseen = None, [0, 0]       # Duskwire: how the perfect was lost; looks without fish, without bar
         votes = 0                         # 3 or more: this progress bar fills up with black
         while True:
             r = self.interrupted()
@@ -1779,6 +2036,9 @@ class Macro(object):
             done = self.end_turn()
             if done:
                 ctl.turned(done)
+                if taps:
+                    edges.append([done, on_fish, None])
+                    was_held = self.holding
             now = time.time()
             frames += 1
             if rd.bar is not None:
@@ -1788,7 +2048,9 @@ class Macro(object):
                     self.bar_known = sorted(widths)[len(widths) // 2] if len(widths) > 2 else None
             elif rd.dim is not None and bar_w and abs(rd.dim[1] - rd.dim[0] - bar_w) <= 0.15 * bar_w:
                 rd.bar = rd.dim           # same bar, just dimmed: the fish is outside it
+            unseen[0] += rd.fish is None and rd.bar is not None
             if rd.bar is None:
+                unseen[1] += 1
                 gone = now - last_seen
                 full = bool(progress_hist) and progress_hist[-1][1] >= 0.97   # plainly a catch
                 if gone > (0.35 if full else c["reel_lost_seconds"]):
@@ -1804,11 +2066,15 @@ class Macro(object):
                         self.learned = ctl.accel
                     recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
                     final = max(recent) if recent else 0.0
+                    if taps:                        # each tap adds 5%, so the last look can be short of full
+                        final = 1.0 if final >= 0.9 else min(final, 0.45)   # not sure: says_caught() tells
                     return ("caught" if final >= c["catch_progress"] else "lost"), {
                         "seconds": last_seen - start,
                         "fps": frames / max(0.01, now - start),
                         "inside": inside / max(1, tracked),
-                        "progress": final,
+                        "progress": final, "snapped": bool(recent) and 0.08 < max(recent) and bool(edges)
+                        and last_seen - edges[-1][0] < 0.6, "taps": edges,
+                        "slip": slip, "unseen": unseen,
                         "a_hold": ctl.a_hold / ctl.span, "a_rel": ctl.a_rel / ctl.span}
                 continue
             last_seen = now
@@ -1826,6 +2092,11 @@ class Macro(object):
                 progress_hist.append((now, rd.progress))
                 if len(progress_hist) > 60:
                     del progress_hist[:20]
+            if taps and rd.progress is not None:
+                for e in edges[-3:]:                # what the taps before gave
+                    if e[2] is None and now - e[0] >= 0.15:
+                        before = [p for tt, p in progress_hist if tt <= e[0] + 0.03]
+                        e[2] = rd.progress - before[-1] if before else 0.0
             if rd.fish is None:
                 if last_fish is None:
                     continue
@@ -1837,8 +2108,12 @@ class Macro(object):
                 odd = None
             last_fish = rd.fish
             tracked += 1
-            if rd.bar[0] <= rd.fish <= rd.bar[1]:
+            on_fish = rd.bar[0] <= rd.fish <= rd.bar[1]
+            if on_fish:
                 inside += 1
+            elif slip is None:
+                slip = (now - start, (rd.fish - (rd.bar[0] + rd.bar[1]) / 2.0) / ctl.span, seen_fish, rd.fish / ctl.span)
+            seen_fish = rd.fish / ctl.span
             if c["controller"] == "simple":
                 center = (rd.bar[0] + rd.bar[1]) / 2.0
                 if prev is not None and now - prev[0] > 0:
@@ -1851,6 +2126,9 @@ class Macro(object):
             else:
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time())
             self.hold(want)
+            if taps and self.holding != was_held:
+                edges.append([time.time(), on_fish, None])
+                was_held = self.holding
             if ctl.turn is not None and self.holding == want:
                 self.plan_turn(ctl.turn)
 
@@ -2005,6 +2283,14 @@ class Macro(object):
                 self.caught += 1
             else:
                 self.lost += 1
+            if self.reel_kind() == "glass":
+                self.learn_taps(r, stats)
+            if self.reel_kind() == "ink":           # why it wasn't perfect, to make it better
+                s = stats["slip"]
+                print("   %s; %.0f looks a second, fish unseen %d times, bar %d" % (
+                    "never let go" if s is None else "slipped off after %.1f s: fish %.2f from the middle, moved %.2f since "
+                    "the look before" % (s[0], s[1], s[3] - s[2] if s[2] is not None else 0),
+                    stats["fps"], stats["unseen"][0], stats["unseen"][1]), flush=True)
             self.log_catch(r, stats)
             if self.trace:
                 with open(c["_trace"], "a") as f:

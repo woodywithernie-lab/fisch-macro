@@ -147,7 +147,7 @@ class Status(object):
         self.ready = False                          # it listens to Pause from here on
         self.rejoin = False                         # it asks for the game to be opened anew
         self.tally = ""                             # without a quest: fish, time and C$ so far
-        self.mastery = None                         # (finished, of how many), as the game counts them
+        self.mastery = None                         # finished mastery quests, as the game counts them
 
     def line(self, text):
         s = re.sub(r"^(\d{4}-\d\d-\d\d )?(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip())
@@ -195,7 +195,7 @@ class Status(object):
         elif s.startswith("the hotbar is ready"):
             self.doing = "Going to the water"
         elif s.startswith("mastery quests: "):
-            self.mastery = tuple(int(v) for v in re.findall(r"\d+", s)[:2])
+            self.mastery = int(re.findall(r"\d+", s)[0])
         elif s.startswith("tally: "):
             self.tally = s[7:]
         elif s.startswith(("sold: ", "not sold: ")):
@@ -288,7 +288,7 @@ def keep_day(record, status, path=DAYS, now=None):
         page["counts"][what] = [old[0] if old else status.have, max(status.have, old[1] if old else 0), status.need]
     if mastery:
         old = page.get("mastery")
-        page["mastery"] = [old[0] if old else mastery[0], mastery[0], mastery[1]]
+        page["mastery"] = [old[0] if old else mastery, mastery]
     write_json(path, {k: days[k] for k in sorted(days)[-60:]})
     told["said"] = said[-50:] + new["problems"]
     told.update({"quests": len(d["quests"]), "enchants": len(d["enchants"]), "earned": d.get("earned", 0), what: count,
@@ -307,8 +307,8 @@ def days_text(diary, fish, most=7, now=None):
         out.append("   Fish: %s caught, %s lost%s" % (format(got, ","), format(lost, ","),
                                                       ", %d%% perfect" % round(100.0 * whole / got) if got else ""))
         if p.get("mastery"):
-            a, b, need = p["mastery"]
-            out.append("   Mastery quests: %d of %d%s" % (b, need, " (%d new)" % (b - a) if b > a else ""))
+            a, b = p["mastery"][:2]
+            out.append("   Mastery quests: %d of 98%s" % (b, " (%d new)" % (b - a) if b > a else ""))
         out += ["   Finished: " + q for q in p.get("quests", [])]
         out += ["   %s: %s to %s of %s" % ((q,) + tuple(format(v, ",") for v in c)) for q, c in p.get("counts", {}).items()
                 if q not in p.get("quests", []) and c[1] > c[0]]
@@ -877,14 +877,14 @@ class App(F.NSObject):
     def build_window(self):
         style = A.NSWindowStyleMaskTitled | A.NSWindowStyleMaskClosable | A.NSWindowStyleMaskMiniaturizable
         n = self.window = A.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            A.NSMakeRect(0, 0, 760, 470), style, A.NSBackingStoreBuffered, False)
+            A.NSMakeRect(0, 0, 806, 470), style, A.NSBackingStoreBuffered, False)
         n.setTitle_("Fisch Macro: quests and settings")
         n.setAppearance_(A.NSAppearance.appearanceNamed_(A.NSAppearanceNameDarkAqua))
         n.setReleasedWhenClosed_(False)
         n.setDelegate_(self)
         n.setBackgroundColor_(NIGHT)
         n.setTitlebarAppearsTransparent_(True)
-        tabs = self.tabs = A.NSTabView.alloc().initWithFrame_(A.NSMakeRect(8, 6, 744, 458))
+        tabs = self.tabs = A.NSTabView.alloc().initWithFrame_(A.NSMakeRect(8, 6, 790, 458))
         n.contentView().addSubview_(tabs)
         tabs.setDelegate_(self)
         for name, view in (("Quests", self.quest_tab()), ("Line-up", self.lineup_tab()), ("Setups", self.setup_tab()),
@@ -1360,10 +1360,12 @@ class App(F.NSObject):
         self.k_enchant = field("", 66, 138, 210, "Enchants you want on it", "like: Lucky, Hasty")
         self.k_bait = combo(baits, 340, 137, 170, "Bait", "as it is")
         self.k_sky = popup([t for _, t in SKIES], 580, 137, 136, "Weather to keep")
+        self.k_gap = field("", 580, 103, 50, "Shortest time between press and release", "400")
         self.k_note = label("", 14, 60, 700, 32, 12, tint=soft, wrap=True)
         for x in (box, label("Rod", 14, 174, 50, 18, 12.5), self.k_rod, label("Reel", 294, 174, 44, 18, 12.5), self.k_reel,
                   label("Enchant", 14, 142, 52, 18, 12.5), self.k_enchant, label("Bait", 294, 142, 44, 18, 12.5), self.k_bait,
                   label("Weather", 520, 142, 58, 18, 12.5), self.k_sky,
+                  label("Timed taps (Requiem): at least", 384, 107, 194, 18, 12.5), self.k_gap, label("ms apart", 636, 107, 70, 18, 12.5),
                   button("Save rod", 10, 102, 110, 26, self, "rodSave:"),
                   button("Back to normal", 120, 102, 140, 26, self, "rodReset:"), self.k_note,
                   label("Most rods need nothing here. Money and Fish use the enchant, bait and weather unless the setup says "
@@ -1401,6 +1403,7 @@ class App(F.NSObject):
             self.k_reel.selectItemAtIndex_([k for k, _ in fm.REELS].index(p["reel"]))
             self.k_enchant.setStringValue_(", ".join(p["enchant"]))
             self.k_bait.setStringValue_(p["bait"])
+            self.k_gap.setStringValue_(str(p["gap"] or fm.TAP_GAP) if p["reel"] == "glass" else "")
             self.k_sky.selectItemAtIndex_([k for k, _ in SKIES].index(p["sky"]) if p["sky"] in dict(SKIES) else 0)
             self.k_note.setStringValue_(" ".join(x for x in (
                 p["notes"], "It got %d of its last %d fish." % (got, of) if of else "No fish with it yet.") if x))
@@ -1414,9 +1417,14 @@ class App(F.NSObject):
         odd = [w for w in wanted if not re.fullmatch(r"[A-Za-z' ]{3,24}", w)]
         if odd:
             return self.k_note.setStringValue_("That is no enchant: %s" % ", ".join(odd))
+        gap = str(self.k_gap.stringValue()).strip()
+        if gap and not (gap.isdigit() and 200 <= int(gap) <= 900):
+            return self.k_note.setStringValue_("The time between taps has to be from 200 to 900 ms.")
         mine = read_json(RODS, {})
         new = {"reel": fm.REELS[self.k_reel.indexOfSelectedItem()][0], "enchant": wanted,
                "bait": str(self.k_bait.stringValue()).strip(), "sky": SKIES[self.k_sky.indexOfSelectedItem()][0]}
+        if gap and int(gap) != fm.TAP_GAP:
+            new["gap"] = int(gap)
         if new["reel"] == fm.KNOWN_RODS.get(same, {}).get("reel"):
             new["reel"] = ""                        # that is what it does anyway
         mine[same] = {k: v for k, v in new.items() if v}
@@ -1935,8 +1943,8 @@ class App(F.NSObject):
     def new_day(self, text):
         """After a line from the runner: the diary, the game's count, and what you should hear about."""
         got = self.status.mastery
-        if got and list(got) != self.cfg.get("mastery"):
-            self.cfg["mastery"] = list(got)
+        if got and got != self.cfg.get("mastery_done"):
+            self.cfg["mastery_done"] = got
             self.save()
             self.show_total()
         try:
@@ -1952,7 +1960,8 @@ class App(F.NSObject):
     def show_total(self):
         """How many mastery quests are finished: the game's own count once it has been read, else our list."""
         counted = [q for q in self.finished if q[0] not in LIMITED]
-        total, goal = self.cfg.get("mastery") or (self.cfg["mastery_before"] + len(counted), self.cfg["mastery_goal"])
+        total = self.cfg.get("mastery_done") or self.cfg["mastery_before"] + len(counted)
+        goal = self.cfg["mastery_goal"]
         set_text(self.p_total, "Mastery quests: %d of %d" % (total, goal))
         self.p_total_bar.setDoubleValue_(min(1.0, total / float(goal)))
 
