@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 
 import objc
@@ -97,6 +98,7 @@ for _tab, _from, _names in (
         ("Others", ["drive:castaway cliffs"], ("Above The Clouds",))):
     for _name in _names:
         WHISTLE[_name] = (_tab, re.split("['\u2019]", _name)[0], _from)
+FASTEST = 75                                        # studs per second: faster than this is a boat or a teleport
 WALKABLE = 260                                      # studs from the deck that it simply walks
 
 
@@ -128,9 +130,97 @@ def nearest_place(x, z, within=700):
     return name if far <= within else None
 
 
+def walking_pace(seen):
+    """Studs per second between two looks while you walked."""
+    pace = [math.hypot(b[1] - a[1], b[3] - a[3]) / max(0.05, b[0] - a[0]) for a, b in zip(seen, seen[1:])]
+    pace = sorted(v for v in pace if 20 < v < FASTEST) or [32.0]
+    return pace[len(pace) // 2]
+
+
+def last_walk(seen):
+    """The part of a recording [(seconds, x, y, z), ...] after the last boat ride or teleport: only that
+    has to be walked again. Its last look has to be right. Of the others it keeps as many as somebody
+    on foot could have passed one after the other, so a misread one falls out, wherever it is."""
+    pace = walking_pace(seen)
+    most = min(FASTEST, max(40.0, 1.3 * pace))
+    best, came = [1] * len(seen), [None] * len(seen)
+    for i, p in enumerate(seen):
+        for j in range(max(0, i - 12), i):
+            q, dt = seen[j], p[0] - seen[j][0]
+            if best[j] + 1 > best[i] and math.hypot(p[1] - q[1], p[3] - q[3]) <= most * dt + 3 \
+                    and abs(p[2] - q[2]) <= 120 * dt + 8:
+                best[i], came[i] = best[j] + 1, j
+    walk, i = [], len(seen) - 1
+    while i is not None:
+        walk.append(seen[i])
+        i = came[i]
+    walk.reverse()
+    i = 1
+    while i < len(walk) - 1:                        # and one look off to the side, just slow enough to pass
+        a, p, b = walk[i - 1:i + 2]
+        to, on, past = math.dist(p[1:], a[1:]), math.dist(b[1:], p[1:]), math.dist(a[1:], b[1:])
+        quick = max(to / max(0.05, p[0] - a[0]), on / max(0.05, b[0] - p[0])) > 1.15 * pace
+        if past < 3 and min(to, on) > 8 or to + on - past > 10 and quick:
+            del walk[i]
+            i = max(1, i - 1)
+        else:
+            i += 1
+    return walk
+
+
+def thin(seen, leaps=(), slack=2.0):
+    """Only the points that matter of a recorded walk: [[x, y, z, 1 if you jumped there], ...].
+    `leaps`: when you pressed the space bar. A character is in the air for half a second then."""
+    pts, hops, i = [seen[0]], set(), 1
+    leaps = sorted(t for t in leaps if seen[0][0] <= t)
+    speed = walking_pace(seen)
+    while i < len(seen):
+        p, was = seen[i], seen[i - 1]
+        jumped = next((t for t in leaps if was[0] < t <= p[0]), None)
+        if jumped is not None:                      # it left the ground between two looks
+            flew, went = speed * (p[0] - jumped), math.hypot(p[1] - was[1], p[3] - was[3])
+            share = 1 - min(1.0, flew / went) if went else 0.0     # you may have stood still before it
+            pts.append((jumped, was[1] + (p[1] - was[1]) * share, was[2], was[3] + (p[3] - was[3]) * share))
+            hops.add(len(pts) - 1)
+            while i < len(seen) - 1 and seen[i][0] < jumped + 0.55:
+                i += 1                              # leave out the air
+            leaps = [t for t in leaps if t > seen[i][0]]
+            pts.append(seen[i])
+        elif math.dist(p[1:], pts[-1][1:]) > 1.5 or i == len(seen) - 1:
+            pts.append(p)
+        i += 1
+    fixed = sorted({0, len(pts) - 1} | hops | {h + 1 for h in hops if h + 1 < len(pts)})
+    keep, todo = set(fixed), list(zip(fixed, fixed[1:]))
+    while todo:                                     # Douglas-Peucker: drop what lies on a straight line
+        a, b = todo.pop()
+        far, k = max(((off_line(pts[j][1:], pts[a][1:], pts[b][1:])[0], j) for j in range(a + 1, b)), default=(0, 0))
+        if far > slack:
+            keep.add(k)
+            todo += [(a, k), (k, b)]
+    return [[round(v, 1) for v in pts[j][1:]] + [1 if j in hops else 0] for j in sorted(keep)]
+
+
+def off_line(p, a, b):
+    """(how far p is from the stretch a-b, how far along it, 0 to 1). For points of any size."""
+    d = [v - u for u, v in zip(a, b)]
+    size = sum(v * v for v in d)
+    t = 0.0 if not size else min(1.0, max(0.0, sum((q - u) * v for q, u, v in zip(p, a, d)) / size))
+    return math.dist(p, [u + t * v for u, v in zip(a, d)]), t
+
+
+def trail_length(trail):
+    return sum(math.dist(a[:3], b[:3]) for a, b in zip(trail, trail[1:]))
+
+
 def way_to(spot):
-    """The steps to a saved spot, as Night.go() takes them. After them it walks the rest."""
+    """The steps to a saved spot, as Night.go() takes them. After them it walks the rest. With a
+    recorded walk they lead to where that begins."""
     way = spot.get("way") or ""
+    if spot.get("trail"):
+        x, y, z = spot["trail"][0][:3]
+        if not way and math.dist((x, y, z), MERLIN) < 45:
+            return ["mirror"]
+        spot = {"x": x, "y": y, "z": z}
     if way in WHISTLE:
         tab, name, before = WHISTLE[way]
         return (["deck"] if before else []) + before + ["whistle:%s:%s" % (tab, name)]
@@ -590,6 +680,7 @@ class Traveler(fm.Macro):
     dots_at = None                                  # where in the picture
     heights = (110, 235)                            # readings outside these heights are misread
     sea = SWIM_BELOW                                # below this it is swimming
+    slip = None                                     # the point where the last recorded walk went wrong
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
         self.down = set()
@@ -1076,6 +1167,123 @@ class Traveler(fm.Macro):
                 time.sleep(0.35)
         self.walked, self.here = True, last
         return trail
+
+    def trace(self, done, limit=1800):
+        """Write down where you go while you play, until done(). It presses no keys.
+        Returns [(seconds, x, y, z), ...] and when you jumped: [seconds, ...]"""
+        out, leaps, last, at, odd = [], [], None, 0.0, None
+        began = told = time.time()
+        over = threading.Event()
+
+        def ears():                                 # only the space bar: the GPS is too slow to see a jump
+            while not over.wait(0.02):
+                now = time.time() - began
+                if Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateHIDSystemState, KEY["space"]) \
+                        and (not leaps or now - leaps[-1] > 0.55):
+                    leaps.append(round(now, 2))
+        threading.Thread(target=ears, daemon=True).start()
+        while not done() and self.interrupted() != "stop" and time.time() - began < limit:
+            if self.interrupted():                  # another app is in front: the GPS isn't on screen
+                time.sleep(0.2)
+                continue
+            now = time.time()
+            if last and now - at < 2.5:
+                room = 40 * (now - at) + 12
+                box = (last[0] - room, last[0] + room, last[2] - room, last[2] + room)
+                pos = self.near_gps(last, last[1] - 60, last[1] + 60, box if self.soft else None)
+            else:                                   # lost for a while: a boat, a teleport, or no GPS in hand
+                pos, was = self.soft_gps(None, -3000, 4000) if self.soft else self.gps(), odd
+                odd = pos or odd
+                if pos and not (was and math.dist(pos[:3], was[:3]) < 60):
+                    pos = None                      # only once two looks agree
+            if pos:
+                last, at, odd = pos, now, None
+                out.append((round(now - began, 2),) + tuple(round(v, 1) for v in pos[:3]))
+            if now - told > 1.5:
+                told = now
+                print("TRACE %d %s" % (len(out), "%d, %d, %d" % last[:3] if pos else "no GPS"), flush=True)
+            time.sleep(0.05)
+        over.set()
+        return out, leaps
+
+    def follow(self, trail, hops=()):
+        """Walk a recorded way again, point by point. When it slips off, it goes back to the nearest
+        point it can reach. True at the end; if not, self.slip is the point where it went wrong."""
+        pts, n = [tuple(p[:3]) for p in trail], len(trail)
+        jumps = {i for i, p in enumerate(trail) if len(p) > 3 and p[3]} | set(hops)
+        low, high = min(p[1] for p in pts) - 40, max(p[1] for p in pts) + 40
+        end = time.time() + (60 + trail_length(trail) / 8.0 + 4 * n) * (1.6 if self.soft else 1)
+        i, last, way, took = 1 if n > 1 else 0, None, 0, 0.0
+        blind = stuck = off = back = 0
+        side, self.slip, fresh = "a", 0, True
+        coming = False                              # on its way to the recorded way, not yet along it
+        while self.interrupted() != "stop" and time.time() < end:
+            box = self.can_reach(last, way, took, min(40, 8 + 4 * blind)) if self.soft and last else None
+            pos = self.near_gps(last, low, high, box)
+            if pos is None:
+                blind += 1
+                if blind > (24 if self.soft else 12):
+                    print("   can't read the GPS: %s" % self.unread[:200], flush=True)
+                    return False
+                if not any(self.rod_held(k) for k in self.slots) and blind % 4 == 3:
+                    self.take("gps")
+                self.press("right", 0.15)
+                time.sleep(0.4)
+                continue
+            blind = 0
+            went = math.dist(pos[:3], last[:3]) if last and took else 99
+            last = pos
+            if fresh:                               # it may already be further along
+                fresh = False
+                near = min(range(n), key=lambda k: math.dist(pos[:3], pts[k]))
+                i = max(i, near) if math.dist(pos[:3], pts[near]) < 12 else 0
+                coming = True
+            while i < n - 1 and self.at_point(pos, pts[i], 2.5 if i in jumps else 5):
+                i, stuck, went, coming = i + 1, 0, 99, False
+            here, to = pos[:3] if coming else pts[max(0, i - 1)], pts[i]
+            dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
+            if i == n - 1 and self.at_point(pos, to, 8 if self.blurry else 4):
+                self.here = pos
+                return True
+            aside, _ = off_line((pos[0], pos[2]), (here[0], here[2]), (to[0], to[2]))
+            fell = pos[1] < min(here[1], to[1]) - 9
+            if fell or aside > 22:
+                off, took = off + 1, 0.0
+                if off < 2:
+                    continue                        # it may be misread: look again before believing it
+                self.slip = max(0, i - 1)
+                reach = [k for k in range(n) if abs(pts[k][1] - pos[1]) < 7 and k <= i
+                         and math.hypot(pts[k][0] - pos[0], pts[k][2] - pos[2]) < 60]
+                back += 1
+                print("   off the recorded way at point %d (%s)" % (i, "fell" if fell else "%d studs aside" % aside), flush=True)
+                wet = pos[1] < self.sea < min(here[1], to[1])       # there is no way up from the water
+                if wet or not reach or back > 4:
+                    return False
+                i, stuck, coming = min(reach, key=lambda k: math.dist(pts[k], pos[:3])), 0, True
+                here, to = pos[:3], pts[i]
+                dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
+            off = 0
+            stuck = stuck + 1 if went < 1.5 else 0
+            if stuck >= 9:
+                self.slip = max(0, i - 1)
+                print("   can't get past point %d" % i, flush=True)
+                return False
+            way = bearing(to[0] - pos[0], to[2] - pos[2])
+            self.face(way)
+            leap = i - 1 in jumps and not coming and self.at_point(pos, here, 7)
+            jump = leap or stuck or (to[1] - pos[1] > 2.5 and dist < 14)
+            if stuck >= 3:                          # around it, left and right in turn
+                self.together((side, "space"), 0.15 * stuck)
+                side = "d" if side == "a" else "a"
+            # It walks 27 to 37 studs a second. Rather too short than over the edge of a dock.
+            took = max(0.06, min(0.9, min(dist, 20) / 28.0 if leap else dist / 38.0))
+            self.together(("w", "space") if jump else ("w",), took)
+            time.sleep(0.6 if jump else 0.3)        # land first
+        return False
+
+    @staticmethod
+    def at_point(pos, p, near):
+        return math.hypot(p[0] - pos[0], p[2] - pos[2]) < near and abs(p[1] - pos[1]) < 7
 
     def together(self, names, seconds):
         for name in names:

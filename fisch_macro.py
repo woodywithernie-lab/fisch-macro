@@ -903,10 +903,38 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
     return bar_v < 0
 
 
-FLIPPING = ("Dreambreaker",)                        # rods whose bar turns against you partway through
-PINK = ("Fabulous Rod",)                            # see pink_strip()
-INK = ("Duskwire",)                                 # see ink_strip()
+# How a rod's reel works. Nearly all rods need nothing here: the macro works out their look by itself.
+REELS = [("", "Works it out by itself"), ("normal", "Like most rods"), ("flips", "Turns against you partway"),
+         ("pink", "Pink and glittering"), ("ink", "Black, fills up with ink")]
+KNOWN_RODS = {                                      # "pink": see pink_strip(), "ink": see ink_strip()
+    "Dreambreaker": {"reel": "flips", "notes": "Partway through, its bar does the opposite of what you press."},
+    "Fabulous Rod": {"reel": "pink", "notes": "A pink bar with glitter on it."},
+    "Duskwire": {"reel": "ink", "notes": "A black reel with a white line for the fish."},
+    "Ruinous Oath": {"notes": "The bar turns red and shrinks the longer you hold the fish. The macro follows it."},
+    "Tryhard Rod": {"notes": "A small red bar that can only be read at night. Many fish get away."},
+    "Onirifalx": {"notes": "Its reel ends early, so the macro reads the catch from the game's own message."},
+    "Requiem": {"notes": "Hard to control, and the macro has no special handling for it yet."},
+}
+RODS_PATH = os.path.join(HERE, "rods.json")         # what you set yourself: {"rod": {"reel": ..., "bait": ...}}
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
+
+
+def rod_profile(rod, mine=None):
+    """{"reel", "enchant", "bait", "sky", "notes"} for a rod: what you set, on top of what is known."""
+    if mine is None:
+        try:
+            with open(RODS_PATH) as f:
+                mine = json.load(f)
+        except (OSError, ValueError):
+            mine = {}
+    out = {"reel": "", "enchant": [], "bait": "", "sky": "", "notes": ""}
+    own = mine.get(rod) if isinstance(mine, dict) else None
+    for part in (KNOWN_RODS.get(rod), own):
+        if isinstance(part, dict):
+            out.update({k: v for k, v in part.items() if k in out and v and isinstance(v, type(out[k]))})
+    if out["reel"] not in dict(REELS):
+        out["reel"] = ""
+    return out
 
 
 class AdaptiveController(object):
@@ -1577,8 +1605,13 @@ class Macro(object):
             self.geom = (left, right, y)
         return rd
 
+    def reel_kind(self):
+        """"flips", "pink", "ink" or "": see REELS."""
+        kind = self.cfg.get("_reel")
+        return KNOWN_RODS.get(self.cfg.get("rod_name"), {}).get("reel", "") if kind is None else kind
+
     def read_reel(self):
-        if self.cfg.get("rod_name") in INK:
+        if self.reel_kind() == "ink":
             return self.read_ink()
         left, right, y = self.geom
         tw = right - left
@@ -1592,7 +1625,7 @@ class Macro(object):
         prog = int(round((y + po - top) * scale))
         h = shot.size.height
         rows = [min(max(0, r), h - 1) for r in rows]
-        if self.cfg.get("rod_name") in PINK:
+        if self.reel_kind() == "pink":
             return pink_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
         rd = None
         if self.style != "red":
@@ -1600,7 +1633,7 @@ class Macro(object):
                                self.cfg["bar_min_bright"], tw, self.bar_known)
             if rd.bar is not None and rd.fish is not None:
                 self.style = "white"
-            if self.style == "white" and self.cfg.get("rod_name") not in FLIPPING:
+            if self.style == "white" and self.reel_kind() != "flips":
                 red = blood_strip(shot.rgb, shot.size.width, h, scale, left, rows, tw)
                 if red is not None:
                     self.pinks = self.pinks + 1 if red[2] >= 0.3 else 0
@@ -1679,7 +1712,7 @@ class Macro(object):
             if r:
                 return r
             now = time.time()
-            if self.geom is None and c.get("rod_name") not in INK:
+            if self.geom is None and self.reel_kind() != "ink":
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
@@ -1723,7 +1756,7 @@ class Macro(object):
         c = self.cfg
         self.reeling, self.ink_off = True, None
         left, right = self.geom[0], self.geom[1]
-        ctl = AdaptiveController(left, right, c["horizon_seconds"], c.get("rod_name") in FLIPPING)
+        ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips")
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned)
         start = last_seen = time.time()

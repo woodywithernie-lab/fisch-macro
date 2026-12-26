@@ -123,16 +123,27 @@ Four buttons at the top of the small panel choose what Start does: **Quests**, *
 Everything here is new in version 13. It was tested with pretend data, not yet in the real game.
 
 - **Setups:** a rod, bait and spot saved together. Money and Fish use the setup you picked with *Use for Money and Fish*.
-- **Spots:** stand at the water, look at it, and press *Save where I stand*. Later the macro goes there by itself: on foot
-  near the harbour deck, otherwise by boat, or with the Traveler's Whistle if you pick a place from its list.
-  If the GPS can't be read at sea, it steers by the island signs.
+- **Routes:** spots on other islands, and how to walk there. Take the boat or whistle to the island, type a name, press
+  *Record the walk* and walk to the water with the GPS in your hand. Press Stop when you are there. Later the macro gets
+  to the start by itself (on foot, by boat, or with the Traveler's Whistle if you pick a place from its list), walks the
+  way you walked, jumps where you jumped, and checks that it arrived. If it goes wrong it starts over from Merlin, three
+  tries in all. If it still can't get there, it fishes at the harbour instead. *Save where I stand* keeps only the spot,
+  for open places. *Test the trip* goes there once and catches a fish. A route can belong to a quest that has to be done
+  in one place. Tested with pretend islands, not yet in the real game.
+- **Rods:** how each rod's reel works, and the enchant, bait and weather you like for it. Most rods need nothing here.
+  *Landed* shows how many of its last 100 fish a rod got.
 - **Money:** fishes nonstop. It sells only after you switch that on. Before every sale it stars what you want to keep,
   because the game never sells starred things. If it can't make sure of that, it doesn't sell. Everything else in the bag
   is sold, also older fish. It needs the Sell Anywhere gamepass and never spends Robux.
 - **Line-up:** "stop after this, then go on with that". For example quests for 500 fish, then money for 2 hours.
 - **Fish:** 1,694 fish with the bait, weather, time and season they like. The list comes from
   [Fischipedia](https://fischipedia.org/wiki/Fish) and stays under its license, CC BY-NC-SA 4.0.
-- **Stats:** for each rod how many fish it caught, how many were perfect and how many it catches in an hour.
+- **Stats:** each of the last days (fish, quests, sales, problems), then for each rod how many fish it caught, how many
+  were perfect and how many it catches in an hour.
+
+If a rod gets fewer than 60% of its last 25 fish or so, the macro first learns its bar anew. If that doesn't help, it goes
+on with the next quest and tries this one again at the end. If the way to a spot fails three times out of five, it asks you
+to record that walk again.
 
 ### Updates
 

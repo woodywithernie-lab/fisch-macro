@@ -10,6 +10,8 @@ enchant, fishes, reads the real count from the Quest Book, claims the reward, ne
   python fisch_night.py run             work through the queue (F10 or Ctrl-C stops it)
   python fisch_night.py run "Heaven's"  only quests whose rod or name contains this
   python fisch_night.py here            say where you stand and look (for saving a spot)
+  python fisch_night.py trace           write down where you walk, until you press Stop
+  python fisch_night.py trip "Name"     go to a saved spot once and catch a fish there, as a test
 
 "run" does what the app's settings say: the quests, making money, just fishing, or a line-up of
 these one after the other. It sells only in money mode, and only after you switched selling on.
@@ -21,6 +23,7 @@ import os
 import re
 import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -30,6 +33,7 @@ import fisch_macro as fm
 import fisch_travel as ft
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+TRIPS = os.path.join(HERE, "trips.json")            # {spot: {"ok": 3, "bad": 1, "hops": [points where a jump helps]}}
 QUEUE_PATH, LOG_PATH = os.path.join(HERE, "fisch_quests.json"), os.path.join(HERE, "night_log.txt")
 
 # Places in the game window, as parts of its width and height.
@@ -271,7 +275,14 @@ class Night(ft.Traveler):
     selling = False                                 # you switched selling on
     sell_every, keep_over, keep = 100, 100000, ("relic",)
     unsold = 0                                      # sales in a row that didn't work
+    mastery = mastery_seen = None                   # finished mastery quests, as the game counts them
+    last_chance = False                             # the second try: what is skipped now is not tried again
+    warned = ()                                     # spots it has said are hard to get to
     lost_ways = 0                                   # trips in a row that didn't get to the deck
+    routes = {}                                     # (rod, quest) -> the saved spot you made for it
+    routed = False                                  # at such a spot now
+    stranded = False                                # and it couldn't get there
+    moved = False                                   # it has left the deck for one
     disturbed = False                               # paused, or another app came in front
 
     def interrupted(self):
@@ -299,13 +310,22 @@ class Night(ft.Traveler):
             self.lost_ways = 0 if ok else self.lost_ways
             return ok
         self.lost_ways += 1
-        most = 1 if self.soft else 2
+        most = 1 if self.soft or self.spot else 2       # to_spot() has already tried more than once
         note("   didn't get %s (%d of %d)" % ("to " + self.spot["name"] if self.spot else "from Merlin to the deck",
                                               self.lost_ways, most))
+        if self.spot and self.lost_ways >= most:
+            name, self.lost_ways = self.spot["name"], 0
+            if self.routed:                         # that quest can't be done anywhere else
+                self.stranded = True
+                return False
+            note("   couldn't get to %s, fishing at the harbour instead" % name)
+            problem({"rod": "Route", "quest": name}, "couldn't get there, fished at the harbour instead")
+            self.spot = None
+            return self.home()
         if self.lost_ways >= most:
             self.release_all()
             self.keys.stop.set()
-            note("Error: can't find the way to " + ("your spot" if self.spot else "the deck") + ". Stand at the water, turn on Fish where I stand, then Start")
+            note("Error: can't find the way to the deck. Stand at the water, turn on Fish where I stand, then Start")
         return ok
 
     def wait_loaded(self, limit):
@@ -1037,6 +1057,7 @@ class Night(ft.Traveler):
         end = time.time() + seconds
         while not self.interrupted():
             lines = [w[0] for w in sorted(self.read(TRACKER, 2), key=lambda w: w[2])]
+            self.all_quests(lines)
             for i, line in enumerate(lines):
                 if plain(q["quest"])[:12] in without_rod(q, line) and rod_key(q) in plain(line):
                     got = count_in(" ".join(lines[i + 1:i + 3]))
@@ -1046,6 +1067,18 @@ class Night(ft.Traveler):
                 break
             time.sleep(0.4)
         return None
+
+    def all_quests(self, lines):
+        """The game's own count of your finished mastery quests, if that quest is tracked too:
+        "Complete two thirds of all other mastery quests! (93/98)". Told once two looks agree."""
+        for i, line in enumerate(lines):
+            if "masteryquests" in plain(line):
+                got = count_in(" ".join(lines[i:i + 2]))
+                if got and got[1] >= 50 and got == self.mastery_seen and got != self.mastery:
+                    self.mastery = got
+                    note("   mastery quests: %d of %d" % got)
+                self.mastery_seen = got
+                return
 
     def progress(self, q, track=False, stay=False):
         """(have, need) from the Quest Book, "done" if the quest is no longer listed, or None."""
@@ -1153,22 +1186,72 @@ class Night(ft.Traveler):
         if not due and self.at_spot():
             return self.hold_rod()
         steps = ft.way_to(s)
-        if due and steps[0] != "deck":
+        if due and steps[0] not in ("deck", "mirror"):
             steps = ["deck"] + steps                # past Merlin first
-        note("   going to %s: %s" % (s["name"], ", then ".join(steps)))
-        if not self.go(steps, back=False):
-            return False
+        for again in range(3 if s.get("trail") else 2):
+            if again:
+                note("   trying the way to %s again, from the start" % s["name"])
+                self.press("space", 1.5)            # the mirror doesn't work under water
+                if steps[0] not in ("deck", "mirror"):
+                    steps = ["deck"] + steps
+            else:
+                note("   going to %s: %s" % (s["name"], ", then ".join(steps)))
+            ok = self.go(steps, back=False) and self.last_stretch()
+            if self.interrupted() == "stop":
+                return False
+            self.remember_trip(ok)
+            if ok:
+                return self.hold_rod()
+        return False
+
+    def last_stretch(self):
+        """On foot from where the boat, whistle or mirror left you to the saved spot: along the walk
+        you recorded, or straight there."""
+        s, trail = self.spot, self.spot.get("trail") or []
+        ys = [p[1] for p in trail] + [s["y"]]
+        first = trail[0] if trail else (s["x"], s["y"], s["z"])
         self.leave_seat()
         self.set_zoom()
-        self.heights, self.sea = (min(110, s["y"] - 60), max(235, s["y"] + 90)), min(ft.SWIM_BELOW, s["y"] - 3)
+        self.heights, self.sea = (min(110, min(ys) - 60), max(235, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
         try:
-            self.walk([(s["x"], s["z"])])
+            self.walk([(first[0], first[2])])
+            if not self.walked:
+                return False
+            if trail and not self.follow(trail, self.trip()["hops"]):
+                return False
         finally:
             del self.heights, self.sea
-        if not self.walked:
-            return False
         self.on_deck = True                         # so the last steps know about where it is
-        return self.at_spot() and self.hold_rod()
+        return self.at_spot()
+
+    def trip(self):
+        """How the trips to this spot went so far."""
+        got = read_json(TRIPS, {}).get(self.spot["name"])
+        got = got if isinstance(got, dict) else {}
+        return {"ok": int(got.get("ok", 0)), "bad": int(got.get("bad", 0)), "hops": list(got.get("hops", [])),
+                "last": [bool(v) for v in got.get("last", [])]}
+
+    def remember_trip(self, ok):
+        """Count it. Where it slipped off the recorded way, it jumps next time."""
+        t = self.trip()
+        t["ok" if ok else "bad"] += 1
+        t["last"] = t["last"][-4:] + [bool(ok)]
+        name = self.spot["name"]
+        if t["last"].count(False) >= 3 and name not in self.warned:
+            self.warned = tuple(self.warned) + (name,)
+            note("   the way to %s keeps failing. Record that walk again" % name)
+            problem({"rod": "Route", "quest": name}, "the way there keeps failing, record that walk again")
+        if not ok and self.slip is not None and self.spot.get("trail") and self.slip not in t["hops"]:
+            t["hops"].append(self.slip)
+        self.slip = None
+        try:
+            everything = read_json(TRIPS, {})
+            everything[self.spot["name"]] = t
+            with open(TRIPS + ".new", "w") as f:
+                json.dump(everything, f, indent=1)
+            os.replace(TRIPS + ".new", TRIPS)
+        except OSError:
+            pass
 
     def where(self):
         """(x, y, z, facing) of where you stand, read until two looks agree. None if it can't."""
@@ -1340,8 +1423,9 @@ class Night(ft.Traveler):
     # --- money mode and just fishing
     def free(self, money, setup):
         """Fish without a quest, at a saved spot or on the deck. Returns "enough", "skipped" or "stopped"."""
-        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Making money" if money else "Just fishing",
-             "bait": setup.get("bait") or "", "enchant": setup.get("enchant") or [], "sky": setup.get("sky") or ""}
+        mine = fm.rod_profile(setup.get("rod") or "")       # what the setup leaves open, the rod's page says
+        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Making money" if money else "Just fishing"}
+        q.update({k: setup.get(k) or mine[k] for k in ("bait", "enchant", "sky")})
         note("== %s: %s" % (q["rod"], q["quest"]))
         if setup.get("rod"):
             words = re.findall(r"[a-z0-9' ]+", setup["rod"].lower())
@@ -1436,6 +1520,7 @@ class Night(ft.Traveler):
         c = self.cfg
         c["goal"], c["rod_name"], c["keep_sky"], c["speak"] = catches, q["rod"], q.get("sky", ""), False
         c["keep_surge"] = q.get("surge", "")
+        c["_reel"] = fm.rod_profile(q["rod"])["reel"]
         self.totem_tries = 0
         if not q.get("place") and not self.aim():
             self.home()
@@ -1448,8 +1533,21 @@ class Night(ft.Traveler):
         return self.caught, self.lost
 
     def quest(self, q):
-        """Work on one quest. Returns "done", "skipped" or "stopped"."""
+        """Work on one quest, at the spot you saved for it if there is one. Returns "done", "skipped" or "stopped"."""
+        s = None if self.stay else self.routes.get((q["rod"], q["quest"]))
+        if not s:
+            return self.work_on(q)
+        was, self.spot, self.routed, self.stranded = self.spot, s, True, False
+        self.on_deck = self.checked = False
+        try:
+            return self.work_on({k: v for k, v in q.items() if k not in ("place", "stand")})
+        finally:
+            self.spot, self.routed, self.moved = was, False, True
+            self.on_deck = self.checked = False
+
+    def work_on(self, q):
         note("== %s: %s" % (q["rod"], q["quest"]))
+        q = dict(q, bait=q.get("bait") or fm.rod_profile(q["rod"])["bait"])
         if self.stay and (q.get("place") or q.get("stand")) and (q["rod"], q["quest"]) != self.placed_for:
             note("   it needs another place, and you want to stay here, skipping it")
             return "skipped"
@@ -1487,9 +1585,13 @@ class Night(ft.Traveler):
         elif q.get("place") and not self.go(q["place"]):
             note("   couldn't get to %s, skipping it" % (q["place"],))
             return "skipped"
+        elif self.routed and not self.to_water():
+            note("   couldn't get to %s, skipping it" % self.spot["name"])
+            return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge, self.dry = 0, False, 0
         first, total, idle, gained = now[0], 0, 0, 0
+        rounds, again = [], False                   # how the last rounds went, and if it has learned the bar anew
         while True:
             if self.enough():
                 return "enough"
@@ -1508,6 +1610,9 @@ class Night(ft.Traveler):
             if self.interrupted() == "stop":
                 return "stopped"
             caught, lost = self.fish(q, batch)
+            if self.stranded and self.routed:
+                note("   couldn't get back to %s, skipping it" % self.spot["name"])
+                return "skipped"
             if lost > caught and not self.keys.stop.is_set():
                 seen = same_goal(self.tracked(q), now)      # does the quest's own count agree?
                 more = min(lost, (seen[0] - now[0] if seen else 0) - caught)
@@ -1533,6 +1638,17 @@ class Night(ft.Traveler):
             if total <= 10 and lost > caught:
                 note("   loses too many fish (%d caught, %d lost), skipping it for now" % (caught, lost))
                 return "skipped"
+            rounds.append((caught, lost))
+            while sum(map(sum, rounds[1:])) >= 25:
+                rounds.pop(0)                       # only the last 25 fish or so
+            landed, of = sum(r[0] for r in rounds), sum(map(sum, rounds))
+            losing = of >= 25 and landed < 0.6 * of
+            if losing:
+                rounds = []
+                if not again:
+                    note("   it got only %d of its last %d fish, learning the bar anew" % (landed, of))
+                    again, self.learned = True, None
+                    losing = False
             before = now
             got = same_goal(self.tracked(q), now)   # a finished quest is looked up in the book
             if not got or got[0] >= got[1]:
@@ -1550,6 +1666,9 @@ class Night(ft.Traveler):
             if isinstance(got, tuple):
                 now = got
             note("   %d/%d after %d catches (lost %d this round)" % (now[0], now[1], total, lost))
+            if losing and not self.last_chance:
+                note("   loses too many fish (it got %d of the last %d), skipping it for now" % (landed, of))
+                return "skipped"
             if now[0] != before[0]:
                 gained = total
             if total - gained >= (q.get("patience") or (300 if gained else 60)):    # relics are rare
@@ -1574,6 +1693,12 @@ class Night(ft.Traveler):
                 ok = self.whistle(*rest.split(":", 1))
             elif kind == "deck":
                 ok = ft.Traveler.home(self)
+            elif kind == "mirror":                  # the walk begins right where the Mystic Mirror lands
+                ok = self.mystic()
+                if ok and self.buffs_due():
+                    self.check_buffs()
+                    if self.buffs_due():
+                        note("   boosts bought: %s" % (", ".join(self.merlin()) or "none"))
             else:
                 ok = self.home()
             if not ok:
@@ -1612,7 +1737,7 @@ def run_all(n, quests):
     results, bad = {}, 0
     n.placed_for = (quests[0]["rod"], quests[0]["quest"]) if quests else None
     for again in (False, True):
-        failed = []
+        failed, n.last_chance = [], again
         for q in quests:
             if n.interrupted() == "stop":
                 return results
@@ -1651,7 +1776,8 @@ def run_all(n, quests):
                     n.keep_place()
                 if n.enough():
                     return results
-                if q.get("place") or bad >= 2:
+                if q.get("place") or bad >= 2 or n.moved:
+                    n.moved = False
                     n.home()
             except Exception as e:
                 note("   Error: %r" % (e,))
@@ -1686,6 +1812,65 @@ def load_plan(chosen):
         mine = {} if step["do"] == "quests" else setups.get(step.get("setup"), {})
         out.append({"do": step["do"], "setup": mine, "spot": spots.get(mine.get("spot")), "until": step.get("until")})
     return out
+
+
+def load_routes():
+    """{(rod, quest): spot} for the spots you made for a quest."""
+    return {tuple(s["quest"]): s for s in read_json(SETUPS, {}).get("spots", [])
+            if s.get("name") and isinstance(s.get("quest"), list) and len(s["quest"]) == 2}
+
+
+def record_walk(n):
+    """The app's "Record the walk": notes where you go, until the app sends the signal to finish."""
+    over = threading.Event()
+    signal.signal(signal.SIGUSR1, lambda *_: over.set())
+    at = n.where()                                  # takes the GPS out, and checks that it can be read
+    if not at:
+        print("NO GPS", flush=True)
+        return
+    print("TRACING", flush=True)
+    start = at
+    seen, leaps = n.trace(over.is_set)
+    at = n.where() if n.interrupted() != "stop" else None
+    if not at:
+        print("NO GPS", flush=True)
+        return
+    x, y, z, facing = at
+    # where you began and ended is read twice, so it is right
+    seen = [(0.0,) + tuple(start[:3])] + seen + [((seen[-1][0] if seen else 0.0) + 1, x, y, z)]
+    trail = ft.thin(ft.last_walk(seen), leaps)
+    if ft.trail_length(trail) < 8:                  # you hardly moved: a plain spot is all it takes
+        trail = []
+    print("ROUTE %s" % json.dumps({"x": x, "y": y, "z": z, "facing": facing, "trail": trail}), flush=True)
+
+
+def test_trip(n, name):
+    """From the harbour deck to a saved spot, and one fish there."""
+    n.spot = next((s for s in read_json(SETUPS, {}).get("spots", []) if s.get("name") == name), None)
+    note("== Test trip: %s" % name)
+    if not n.spot:
+        return note("Error: there is no spot called %s" % name)
+    n.routed, was = True, n.buffs_due
+    n.buffs_due = lambda: False                     # only the way
+    n.ready()
+    ft.Traveler.home(n)
+    n.on_deck = n.checked = False
+    began = time.time()
+    ok = n.interrupted() != "stop" and n.to_spot()
+    if n.interrupted() == "stop":
+        return
+    took = "%d min %02d s" % divmod(int(time.time() - began), 60)
+    if not ok:
+        return note("Error: the test trip didn't get to %s" % name)
+    note("   the test trip arrived after %s, trying to catch a fish" % took)
+    n.learned, n.bites, n.wait = None, [], float(n.cfg["after_catch_wait_seconds"])
+    n.surge_tries, n.no_charge, n.dry = 0, False, 0
+    n.on_deck = n.checked = True
+    caught, lost = n.fish({"rod": "The rod you hold", "quest": name}, 1)
+    n.buffs_due = was
+    if n.interrupted() != "stop" or caught:
+        note("   test trip: arrived after %s and %s" % (took, "caught a fish" if caught else "lost the fish" if lost
+                                                        else "nothing bit there"))
 
 
 def say_step(step):
@@ -1733,6 +1918,9 @@ def run_plan(n, plan, only=None, going_on=False):
 
 def main(argv):
     what = argv[1] if len(argv) > 1 else ""
+    if what == "trip" and len(argv) < 3:
+        print(__doc__)
+        return
     quests = load_queue(argv[2] if len(argv) > 2 else None) if what in ("list", "check", "rods", "run", "hotbar") else []
     if what != "check":
         finished = done_quests()
@@ -1748,7 +1936,7 @@ def main(argv):
     if what == "run" and all(s["do"] == "quests" for s in plan) and not quests:
         note("Error: %s" % ("no quests left to do" if plan else "the line-up is empty"))
         return
-    if not quests and not plan and what != "here":
+    if not quests and not plan and what not in ("here", "trace", "trip"):
         print(__doc__)
         return
     missing = fm.missing_permissions()
@@ -1765,6 +1953,7 @@ def main(argv):
         n.selling = bool(chosen.get("sell"))
         n.sell_every, n.keep_over = int(chosen.get("sell_every", 100)), int(chosen.get("keep_over", 100000))
         n.keep = tuple(w.strip().lower() for w in str(chosen.get("keep", "relic")).split(",") if w.strip())
+    n.routes = load_routes()
     n.keys.reset = lambda: None                     # a stop or pause pressed in a menu must count
     signal.signal(signal.SIGUSR1, lambda *_: n.set_pause(True))
     signal.signal(signal.SIGUSR2, lambda *_: n.set_pause(False))
@@ -1791,6 +1980,12 @@ def main(argv):
         n.hold_rod()
         print("SPOT %s" % json.dumps(at), flush=True)
         return
+    if what == "trace":
+        n.ready()
+        record_walk(n)
+        n.release_all()
+        n.hold_rod()
+        return
     awake = fm.keep_awake()
     results = {}
     first = plan[0] if plan else {"do": "quests", "setup": {}, "spot": None}
@@ -1800,6 +1995,11 @@ def main(argv):
         if what == "rods":
             n.rods(quests)
             quests = []
+        if what == "trip":
+            n.stay = False
+            n.set_hotbar()
+            test_trip(n, argv[2])
+            return
         if what in ("run", "hotbar"):
             n.set_hotbar(quests[0].get("find", quests[0]["rod"]) if first["do"] == "quests" and quests else None)
         n.spot = None if n.stay else first["spot"]

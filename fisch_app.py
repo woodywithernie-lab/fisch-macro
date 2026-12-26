@@ -42,6 +42,10 @@ SERVER = os.path.join(HERE, "private_server.txt")
 LAST_RUN = os.path.join(HERE, "last_run.json")
 SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
 LINEUP = os.path.join(HERE, "lineup.json")
+DAYS = os.path.join(HERE, "days.json")              # what happened each day, for the Stats page
+TRIPS = os.path.join(HERE, "trips.json")            # how the trips to each spot went
+RODS = fm.RODS_PATH                                 # what you set for a rod yourself
+SKIES = [("", "Any"), ("night", "Night"), ("day", "Day"), ("aurora", "Aurora")]
 FISH = os.path.join(HERE, "fisch_fish.json")
 CATCHES = os.path.join(HERE, "catch_log.csv")
 MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("lineup", "Line-up")]
@@ -52,6 +56,7 @@ LEFT = 6.0                                          # seconds between leaving th
 BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
 WHERE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "here"]
+TRACE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "trace"]
 
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
@@ -142,6 +147,7 @@ class Status(object):
         self.ready = False                          # it listens to Pause from here on
         self.rejoin = False                         # it asks for the game to be opened anew
         self.tally = ""                             # without a quest: fish, time and C$ so far
+        self.mastery = None                         # (finished, of how many), as the game counts them
 
     def line(self, text):
         s = re.sub(r"^(\d{4}-\d\d-\d\d )?(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip())
@@ -188,12 +194,18 @@ class Status(object):
             self.doing = "Setting up the hotbar"
         elif s.startswith("the hotbar is ready"):
             self.doing = "Going to the water"
+        elif s.startswith("mastery quests: "):
+            self.mastery = tuple(int(v) for v in re.findall(r"\d+", s)[:2])
         elif s.startswith("tally: "):
             self.tally = s[7:]
         elif s.startswith(("sold: ", "not sold: ")):
             self.doing = s[:1].upper() + s[1:90]
+        elif s.startswith("test trip: "):
+            self.doing = "Test trip" + s[9:]
         elif s.startswith("going to "):
             self.doing = "Going to " + s[9:].split(":")[0]
+        elif s.startswith("the way to ") and "keeps failing" in s:
+            self.doing = s[:1].upper() + s[1:]
         elif s.startswith("topping up the boosts"):
             self.doing = "Buying boosts at Merlin"
         elif s.startswith("the game disconnected"):
@@ -207,6 +219,7 @@ class Record(object):
     def __init__(self):
         self.d = {"began": time.time(), "ended": 0.0, "caught": 0, "lost": 0, "rewards": 0, "quests": [],
                   "buffs": [], "enchants": [], "earned": 0, "reconnects": 0, "reopened": 0, "problems": []}
+        self.told = {}                              # see keep_day()
 
     def line(self, text, status):
         s, d = re.sub(r"^(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip()), self.d
@@ -227,7 +240,7 @@ class Record(object):
             d["enchants"].append("%s: %s" % (status.rod, s[11:].split(" (")[0]))
         elif s.startswith("the game disconnected"):
             d["reconnects"] += 1
-        elif s.startswith(("Error", "couldn't")) or "skipping it" in s:
+        elif s.startswith(("Error", "couldn't")) or "skipping it" in s or "keeps failing" in s:
             here = "" if s.startswith(("Error", "couldn't buy", "couldn't reconnect")) or not status.rod else what + " - "
             if here + s not in d["problems"]:
                 d["problems"] = d["problems"][-11:] + [here + s]
@@ -252,11 +265,66 @@ def long_run(d):
     return "\n".join(out + (["Needs a look:"] + ["   " + p for p in d["problems"]] if d["problems"] else ["No problems."]))
 
 
+def keep_day(record, status, path=DAYS, now=None):
+    """Add what is new in this run to today's page of the diary. `record` remembers what it has handed over."""
+    d, told = record.d, record.told
+    new = {k: d[k][told.get(k, 0):] if len(d[k]) >= told.get(k, 0) else d[k][-1:] for k in ("quests", "enchants")}
+    said = told.setdefault("said", [])
+    new["problems"] = [p for p in d["problems"] if p not in said]
+    earned = d.get("earned", 0) - told.get("earned", 0)
+    what, count = "%s: %s" % (status.rod, status.quest), (status.have, status.need)
+    moved = status.need > 1 and status.have and count != told.get(what)
+    mastery = status.mastery if status.mastery != told.get("mastery") else None
+    if not (any(new.values()) or earned or moved or mastery):
+        return False
+    days = read_json(path, {})
+    days = days if isinstance(days, dict) else {}
+    page = days.setdefault(time.strftime("%Y-%m-%d", time.localtime(now)), {})
+    for k, v in new.items():
+        page[k] = (page.get(k, []) + [x for x in v if x not in page.get(k, [])])[-20:]
+    page["earned"] = page.get("earned", 0) + earned
+    if moved:
+        old = page.setdefault("counts", {}).get(what)
+        page["counts"][what] = [old[0] if old else status.have, max(status.have, old[1] if old else 0), status.need]
+    if mastery:
+        old = page.get("mastery")
+        page["mastery"] = [old[0] if old else mastery[0], mastery[0], mastery[1]]
+    write_json(path, {k: days[k] for k in sorted(days)[-60:]})
+    told["said"] = said[-50:] + new["problems"]
+    told.update({"quests": len(d["quests"]), "enchants": len(d["enchants"]), "earned": d.get("earned", 0), what: count,
+                 "mastery": status.mastery})
+    return True
+
+
+def days_text(diary, fish, most=7, now=None):
+    """The last days, newest first. `fish`: {day: [caught, lost, perfect]}"""
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    out = []
+    for day in sorted(set(diary) | set(fish), reverse=True)[:most]:
+        p, (got, lost, whole) = diary.get(day, {}), fish.get(day, (0, 0, 0))
+        when = time.strftime("%A, %b %d", time.strptime(day, "%Y-%m-%d")).replace(" 0", " ")
+        out.append(("Today, " if day == today else "") + when)
+        out.append("   Fish: %s caught, %s lost%s" % (format(got, ","), format(lost, ","),
+                                                      ", %d%% perfect" % round(100.0 * whole / got) if got else ""))
+        if p.get("mastery"):
+            a, b, need = p["mastery"]
+            out.append("   Mastery quests: %d of %d%s" % (b, need, " (%d new)" % (b - a) if b > a else ""))
+        out += ["   Finished: " + q for q in p.get("quests", [])]
+        out += ["   %s: %s to %s of %s" % ((q,) + tuple(format(v, ",") for v in c)) for q, c in p.get("counts", {}).items()
+                if q not in p.get("quests", []) and c[1] > c[0]]
+        if p.get("earned"):
+            out.append("   Sold for %s C$" % format(p["earned"], ","))
+        out += ["   Enchanted: " + e for e in p.get("enchants", [])]
+        out += ["   Needs a look: " + x for x in p.get("problems", [])[-6:]]
+        out.append("")
+    return "\n".join(out)
+
+
 def catch_stats(path=CATCHES, now=None):
     """The Stats page, from the list of all catches the macro keeps: for each rod how many fish,
     how many got away, how many were (about) perfect, and how many it catches in an hour."""
     today = time.strftime("%Y-%m-%d", time.localtime(now))
-    rods, days = {}, {"today": [0, 0], "all": [0, 0]}
+    rods, days = {}, {"today": [0, 0], "all": [0, 0], "each": {}}
     was = None
     try:
         with open(path, newline="", encoding="utf-8", errors="replace") as f:
@@ -270,6 +338,9 @@ def catch_stats(path=CATCHES, now=None):
                 good = row["result"] == "caught"
                 d[0 if good else 1] += 1
                 d[2] += good and inside >= 99.5
+                e = days["each"].setdefault(row["time"][:10], [0, 0, 0])
+                e[0 if good else 1] += 1
+                e[2] += good and inside >= 99.5
                 if was and was[1] == row["rod"] and 0 < at - was[0] < 180:      # not the time in between
                     d[3] += at - was[0]
                     d[4] += good
@@ -279,6 +350,19 @@ def catch_stats(path=CATCHES, now=None):
     except OSError:
         pass
     return rods, days
+
+
+def recent_landing(path=CATCHES, most=100):
+    """{rod: (caught, of how many)} for the last hundred fish of each rod."""
+    last = {}
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as f:
+            for row in csv.DictReader(f):
+                if row.get("rod") and row.get("result") in ("caught", "lost"):
+                    last.setdefault(row["rod"], collections.deque(maxlen=most)).append(row["result"] == "caught")
+    except OSError:
+        pass
+    return {rod: (sum(got), len(got)) for rod, got in last.items()}
 
 
 def stats_text(rods, days):
@@ -406,7 +490,7 @@ class Runner(object):
     def running(self):
         return self.child is not None and self.child.poll() is None
 
-    def start(self, rejoined=False):
+    def start(self, rejoined=False, command=None):
         if self.running():
             return False
         env = dict(os.environ)
@@ -416,7 +500,7 @@ class Runner(object):
         for sig in (signal.SIGUSR1, signal.SIGUSR2):
             signal.signal(sig, signal.SIG_IGN)      # passed on: a pause too early mustn't end it
         # its own process group: a Ctrl-C in the terminal must reach it only once
-        self.child = subprocess.Popen(self.command, cwd=HERE, env=env, start_new_session=True,
+        self.child = subprocess.Popen(command or self.command, cwd=HERE, env=env, start_new_session=True,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.stopping, self.paused = 0.0, False
         threading.Thread(target=self._read, args=(self.child.stdout,), daemon=True).start()
@@ -702,17 +786,19 @@ class App(F.NSObject):
         self.repo = fu.info()["repo"]
         self.quests, self.recording, self.leaving = [], None, False
         self.checked = self.was_running = 0
-        self.record, self.last_run = None, read_json(LAST_RUN, None)
+        self.record, self.last_run, self.testing = None, read_json(LAST_RUN, None), False
         self.joining = None
         self.recover, self.reopened, self.gone, self.why_ended = None, collections.deque(maxlen=4), 0, ""
         self.message = ""
         self.voice = None
         self.placing, self.filling, self.where_command = None, False, WHERE
+        self.tracing, self.trace_command, self.trip, self.trip_command = None, TRACE, "", RUN[:-1] + ["trip"]
+        self.fixed, self.rod_names, self.landed = [], [], {}
         self.saved, self.lineup, self.shown_fish = {"setups": [], "spots": []}, [], False
         self.build_panel()
         self.build_window()
-        self.load_setups()
         self.load_quests()
+        self.load_setups()
         self.hotkeys = None
         self.refresh()
         return self
@@ -802,6 +888,7 @@ class App(F.NSObject):
         n.contentView().addSubview_(tabs)
         tabs.setDelegate_(self)
         for name, view in (("Quests", self.quest_tab()), ("Line-up", self.lineup_tab()), ("Setups", self.setup_tab()),
+                           ("Routes", self.route_tab()), ("Rods", self.rod_tab()),
                            ("Money", self.money_tab()), ("Fish", self.fish_tab()), ("Stats", self.stats_tab()),
                            ("Last run", self.run_tab()), ("Log", self.log_tab()), ("Settings", self.settings_tab()),
                            ("Updates", self.update_tab())):
@@ -942,21 +1029,12 @@ class App(F.NSObject):
         self.s_bait = combo(baits, 540, 225, 176, "Bait", "as it is")
         self.s_spot = popup(["The harbour deck"], 62, 192, 178, "Spot")
         self.s_note = label("", 14, 126, 700, 32, 12, tint=soft, wrap=True)
-        self.w_name = field("", 66, 60, 170, "Name of the spot", "Name")
-        self.w_way = popup(["Walk or boat, it decides"] + ["Whistle: " + n for n in sorted(ft.WHISTLE)], 308, 59, 236,
-                           "How to get there")
-        self.w_spots = popup(["No spots yet"], 62, 26, 178, "Your spots")
-        self.b_here = button("Save where I stand", 552, 59, 160, 26, self, "spotSave:")
         for x in (box, label("Name", 14, 230, 50, 18, 12.5), self.s_name, label("Rod", 254, 230, 36, 18, 12.5), self.s_rod,
                   label("Bait", 504, 230, 36, 18, 12.5), self.s_bait, label("Spot", 14, 196, 50, 18, 12.5), self.s_spot,
                   button("Save setup", 250, 192, 110, 26, self, "setupSave:"), button("Remove", 360, 192, 90, 26, self, "setupRemove:"),
                   button("Use for Money and Fish", 450, 192, 190, 26, self, "setupUse:"), self.s_note,
-                  label("Spots", 14, 100, 300, 20, 14, True),
-                  label("Name", 14, 64, 50, 18, 12.5), self.w_name, label("Get there", 248, 64, 62, 18, 12.5), self.w_way,
-                  self.b_here, label("Saved", 14, 30, 50, 18, 12.5), self.w_spots,
-                  button("Remove spot", 246, 26, 120, 26, self, "spotRemove:"),
-                  label("Stand at the water, look at it, then press Save where I stand. It reads the GPS.",
-                        14, 6, 700, 16, 11, tint=soft)):
+                  label("A spot comes from the Routes page. What you leave empty here, the rod's own page under Rods decides.",
+                        14, 100, 700, 18, 11, tint=soft)):
             v.addSubview_(x)
         self.s_table.setTarget_(self)
         self.s_table.setAction_("setupPick:")
@@ -976,13 +1054,14 @@ class App(F.NSObject):
                              x.get("bait") or "as it is", x.get("spot") if x.get("spot") in spots else "The harbour deck"]
                             for x in self.saved["setups"]]
         self.s_table.reloadData()
-        for p, items in ((self.s_spot, ["The harbour deck"] + spots), (self.w_spots, spots or ["No spots yet"])):
+        for p, items in ((self.s_spot, ["The harbour deck"] + spots),):
             keep = p.titleOfSelectedItem()
             p.removeAllItems()
             p.addItemsWithTitles_(items)
             if keep in items:
                 p.selectItemWithTitle_(keep)
         self.show_lineup()
+        self.show_routes()
 
     @objc.python_method
     def keep_setups(self, note):
@@ -1034,19 +1113,121 @@ class App(F.NSObject):
         else:
             self.s_note.setStringValue_("Click a setup in the list first.")
 
+    # --- routes: spots, and the walk that leads there
+    @objc.python_method
+    def route_tab(self):
+        v = self.page()
+        soft = A.NSColor.secondaryLabelColor()
+        box, self.r_table, self.r_rows = table((("Spot", 130), ("Gets there by", 130), ("Last stretch", 124),
+                                                ("For the quest", 170), ("Trips", 56)), 8, 250, 708, 154)
+        self.w_name = field("", 66, 214, 170, "Name of the spot", "Name")
+        self.w_way = popup(["Walk or boat, it decides"] + ["Whistle: " + n for n in sorted(ft.WHISTLE)], 318, 213, 236,
+                           "How to get there")
+        self.w_quest = popup(["No quest in particular"], 318, 181, 320, "For which quest")
+        self.b_trace = button("Record the walk", 10, 142, 160, 26, self, "traceStart:")
+        self.b_here = button("Save where I stand", 170, 142, 160, 26, self, "spotSave:")
+        self.b_trip = button("Test the trip", 330, 142, 130, 26, self, "tripTest:")
+        self.w_note = label("", 14, 100, 700, 34, 12, tint=soft, wrap=True)
+        for x in (box, label("Name", 14, 218, 50, 18, 12.5), self.w_name, label("Get there", 252, 218, 64, 18, 12.5), self.w_way,
+                  label("Quest", 252, 186, 64, 18, 12.5), self.w_quest, self.b_trace, self.b_here, self.b_trip,
+                  button("Remove", 460, 142, 90, 26, self, "spotRemove:"), self.w_note,
+                  label("To record: take the boat or whistle there first, then press Record the walk. Walk to the water, look at it, "
+                        "and press %s. Stand still for a second at corners and before jumps. The macro gets to the start by itself "
+                        "and then walks the way you walked. Save where I stand keeps only the spot, for open places where a "
+                        "straight line works." % "Stop", 14, 14, 700, 78, 12, tint=soft, wrap=True)):
+            v.addSubview_(x)
+        self.r_table.setTarget_(self)
+        self.r_table.setAction_("spotPick:")
+        return v
+
+    @staticmethod
+    def failing(trips):
+        return trips.get("last", []).count(False) >= 3
+
+    @objc.python_method
+    def show_routes(self):
+        trips = read_json(TRIPS, {})
+        rows = []
+        for s in self.saved["spots"]:
+            t, trail = trips.get(s["name"], {}), s.get("trail") or []
+            tried = t.get("ok", 0) + t.get("bad", 0)
+            first = ft.way_to(s)[-1]
+            rows.append([s["name"], "Whistle, " + s["way"] if s.get("way") in ft.WHISTLE else
+                         {"deck": "Walking", "mirror": "Mystic Mirror"}.get(first, "Boat"),
+                         "%d studs recorded" % ft.trail_length(trail) if trail else "Straight line",
+                         "%s: %s" % tuple(s["quest"]) if s.get("quest") else "",
+                         ("%d of %d" % (t.get("ok", 0), tried) if tried else "None") + (" \u26a0" if self.failing(t) else "")])
+        self.r_rows.rows = rows
+        self.r_table.reloadData()
+        self.fixed = [[q["rod"], q["quest"]] for q in self.quests if q.get("place") or q.get("stand")]
+        titles = ["No quest in particular"] + ["%s: %s" % tuple(q) for q in self.fixed]
+        if [str(x) for x in self.w_quest.itemTitles()] != titles:
+            self.w_quest.removeAllItems()
+            self.w_quest.addItemsWithTitles_(titles)
+
+    @objc.python_method
+    def new_spot(self):
+        """The name, way and quest filled in above the buttons. None if it can't start."""
+        name, say = str(self.w_name.stringValue()).strip(), self.w_note.setStringValue_
+        if not name:
+            say("Give the spot a name first.")
+        elif self.runner.running() or self.recover or self.joining or self.placing or self.tracing:
+            say("Stop the macro first.")
+        elif not fm.roblox_window() and self.where_command is WHERE:
+            say("Fisch isn't open.")
+        else:
+            i, q = self.w_way.indexOfSelectedItem(), self.w_quest.indexOfSelectedItem()
+            return {"name": name, "way": sorted(ft.WHISTLE)[i - 1] if i > 0 else "",
+                    "quest": self.fixed[q - 1] if q > 0 else None}
+        return None
+
+    @objc.python_method
+    def keep_spot(self, spot):
+        """Save it. A quest has only one spot, and trips to an older one of that name don't count."""
+        trips = read_json(TRIPS, {})
+        if trips.pop(spot["name"], None):
+            write_json(TRIPS, trips)
+        for q in self.saved["spots"]:
+            if spot.get("quest") and q.get("quest") == spot["quest"]:
+                q.pop("quest")
+        spot = {k: v for k, v in spot.items() if v is not None and v != []}
+        self.saved["spots"] = [q for q in self.saved["spots"] if q["name"] != spot["name"]] + [spot]
+        self.w_name.setStringValue_("")
+        self.w_quest.selectItemAtIndex_(0)
+        write_json(SETUPS, self.saved)
+        self.show_setups()
+        said = "Saved %s at %d, %d, %d" % (spot["name"], spot["x"], spot["y"], spot["z"])
+        if spot.get("trail"):
+            said += ", with %d studs of walking" % ft.trail_length(spot["trail"])
+        off = spot.get("quest") and any(q.get("off") and [q["rod"], q["quest"]] == spot["quest"] for q in self.quests)
+        self.w_note.setStringValue_(said + "." + (" Tick its quest on the Quests page when it should do it." if off else ""))
+
+    @objc.python_method
+    def picked_spot(self):
+        i = self.r_table.selectedRow()
+        if 0 <= i < len(self.saved["spots"]):
+            return self.saved["spots"][i]
+        self.w_note.setStringValue_("Click a spot in the list first.")
+        return None
+
+    def spotPick_(self, _):
+        i = self.r_table.selectedRow()
+        if 0 <= i < len(self.saved["spots"]):
+            s = self.saved["spots"][i]
+            self.w_name.setStringValue_(s["name"])
+            self.w_way.selectItemAtIndex_(sorted(ft.WHISTLE).index(s["way"]) + 1 if s.get("way") in ft.WHISTLE else 0)
+            self.w_quest.selectItemAtIndex_(self.fixed.index(s["quest"]) + 1 if s.get("quest") in self.fixed else 0)
+            self.w_note.setStringValue_("The way to %s failed at least 3 of the last 5 times. Record that walk again." % s["name"]
+                                        if self.failing(read_json(TRIPS, {}).get(s["name"], {})) else "")
+
     def spotSave_(self, _):
         """Let the runner read where the character stands, while the window waits."""
-        name = str(self.w_name.stringValue()).strip()
-        if not name:
-            return self.s_note.setStringValue_("Give the spot a name first.")
-        if self.runner.running() or self.recover or self.joining or self.placing:
-            return self.s_note.setStringValue_("Stop the macro first.")
-        if not fm.roblox_window() and self.where_command is WHERE:
-            return self.s_note.setStringValue_("Fisch isn't open.")
-        i = self.w_way.indexOfSelectedItem()
-        self.placing = {"name": name, "way": sorted(ft.WHISTLE)[i - 1] if i > 0 else "", "said": None}
+        new = self.new_spot()
+        if not new:
+            return
+        self.placing = {"spot": new, "said": None}
         self.b_here.setEnabled_(False)
-        self.s_note.setStringValue_("Reading the GPS. Leave the mouse alone for a moment.")
+        self.w_note.setStringValue_("Reading the GPS. Leave the mouse alone for a moment.")
         job = self.placing
 
         def work():
@@ -1065,22 +1246,191 @@ class App(F.NSObject):
         m = re.search(r"^SPOT (\[.+\])$", job["said"], re.M)
         if not m:
             missing = re.search(r"^Missing permission.*", job["said"], re.M)
-            return self.s_note.setStringValue_(missing.group(0) if missing else
+            return self.w_note.setStringValue_(missing.group(0) if missing else
                                                "The GPS couldn't be read here. Take one step to the side and try again.")
         x, y, z, facing = json.loads(m.group(1))
-        self.saved["spots"] = [q for q in self.saved["spots"] if q["name"] != job["name"]]
-        self.saved["spots"].append({"name": job["name"], "x": x, "y": y, "z": z, "facing": facing, "way": job["way"]})
-        self.w_name.setStringValue_("")
-        self.keep_setups("Saved %s at %d, %d, %d." % (job["name"], x, y, z))
+        self.keep_spot(dict(job["spot"], x=x, y=y, z=z, facing=facing))
+
+    def traceStart_(self, _):
+        """Record a walk: you play, the runner only watches the GPS."""
+        if self.tracing:
+            return self.trace_end()
+        new = self.new_spot()
+        if not new:
+            return
+        job = {"spot": new, "at": "", "points": 0, "going": False, "ending": 0.0, "lines": collections.deque(), "over": False}
+        try:
+            job["child"] = subprocess.Popen(self.trace_command, cwd=HERE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            start_new_session=True)
+        except OSError:
+            return self.w_note.setStringValue_("The recorder didn't start.")
+
+        def listen():
+            for raw in job["child"].stdout:
+                job["lines"].append(raw.decode("utf-8", "replace").rstrip("\n"))
+            job["child"].wait()
+            job["over"] = True
+        threading.Thread(target=listen, daemon=True).start()
+        self.tracing = job
+        self.w_note.setStringValue_("Getting the GPS out. Wait until it says you can walk.")
+        self.refresh()
+
+    @objc.python_method
+    def trace_end(self):
+        """You are there: the runner reads the last position and hands over the walk."""
+        job = self.tracing
+        if job["going"] and not job["ending"]:
+            job["child"].send_signal(signal.SIGUSR1)
+            job["ending"] = time.time()
+            self.say("One moment, stand still")
+        elif not job["going"]:
+            job["child"].terminate()                # called off before it began
+        self.refresh()
+
+    @objc.python_method
+    def trace_step(self):
+        """From the timer, while a walk is being recorded."""
+        job, route = self.tracing, None
+        while job["lines"]:
+            text = job["lines"].popleft()
+            self.log.append(text)
+            if text == "TRACING":
+                job["going"] = True
+                self.w_note.setStringValue_("Recording. Walk to the spot with the GPS in your hand, look at the water, then press %s."
+                                            % key_text(self.cfg["hotkeys"]["stop"]))
+                self.say("You can walk now")
+            elif text.startswith("TRACE "):
+                _, points, job["at"] = text.split(" ", 2)
+                job["points"] = int(points)
+            elif text.startswith("ROUTE "):
+                route = json.loads(text[6:])
+            elif text.startswith(("Missing permission", "Error")):
+                job["why"] = text
+        if route:
+            job["route"] = route
+        if job["ending"] and not job["over"] and time.time() - job["ending"] > 40:
+            job["child"].kill()
+        if not job["over"] or job["lines"]:
+            return
+        self.tracing = None
+        if job.get("route"):
+            self.keep_spot(dict(job["spot"], **job["route"]))
+            self.say("Saved")
+        else:
+            why = job.get("why") or ("Nothing was saved: the GPS couldn't be read%s. Try again with the GPS in your hand."
+                                     % (" at the end" if job["ending"] else "") if job["going"] or job["ending"] else
+                                     "Nothing was recorded. Stand where the GPS can be read and try again.")
+            self.w_note.setStringValue_(why)
+            self.say("Not saved")
+
+    def tripTest_(self, _):
+        """Go to the picked spot once, from the harbour, and catch a fish there."""
+        s = self.picked_spot()
+        if not s:
+            return
+        if self.runner.running() or self.recover or self.placing or self.tracing:
+            return self.w_note.setStringValue_("Stop the macro first.")
+        self.trip = s["name"]
+        self.do("start")
+        self.w_note.setStringValue_("Going to %s, from Merlin on. The small panel shows how it goes." % s["name"]
+                                    if self.runner.running() else self.message)
 
     def spotRemove_(self, _):
-        i = self.w_spots.indexOfSelectedItem()
-        if 0 <= i < len(self.saved["spots"]):
-            gone = self.saved["spots"].pop(i)["name"]
+        s = self.picked_spot()
+        if s:
+            gone = s["name"]
+            self.saved["spots"] = [q for q in self.saved["spots"] if q["name"] != gone]
             for x in self.saved["setups"]:
                 if x.get("spot") == gone:
                     x["spot"] = ""
-            self.keep_setups("Removed %s." % gone)
+            write_json(SETUPS, self.saved)
+            self.show_setups()
+            self.w_note.setStringValue_("Removed %s." % gone)
+
+    # --- rods
+    @objc.python_method
+    def rod_tab(self):
+        v = self.page()
+        soft = A.NSColor.secondaryLabelColor()
+        baits = sorted({b.strip() for f in read_json(FISH, {}).get("fish", []) for b in f[3].split(",") if b.strip()})
+        box, self.k_table, self.k_rows = table((("Rod", 150), ("Reel", 170), ("Enchant", 104), ("Bait", 74),
+                                                ("Weather", 56), ("Landed", 56)), 8, 206, 708, 198)
+        self.k_rod = combo([], 66, 169, 210, "Rod", "Name of the rod")
+        self.k_reel = popup([t for _, t in fm.REELS], 340, 169, 230, "How its reel works")
+        self.k_enchant = field("", 66, 138, 210, "Enchants you want on it", "like: Lucky, Hasty")
+        self.k_bait = combo(baits, 340, 137, 170, "Bait", "as it is")
+        self.k_sky = popup([t for _, t in SKIES], 580, 137, 136, "Weather to keep")
+        self.k_note = label("", 14, 60, 700, 32, 12, tint=soft, wrap=True)
+        for x in (box, label("Rod", 14, 174, 50, 18, 12.5), self.k_rod, label("Reel", 294, 174, 44, 18, 12.5), self.k_reel,
+                  label("Enchant", 14, 142, 52, 18, 12.5), self.k_enchant, label("Bait", 294, 142, 44, 18, 12.5), self.k_bait,
+                  label("Weather", 520, 142, 58, 18, 12.5), self.k_sky,
+                  button("Save rod", 10, 102, 110, 26, self, "rodSave:"),
+                  button("Back to normal", 120, 102, 140, 26, self, "rodReset:"), self.k_note,
+                  label("Most rods need nothing here. Money and Fish use the enchant, bait and weather unless the setup says "
+                        "otherwise. Quests keep their own enchant and weather. Landed: how many of its last 100 fish it got. "
+                        "Below 85% a rod needs a look.", 14, 8, 700, 48, 12, tint=soft, wrap=True)):
+            v.addSubview_(x)
+        self.k_table.setTarget_(self)
+        self.k_table.setAction_("rodPick:")
+        return v
+
+    @objc.python_method
+    def show_rods(self):
+        self.landed = recent_landing()
+        mine = read_json(RODS, {})
+        names = {q["rod"] for q in self.quests} | set(mine) | set(fm.KNOWN_RODS) | set(self.landed)
+        self.rod_names = sorted(n for n in names if n)
+        rows = []
+        for n in self.rod_names:
+            p, (got, of) = fm.rod_profile(n, mine), self.landed.get(n, (0, 0))
+            share = 100.0 * got / of if of else 0
+            rows.append([n, dict(fm.REELS)[p["reel"]], ", ".join(p["enchant"]) or "as it is", p["bait"] or "as it is",
+                         dict(SKIES)[p["sky"] if p["sky"] in dict(SKIES) else ""],
+                         ("%d%%" % share + (" \u26a0" if share < 85 and of >= 20 else "")) if of else "-"])
+        self.k_rows.rows = rows
+        self.k_table.reloadData()
+        self.k_rod.removeAllItems()
+        self.k_rod.addItemsWithObjectValues_(self.rod_names)
+
+    def rodPick_(self, _):
+        i = self.k_table.selectedRow()
+        if 0 <= i < len(self.rod_names):
+            name = self.rod_names[i]
+            p, (got, of) = fm.rod_profile(name), self.landed.get(name, (0, 0))
+            self.k_rod.setStringValue_(name)
+            self.k_reel.selectItemAtIndex_([k for k, _ in fm.REELS].index(p["reel"]))
+            self.k_enchant.setStringValue_(", ".join(p["enchant"]))
+            self.k_bait.setStringValue_(p["bait"])
+            self.k_sky.selectItemAtIndex_([k for k, _ in SKIES].index(p["sky"]) if p["sky"] in dict(SKIES) else 0)
+            self.k_note.setStringValue_(" ".join(x for x in (
+                p["notes"], "It got %d of its last %d fish." % (got, of) if of else "No fish with it yet.") if x))
+
+    def rodSave_(self, _):
+        name = str(self.k_rod.stringValue()).strip()
+        if not name:
+            return self.k_note.setStringValue_("Pick a rod first.")
+        same = next((n for n in self.rod_names if n.lower() == name.lower()), name)
+        wanted = [w.strip() for w in str(self.k_enchant.stringValue()).split(",") if w.strip()]
+        odd = [w for w in wanted if not re.fullmatch(r"[A-Za-z' ]{3,24}", w)]
+        if odd:
+            return self.k_note.setStringValue_("That is no enchant: %s" % ", ".join(odd))
+        mine = read_json(RODS, {})
+        new = {"reel": fm.REELS[self.k_reel.indexOfSelectedItem()][0], "enchant": wanted,
+               "bait": str(self.k_bait.stringValue()).strip(), "sky": SKIES[self.k_sky.indexOfSelectedItem()][0]}
+        if new["reel"] == fm.KNOWN_RODS.get(same, {}).get("reel"):
+            new["reel"] = ""                        # that is what it does anyway
+        mine[same] = {k: v for k, v in new.items() if v}
+        write_json(RODS, {k: v for k, v in mine.items() if v})
+        self.show_rods()
+        self.k_note.setStringValue_("Saved %s. It counts from the next Start." % same)
+
+    def rodReset_(self, _):
+        name, mine = str(self.k_rod.stringValue()).strip(), read_json(RODS, {})
+        if mine.pop(name, None) is None:
+            return self.k_note.setStringValue_("Nothing was changed for %s." % name if name else "Pick a rod first.")
+        write_json(RODS, mine)
+        self.show_rods()
+        self.k_note.setStringValue_("%s is back to normal." % name)
 
     # --- money
     @objc.python_method
@@ -1183,9 +1533,14 @@ class App(F.NSObject):
         if item.identifier() == "Fish":
             self.show_fish()
         elif item.identifier() == "Stats":
-            self.stats_view.setString_(stats_text(*catch_stats()))
-        elif item.identifier() == "Setups":
+            rods, days = catch_stats()
+            diary = read_json(DAYS, {})
+            self.stats_view.setString_(days_text(diary if isinstance(diary, dict) else {}, days["each"]) + "\n" +
+                                       stats_text(rods, days))
+        elif item.identifier() in ("Setups", "Routes"):
             self.show_setups()
+        elif item.identifier() == "Rods":
+            self.show_rods()
 
     @objc.python_method
     def run_tab(self):
@@ -1360,7 +1715,10 @@ class App(F.NSObject):
     def do(self, what):
         if self.recording:
             return
-        r = self.runner
+        r, trip = self.runner, self.trip
+        self.trip = ""
+        if self.tracing:                            # Stop means: I'm there
+            return self.trace_end() if what == "stop" else self.say("Press Stop when you are at the spot")
         if self.recover:
             if what != "stop":
                 return self.say("Opening the game again. Press Stop to cancel")
@@ -1379,7 +1737,7 @@ class App(F.NSObject):
                 return self.say("Updating, one moment")
             if self.placing:
                 return self.say("Reading where you stand, one moment")
-            if self.cfg["mode"] == "lineup" and not self.lineup:
+            if self.cfg["mode"] == "lineup" and not self.lineup and not trip:
                 self.message = "Error: the line-up is empty. Fill it under Quests and settings"
                 self.refresh()
                 return
@@ -1398,8 +1756,9 @@ class App(F.NSObject):
             self.status.caught = self.status.lost = 0
             self.status.doing = "Going to the water"
             self.place_panel()
-            r.start()
-            self.say("Macro started")
+            r.start(command=self.trip_command + [trip] if trip else None)
+            self.testing = bool(trip)
+            self.say("Test trip started" if trip else "Macro started")
         elif what == "pause":
             if not r.running():
                 return self.say("Not running")
@@ -1424,6 +1783,8 @@ class App(F.NSObject):
                 r.paused = self.status.paused
             if self.record and self.record.line(text, self.status):
                 self.keep_run()
+            if self.record:
+                self.new_day(text)
             if text.strip():
                 self.log.append(text)
                 new += 1
@@ -1438,11 +1799,17 @@ class App(F.NSObject):
             self.say("Macro stopped" if self.status.doing[:5] not in ("Error", "Missi") else self.status.doing)
             self.status.paused = False
             self.load_quests()
+            if self.testing:
+                self.testing = False
+                self.show_setups()
+                self.w_note.setStringValue_(self.status.doing[:1].upper() + self.status.doing[1:])
         self.was_running = now
         if self.joining:
             self.join_step()
         if self.placing and self.placing["said"] is not None:
             self.spot_read()
+        if self.tracing:
+            self.trace_step()
         if self.recover:
             self.recovering()
         if self.repo and not now and not self.recover and time.time() - self.looked > 6 * 3600 and not self.new:
@@ -1508,6 +1875,12 @@ class App(F.NSObject):
     def reopen(self, why, wait):
         """Stop the runner, join the private server again, and go on with the same quest."""
         self.gone, self.status.rejoin = 0, False
+        if self.testing:                            # opened again, it would start on the quests
+            self.why_ended = "Error: %s, so the test trip ended" % (why[:1].lower() + why[1:] if why[:5] != "Fisch" else why)
+            if self.runner.running():
+                return self.runner.stop()
+            self.status.doing = self.why_ended
+            return self.end_run()
         url, now = server_url(saved_server()), time.time()
         often = len(self.reopened) == 4 and now - self.reopened[0] < 3600
         if not url or often:
@@ -1559,6 +1932,31 @@ class App(F.NSObject):
 
     # --- the summary, and the buffs
     @objc.python_method
+    def new_day(self, text):
+        """After a line from the runner: the diary, the game's count, and what you should hear about."""
+        got = self.status.mastery
+        if got and list(got) != self.cfg.get("mastery"):
+            self.cfg["mastery"] = list(got)
+            self.save()
+            self.show_total()
+        try:
+            keep_day(self.record, self.status)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass                                    # a damaged diary mustn't stop anything
+        if "loses too many fish" in text:
+            self.say("%s loses too many fish. Going on with the next quest" % self.status.rod)
+        elif "keeps failing" in text:
+            self.say("A route keeps failing. Record that walk again")
+
+    @objc.python_method
+    def show_total(self):
+        """How many mastery quests are finished: the game's own count once it has been read, else our list."""
+        counted = [q for q in self.finished if q[0] not in LIMITED]
+        total, goal = self.cfg.get("mastery") or (self.cfg["mastery_before"] + len(counted), self.cfg["mastery_goal"])
+        set_text(self.p_total, "Mastery quests: %d of %d" % (total, goal))
+        self.p_total_bar.setDoubleValue_(min(1.0, total / float(goal)))
+
+    @objc.python_method
     def keep_run(self):
         self.record.d["ended"] = time.time()
         self.last_run = self.record.d
@@ -1597,7 +1995,13 @@ class App(F.NSObject):
     @objc.python_method
     def refresh(self):
         r, s = self.runner, self.status
-        if self.recover:
+        t = self.tracing
+        if t:
+            state, tint = "Recording" if t["going"] and not t["ending"] else "One moment", RED if t["going"] else AMBER
+            doing = ("Saving the walk, stand still" if t["ending"] else "Getting the GPS out" if not t["going"] else
+                     "I can't see the GPS. Hold it in your hand" if t["at"] == "no GPS" else
+                     "Walk to the spot, then press %s. %d points so far" % (key_text(self.cfg["hotkeys"]["stop"]), t["points"]))
+        elif self.recover:
             state, tint, doing = "Reopening", AMBER, self.message
         elif r.stopping:
             state, tint, doing = "Stopping", AMBER, "Letting go of all keys"
@@ -1639,7 +2043,7 @@ class App(F.NSObject):
         set_text(self.p_sky, "Sky: " + s.sky if s.sky else "")
         k = self.cfg["hotkeys"]
         if not r.running():
-            what, look, tint, key, on = "Start", "play", MINT, "start", not self.recover
+            what, look, tint, key, on = "Start", "play", MINT, "start", not self.recover and not t
         elif r.paused:
             what, look, tint, key, on = "Resume", "play", MINT, "pause", not r.stopping
         else:
@@ -1647,8 +2051,9 @@ class App(F.NSObject):
         self.b_main.wear(look, tint)
         set_text(self.p_main, "%s  \u00b7  %s" % (what, key_text(k[key])))
         set_text(self.p_stop, key_text(k["stop"]))
-        for b, text, on in ((self.b_main, what, on), (self.b_join, "Join Fisch", not r.running() and not self.recover),
-                            (self.b_stop, "Stop", bool(self.recover) or r.running() and not r.stopping)):
+        for b, text, on in ((self.b_main, what, on), (self.b_join, "Join Fisch", not r.running() and not self.recover and not t),
+                            (self.b_trace, "I'm there, save it" if t and t["going"] else "Cancel" if t else "Record the walk", not (t and t["ending"])),
+                            (self.b_stop, "Stop", bool(self.recover) or bool(t and not t["ending"]) or r.running() and not r.stopping)):
             if b.title() != text:
                 b.setTitle_(text)
                 b.setAccessibilityLabel_(text)
@@ -1678,10 +2083,7 @@ class App(F.NSObject):
         self.quests = read_json(QUESTS, [])
         done = [tuple(d) for d in read_json(DONE, [])]
         self.finished = set(done)
-        counted = [q for q in self.finished if q[0] not in LIMITED]
-        total, goal = self.cfg["mastery_before"] + len(counted), self.cfg["mastery_goal"]
-        set_text(self.p_total, "Mastery quests: %d of %d" % (total, goal))
-        self.p_total_bar.setDoubleValue_(min(1.0, total / float(goal)))
+        self.show_total()
         self.rows = [q for q in self.quests if (q["rod"], q["quest"]) not in self.finished]
         self.rows += [q for q in self.quests if (q["rod"], q["quest"]) in self.finished]
         self.table.reloadData()
@@ -1939,6 +2341,8 @@ class App(F.NSObject):
 
     def applicationShouldTerminate_(self, _):
         self.recover = None
+        if self.tracing and not self.tracing["over"]:
+            self.tracing["child"].terminate()
         if self.runner.running():                   # let it put the keys down first
             self.leaving = True
             self.runner.stop()
