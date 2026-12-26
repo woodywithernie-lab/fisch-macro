@@ -14,6 +14,7 @@ import collections
 import csv
 import ctypes
 import fcntl
+import io
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 
 import AppKit as A
 import Foundation as F
@@ -48,6 +50,24 @@ RODS = fm.RODS_PATH                                 # what you set for a rod you
 SKIES = [("", "Any"), ("night", "Night"), ("day", "Day"), ("aurora", "Aurora")]
 FISH = os.path.join(HERE, "fisch_fish.json")
 CATCHES = os.path.join(HERE, "catch_log.csv")
+REELS = os.path.join(HERE, "reels.jsonl")           # every look at some rods' reels; see reels_zip()
+REELS_GUIDE = """Recorded reels from the Fisch macro (Duskwire and Requiem).
+
+reels.csv: one row per reel. looks.csv: one row per look at the screen. mouse.csv: one row per press or release.
+"reel" is the same number in all three. Times are seconds since the reel began, all from one clock.
+Places (fish, bar) are parts of the track: 0 is its left end, 1 its right end. Bar width = bar_right - bar_left.
+Empty means it wasn't seen in that look. "dim" is the bar while the fish is outside it.
+Values are as they were seen, before the macro guesses anything. Exception: progress.
+button_down: the state during that look. wants_button_down: what the macro decided after it.
+planned_switch_s: when it planned to press or release before the next look (the real time is in mouse.csv).
+
+Mind these:
+- The game never says whether a catch was perfect. "looks_with_fish_inside" = 1 only means the fish was inside at every
+  look. Between two looks it can slip out unseen, and a misread look can count as a slip.
+- game_text is the game's own line about the fish. Duskwire's Chaotic fish are far more common after a perfect
+  catch (30% normally, 97% after a perfect one, says the wiki), so its share gives a second estimate.
+- The time a click needs to reach the game isn't recorded. It shows as the delay between mouse.csv and the bar turning.
+"""
 MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("lineup", "Line-up")]
 DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish")]
 UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
@@ -350,6 +370,43 @@ def catch_stats(path=CATCHES, now=None):
     except OSError:
         pass
     return rods, days
+
+
+def reels_zip(out, paths=(REELS + ".old", REELS), most=400):
+    """Pack the newest recorded reels as plain tables, for someone else to look at. Returns how many."""
+    reels = collections.deque(maxlen=most)
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for row in f:
+                    try:
+                        r = json.loads(row)
+                        r["looks"][0], r["mouse"], r["rod"]
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue                    # cut off, or not a reel
+                    reels.append(r)
+        except OSError:
+            pass
+    if not reels:
+        return 0
+    tables = [io.StringIO() for _ in range(3)]
+    each, looks, mouse = [csv.writer(t) for t in tables]
+    each.writerow(["reel", "time", "rod", "result", "seconds", "looks_with_fish_inside", "game_text", "track_px",
+                   "learned_accel_hold", "learned_accel_release", "time_of_day", "weather", "event"])
+    looks.writerow(["reel", "look_start_s", "picture_taken_s", "picture_read_s", "fish", "bar_left", "bar_right",
+                    "dim_bar_left", "dim_bar_right", "progress", "button_down", "wants_button_down", "planned_switch_s"])
+    mouse.writerow(["reel", "sent_s", "done_s", "button_down"])
+    for n, r in enumerate(reels, 1):
+        each.writerow([n, r.get("time"), r["rod"], r.get("result"), r.get("seconds"), r.get("inside"), r.get("line"),
+                       r.get("track")] + list(r.get("accel") or ["", ""]) + list(r.get("sky") or ["", "", ""]))
+        looks.writerows([n] + list(v) for v in r["looks"])
+        mouse.writerows([n] + list(v) for v in r["mouse"])
+    with zipfile.ZipFile(out + ".new", "w", zipfile.ZIP_DEFLATED) as z:
+        for name, t in zip(("reels.csv", "looks.csv", "mouse.csv"), tables):
+            z.writestr(name, t.getvalue())
+        z.writestr("READ_ME.txt", REELS_GUIDE)
+    os.replace(out + ".new", out)
+    return len(reels)
 
 
 def recent_landing(path=CATCHES, most=100):
@@ -1535,7 +1592,26 @@ class App(F.NSObject):
     @objc.python_method
     def stats_tab(self):
         v, self.stats_view = self.text_page("Stats", A.NSFont.userFixedPitchFontOfSize_(12))
+        self.stats_view.enclosingScrollView().setFrame_(A.NSMakeRect(8, 44, 708, 360))
+        self.reels_note = label("Duskwire's and Requiem's reels are recorded, look by look.", 176, 12, 540, 18, 12)
+        for part in (button("Pack recorded reels", 8, 8, 160, 26, self, "packReels:"), self.reels_note):
+            v.addSubview_(part)
         return v
+
+    def packReels_(self, _):
+        out = os.path.join(HERE, "Fisch reels.zip")
+        try:
+            n = reels_zip(out)
+        except (OSError, ValueError, TypeError) as e:
+            return self.reels_note.setStringValue_("That didn't work: %s" % e)
+        if not n:
+            return self.reels_note.setStringValue_("Nothing recorded yet. It starts with the next Duskwire or Requiem fish.")
+        self.reels_note.setStringValue_("The newest %d reels are in Fisch reels.zip, shown in the Finder." % n)
+        self.show_file(out)
+
+    @objc.python_method
+    def show_file(self, path):
+        A.NSWorkspace.sharedWorkspace().selectFile_inFileViewerRootedAtPath_(path, "")
 
     def tabView_didSelectTabViewItem_(self, _, item):
         if item.identifier() == "Fish":

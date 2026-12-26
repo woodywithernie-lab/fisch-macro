@@ -733,6 +733,17 @@ class Traveler(fm.Macro):
                             area[1] + area[3] * (1 - b.origin.y - b.size.height / 2.0)))
         return out
 
+    def catch_line(self):
+        """The game's own words about the fish just caught, with its mutation. "" if it can't be read."""
+        for wait in (0, 0.3):
+            time.sleep(wait)
+            if self.interrupted():
+                break
+            words = self.read(CAUGHT_LINE, 2)
+            if caught_line(words):
+                return " ".join(t for t, _, _ in words)[:160]
+        return ""
+
     def says_caught(self):
         """True if the game says "You just caught a ..." after a reel. The line is hidden while
         reeling, so it can't be the one of the fish before."""

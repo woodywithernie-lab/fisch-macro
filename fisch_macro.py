@@ -1022,6 +1022,8 @@ KNOWN_RODS = {                                      # "pink": see pink_strip(), 
 RODS_PATH = os.path.join(HERE, "rods.json")         # what you set yourself: {"rod": {"reel": ..., "bait": ...}}
 TAP_GAP, TAP_LEAST = 400, 0.30                      # Requiem: first interval between press and release in ms, and
 TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds being away from the fish
+REELS_LOG = os.path.join(HERE, "reels.jsonl")        # every look at Duskwire's and Requiem's reels; see keep_film()
+REELS_MOST = 25000000                               # bytes; then it starts a new file and keeps the last one
 TAP_LOG = os.path.join(HERE, "tap_log.csv")         #   the fastest it tries in seconds; see learn_taps()
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
@@ -1420,6 +1422,7 @@ class Screen(object):
         region = {"left": int(round(left)), "top": int(round(top)),
                   "width": max(1, int(round(width))), "height": max(1, int(round(height)))}
         shot = self.sct.grab(region)
+        self.shot_at = time.time()                  # the picture is from just before this
         return shot, shot.size.width / float(region["width"])  # scale > 1 on Retina
 
 
@@ -1587,6 +1590,7 @@ class Macro(object):
         self.blood = False
         self.sky = {"event": None, "weather": None, "time": None, "surge": None}
         self.trace = None
+        self.film = self.clicks = None              # see keep_film()
         self.bar_known = None                       # the bar's width in this reel
         self.halted = False
         self.click_time = 0.13                      # menus miss shorter clicks when the game is slow
@@ -1645,10 +1649,16 @@ class Macro(object):
                 self.in_front, self.last_front_check = roblox_in_front(), time.time()
             if not self.in_front:
                 return
+            t = time.time()
             self.mouse.press(mouse.Button.left)
         elif not down and self.holding:
+            t = time.time()
             self.mouse.release(mouse.Button.left)
+        else:
+            t = None
         self.holding = down
+        if t and self.clicks is not None:
+            self.clicks.append((t, time.time(), int(down)))
 
     def plan_turn(self, when):
         """Switch the mouse button at this time, even while the next picture is being taken."""
@@ -2015,6 +2025,8 @@ class Macro(object):
             ctl.remember(self.learned)
         start = last_seen = time.time()
         self.trace = [] if c.get("_trace") else None
+        self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") else (None, None)
+        self.film_from = start
         frames = inside = tracked = 0
         progress_hist = []
         fish_v = bar_v = 0.0
@@ -2041,6 +2053,9 @@ class Macro(object):
                     was_held = self.holding
             now = time.time()
             frames += 1
+            if self.film is not None:               # what it saw, before anything is guessed
+                self.film.append([t0, getattr(self.scr, "shot_at", now), now, rd.fish, rd.bar, rd.dim, rd.progress,
+                                  int(self.holding), None, None])
             if rd.bar is not None:
                 bar_w = rd.bar[1] - rd.bar[0]
                 if len(widths) < 5:
@@ -2126,6 +2141,8 @@ class Macro(object):
             else:
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time())
             self.hold(want)
+            if self.film:
+                self.film[-1][6], self.film[-1][8], self.film[-1][9] = rd.progress, int(want), ctl.turn
             if taps and self.holding != was_held:
                 edges.append([time.time(), on_fish, None])
                 was_held = self.holding
@@ -2292,6 +2309,9 @@ class Macro(object):
                     "the look before" % (s[0], s[1], s[3] - s[2] if s[2] is not None else 0),
                     stats["fps"], stats["unseen"][0], stats["unseen"][1]), flush=True)
             self.log_catch(r, stats)
+            rest = time.time() + self.wait
+            if self.film:
+                self.keep_film(r, stats, self.catch_line() if r == "caught" else "")
             if self.trace:
                 with open(c["_trace"], "a") as f:
                     f.write(json.dumps({"rod": c.get("rod_name", ""), "result": r, "left": self.geom[0],
@@ -2310,7 +2330,38 @@ class Macro(object):
                 say(c, "Lost %d in a row without a catch. Stopping this round." % self.lost)
                 break
             self.after_catch = True
-            time.sleep(self.wait)
+            time.sleep(max(0.0, rest - time.time()))
+
+    def keep_film(self, result, stats, line):
+        """Write down everything about this reel, to compare the simulator with the real game.
+        Places are parts of the track (0 is its left end), times are seconds since the reel began."""
+        left, wide, t = self.geom[0], float(self.geom[1] - self.geom[0]), self.film_from
+
+        def at(v):
+            return None if v is None else round((v - left) / wide, 4)
+
+        def sec(v):
+            return None if v is None else round(v - t, 4)
+        looks = [[sec(a), sec(b), sec(c), at(fish), at(bar and bar[0]), at(bar and bar[1]), at(dim and dim[0]),
+                  at(dim and dim[1]), None if p is None else round(p, 4), held, want, sec(turn)]
+                 for a, b, c, fish, bar, dim, p, held, want, turn in self.film]
+        reel = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "rod": self.cfg.get("rod_name", ""), "result": result,
+                "seconds": round(stats["seconds"], 2), "inside": round(stats["inside"], 4), "line": line,
+                "track": wide, "accel": [round(stats["a_hold"], 3), round(stats["a_rel"], 3)],
+                "sky": [self.sky["time"], self.sky["weather"], self.sky["event"]],
+                "looks": looks, "mouse": [[sec(a), sec(b), d] for a, b, d in self.clicks]}
+        self.film = self.clicks = None
+        try:
+            if os.path.exists(REELS_LOG) and os.path.getsize(REELS_LOG) > REELS_MOST:
+                os.replace(REELS_LOG, REELS_LOG + ".old")
+            with open(REELS_LOG, "a") as f:
+                f.write(json.dumps(reel, separators=(",", ":")) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def catch_line(self):
+        """Hook for fisch_travel.py: what the game says about the fish just caught."""
+        return ""
 
     def says_caught(self):
         """Hook for fisch_travel.py, which can read the game's "You just caught a ..." line."""
