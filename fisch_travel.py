@@ -1561,7 +1561,13 @@ class Traveler(fm.Macro):
                 trail.append(tuple(round(v) for v in pos[:3]))
                 dist = math.hypot(tx - pos[0], tz - pos[2])
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
-                if dist < ((8 if self.blurry else near) if final else 14):
+                close = (8 if self.blurry else near) if final else 14
+                if dry and not final and pos[1] < self.sea and math.hypot(tx - FOOT[0], tz - FOOT[1]) < 5:
+                    # In the water at the foot of the deck: only right there it can jump up. From
+                    # further off it ends up under the planks.
+                    tx, tz = FOOT
+                    dist, close = math.hypot(tx - pos[0], tz - pos[2]), 7 if self.blurry else 4
+                if dist < close:
                     break
                 swims = swims + 1 if pos[1] < self.sea else 0
                 if dry and swims >= (6 if final else 12):              # it can't climb out next to the deck

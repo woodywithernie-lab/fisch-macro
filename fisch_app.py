@@ -81,8 +81,8 @@ Mind these:
   catch (30% normally, 97% after a perfect one, says the wiki), so its share gives a second estimate.
 - The time a click needs to reach the game isn't recorded. It shows as the delay between mouse.csv and the bar turning.
 """
-MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("lineup", "Line-up")]
-DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish")]
+MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("buffs", "Buffs"), ("lineup", "Line-up")]
+DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("buffs", "Lullaby buffs")]
 UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
          ("quests", "this many quests"), ("money", "this many C$ earned")]
 LEFT = 6.0                                          # seconds between leaving the game and joining it again
@@ -913,9 +913,9 @@ class App(F.NSObject):
         self.p_state = label("Stopped", 12, 516, w, 20, 14, True)
         self.b_modes = []
         for i, (mode, title) in enumerate(MODES):
-            b = face(title, 8 + i * 48, 484, 46, 24, self, "mode:")
+            b = face(title, 5 + i * 39, 484, 38, 24, self, "mode:")
             b.setTag_(i)
-            b.size = 10.5
+            b.size = 9
             b.setAccessibilityLabel_("Mode: " + title)
             self.b_modes.append(b)
             v.addSubview_(b)
@@ -2152,13 +2152,13 @@ class App(F.NSObject):
         self.p_state.setTextColor_(tint)
         set_text(self.p_doing, doing)
         rod, quest = s.rod or "No quest yet", s.quest
-        free = quest in ("Making money", "Just fishing")
+        free = quest in ("Making money", "Just fishing", "Lullaby buffs")
         mode = self.cfg["mode"]
         if not r.running() and not self.recover and (mode != "quests" or free):     # what Start will do
-            rod = dict(MODES)[mode] if mode in ("quests", "lineup") else self.cfg["setup"] or "The rod you hold"
+            rod = dict(MODES)[mode] if mode in ("quests", "lineup") else "Lullaby" if mode == "buffs" else self.cfg["setup"] or "The rod you hold"
             quest = ("%d step%s, one after the other" % (len(self.lineup), "" if len(self.lineup) == 1 else "s")
                      if mode == "lineup" else "Your quest list" if mode == "quests" else "Making money" if mode == "money"
-                     else "Just fishing")
+                     else "Lullaby buffs" if mode == "buffs" else "Just fishing")
             free = True
         set_text(self.p_rod, rod)
         set_text(self.p_quest, quest)

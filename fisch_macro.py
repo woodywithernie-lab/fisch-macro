@@ -254,7 +254,7 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red", "dark")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
@@ -262,6 +262,7 @@ class Reading(object):
         self.raw = None           # Duskwire: both edges as found, before the known width is used, how clear they
                                   # were, and how many marks looked like the fish
         self.notes, self.red = (), False    # see aria_strip()
+        self.dark = None          # Remembrance's second fish, see pair_strip()
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -457,52 +458,390 @@ def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
     return Reading(fish, edges if lit else None, progress, None if lit else edges)
 
 
-def pink_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
-    """
-    Fabulous Rod: the bar is white with a touch of pink while the fish is inside and see-through
-    dark red without it; the fish marker is a plain mauve line, without an outline, on the bar
-    and on the dark track alike. Read above and below the middle, where there are no arrows.
-    Returns a Reading. What isn't there is None in it.
-    """
-    def solid(on):
-        run = _largest_run(on, 12 * scale)
-        if run and 0.07 * track_w <= (run[1] - run[0]) / scale <= 0.92 * track_w \
-                and sum(1 for i in on if run[0] <= i <= run[1]) >= 0.7 * (run[1] - run[0]):
-            return run
-        return None
+DRAWN_NEAR = 26                                     # how far a point's brightness may be off
+DRAWN_TABLES = {}
 
-    def both(runs):
-        """The same piece on both rows, or None."""
-        if None in runs or any(abs(a - b) > 0.03 * w for a, b in zip(*runs)):
+
+def drawn_marks(rgb, w, h, a, b, y, k, points):
+    """How well a drawing fits at each column from a to b: 0 to 1. points: (dx, dy, green) at 402 px of track; k: the size here."""
+    pad, n, rows, total = int(30 * k) + 2, b - a, {}, 0
+    if n <= 0:
+        return []
+    count = 0
+    for dx, dy, v in points:
+        row = y + int(round(dy * k))
+        if not 0 <= row < h:
+            continue
+        line = rows.get(row)
+        if line is None:
+            line = rows[row] = b"\0" * pad + rgb[(row * w + a) * 3 + 1:(row * w + b) * 3:3] + b"\0" * pad
+        table = DRAWN_TABLES.get(v)
+        if table is None:
+            table = DRAWN_TABLES[v] = bytes(1 if abs(g - v) <= DRAWN_NEAR else 0 for g in range(256))
+        at = pad + int(round(dx * k))
+        total += int.from_bytes(line[at:at + n].translate(table), "little")     # all columns at once
+        count += 1
+        if count == 255:
+            break
+    return [c / float(count) for c in total.to_bytes(n + 1, "little")[:n]] if count >= 0.6 * len(points) else []
+
+
+def drawn_ends(rgb, w, h, a, b, y, k, art, fish, track):
+    """The bar by the two thin light lines at its ends, a known width apart."""
+    lo, hi = art["rows"]
+    rows = [r for r in range(int(round(y + lo * k)), int(round(y + hi * k)) + 1) if 0 <= r < h]
+    side, n = max(2, int(round(3 * k))), b - a
+    edge = [0] * n
+    for r in rows:
+        v = rgb[(r * w + a) * 3 + 1:(r * w + b) * 3:3]
+        for i in range(side, n - side):
+            if v[i] - v[i - side] >= 5 and v[i] - v[i + side] >= 5:
+                edge[i] += 1
+    edge = [max(edge[max(0, i - 1):i + 2]) / float(max(1, len(rows))) for i in range(n)]
+    wide, best = art["bar"] * track, None
+    for d in range(int(wide - 3 * k), int(wide + 3 * k) + 2):
+        for i in range(0, n - d):
+            p, q = edge[i], edge[i + d]
+            if p + q >= 1.2 and min(p, q) >= 0.3 and (best is None or (p + q, -abs(d - wide)) > best[0]):
+                best = ((p + q, -abs(d - wide)), i, i + d)
+    # the marker hides a line it stands on; anything else has to be there nearly whole
+    if best and all(edge[e] >= 0.7 or (fish is not None and abs(e - fish) <= 7 * k) for e in best[1:]):
+        return best[1:]
+
+
+def drawn_fill(rgb, w, h, a, b, y, k, art, fish):
+    """The bar by its lighter colour, on a few rows above and below the shiny middle."""
+    inset = int(round(12 * k))                      # the picture shows a little more than the track
+    n, rows = b - a, [y + int(round(d * s * k)) for d in art["rows"] for s in (-1, 1)]
+    lit = [0] * n
+    table = bytes(1 if v >= art["fill"] else 0 for v in range(256))
+    for r in rows:
+        if not 0 <= r < h:
             return None
-        return left + sum(r[0] for r in runs) / 2.0 / scale, left + sum(r[1] for r in runs) / 2.0 / scale
+        for i, v in enumerate(rgb[(r * w + a) * 3 + 1:(r * w + b) * 3:3].translate(table)):
+            lit[i] += v
+    lit = [v * 3 >= 2 * len(rows) for v in lit]
+    for i in range(n):
+        if i < inset - 2 or i >= n - inset + 2:
+            lit[i] = False
+        elif fish is not None and abs(i - fish) <= 9 * k:
+            lit[i] = None                           # the marker: says nothing
+    best, i = None, 0
+    while i < n:                                    # the longest stretch, small dark marks allowed
+        if not lit[i]:
+            i += 1
+            continue
+        j, last, dark = i, i, 0
+        while j < n and dark <= 8 * k:
+            if lit[j]:
+                last, dark = j, 0
+            elif lit[j] is False:
+                dark += 1
+            j += 1
+        if best is None or last - i > best[1] - best[0] - 1:
+            best = (i, last + 1)
+        i = max(j, last + 1)
+    if best is None:
+        return None
+    seen = [v for v in lit[best[0]:best[1]] if v is not None]
+    rest = [v for v in lit[inset:best[0]] + lit[best[1]:n - inset] if v is not None]
+    if 0.25 * n <= best[1] - best[0] <= 0.65 * n and sum(seen) >= 0.8 * len(seen) and sum(rest) <= 0.25 * len(rest):
+        return best
 
-    found, reds, whites = [], [], []
-    for y in (rows[0], rows[2]):
-        row = _row(rgb, w, y)
-        whites.append(solid([i for i, p in enumerate(row) if min(p) >= 212]))
-        reds.append(solid([i for i, (r, g, b) in enumerate(row) if 60 <= r <= 150 and r - g >= 23 and r - b >= 19]))
-        out, start = [], None
-        for i in range(w + 1):
-            on = False
-            if i < w:
-                r, g, b = row[i]
-                on = 105 <= g <= 222 and 7 <= r - g <= 45 and 7 <= b - g <= 45
-            if on and start is None:
-                start = i
-            elif not on and start is not None:
-                if 2 * scale <= i - start <= 11 * scale and start > 2 * scale and i < w - 2 * scale:
-                    out.append((start + i - 1) / 2.0)
-                start = None
-        found.append(out)
-    same = [x for x in found[0] if any(abs(x - y) <= 2.5 * scale for y in found[1])]
-    lit = both(whites)
-    cx, progress = w / 2.0, None
-    x0, x1 = max(0, int(cx - PROG_HALF * track_w * scale)), min(w, int(cx + PROG_HALF * track_w * scale))
-    for y in range(prog_row, min(h, prog_row + int(2 * scale) + 1)):               # it is only a few px high
-        row = _row(rgb, w, y, x0, x1)
-        progress = max(progress or 0.0, sum(1 for p in row if min(p) >= 185) / float(max(1, len(row))))
-    return Reading(left + same[0] / scale if len(same) == 1 else None, lit, progress, None if lit else both(reds))
+
+def drawn_strip(rgb, w, h, scale, left, track, y, art):
+    """
+    Rods with a reel drawn just for them (Black Fairy: a guitar with a dagger for the fish): the fish
+    is found by its drawing, the bar by the two thin light lines at its ends. art: see ART.
+    left: screen x of the picture's edge; track: its ends on the screen; y: the row of the reel's middle.
+    """
+    tw = track[1] - track[0]
+    k = scale * tw / 402.0
+    a, b = max(0, int(round((track[0] - left) * scale - 12 * k))), min(w, int(round((track[1] - left) * scale + 12 * k)))
+    marks = drawn_marks(rgb, w, h, a, b, y, k, art["fish"])
+    fish = None
+    if marks:
+        top = max(marks)
+        peak = marks.index(top)
+        far = [m for i, m in enumerate(marks) if abs(i - peak) > 9 * k]
+        if top >= 0.75 and top - max(far or [0]) >= 0.2:
+            near = [i for i in range(max(0, peak - 3), min(len(marks), peak + 4)) if marks[i] >= top - 0.03]
+            fish = left + (a + sum(near) / float(len(near)) + 0.5) / scale
+    if "fill" in art:
+        bar = drawn_fill(rgb, w, h, a, b, y, k, art, None if fish is None else (fish - left) * scale - a)
+        bar = bar and (left + (a + bar[0]) / scale, left + (a + bar[1]) / scale)
+    else:
+        bar = drawn_ends(rgb, w, h, a, b, y, k, art, None if fish is None else (fish - left) * scale - a, tw * scale)
+        bar = bar and (left + (a + bar[0] + 0.5) / scale, left + (a + bar[1] + 0.5) / scale)
+    seen, (row, half) = [], art["progress"]
+    mid = (track[0] + track[1]) / 2.0 - left
+    x0, x1 = max(0, int((mid - half * tw) * scale)), min(w, int((mid + half * tw) * scale))
+    ch, least = art.get("color", (1, 62))
+    table = bytes(1 if v >= least else 0 for v in range(256))
+    for r in range(int(round(y + (row - 2) * k)), min(h, int(round(y + (row + 2) * k)) + 1)):
+        seg = rgb[(r * w + x0) * 3 + ch:(r * w + x1) * 3:3].translate(table)
+        first = seg.find(1, 0, int(8 * k))
+        end = seg.find(b"\0" * int(2 * k + 1), max(first, 0)) if first >= 0 else 0
+        seen.append((len(seg) if end < 0 else end) / float(max(1, len(seg))))
+    progress = sorted(seen)[len(seen) // 2] if seen else None       # one row may lie beside the line
+    return Reading(fish, bar, progress, None)
+
+
+# What drawn_strip() looks for, at 402 px of track. "fish": points of the marker (dx, dy from the reel's middle, green);
+# "bar": its width in track widths; "rows": where its end lines are; "progress": row and half width; "tall": the picture.
+ART = {
+    "Blade Of Glorp": {"glow": True, "tall": (0.06, 0.08)},                 # see glow_strip()
+    "Black Fairy": {"bar": 0.387, "rows": (-7, 8), "progress": (29, 0.274), "tall": (0.25, 0.1), "fish": (
+        (-2, -88, 78), (0, -88, 51), (-4, -86, 72), (-2, -86, 96), (0, -86, 48), (2, -86, 51), (-6, -84, 83),
+        (-4, -84, 70), (-2, -84, 65), (0, -84, 41), (2, -84, 39), (4, -84, 59), (-6, -82, 63), (-4, -82, 53),
+        (-2, -82, 58), (0, -82, 43), (2, -82, 41), (4, -82, 43), (-6, -80, 54), (-4, -80, 34), (-2, -80, 62),
+        (0, -80, 36), (2, -80, 31), (4, -80, 19), (6, -80, 57), (-10, -78, 102), (-8, -78, 106), (-6, -78, 55),
+        (-4, -78, 46), (-2, -78, 62), (0, -78, 37), (2, -78, 30), (4, -78, 19), (6, -78, 36), (8, -78, 70),
+        (-10, -76, 92), (-8, -76, 98), (-6, -76, 76), (-4, -76, 99), (-2, -76, 67), (0, -76, 39), (2, -76, 29),
+        (4, -76, 17), (6, -76, 30), (8, -76, 47), (-10, -74, 103), (-8, -74, 78), (-6, -74, 36), (-4, -74, 53),
+        (-2, -74, 63), (0, -74, 37), (2, -74, 32), (4, -74, 21), (6, -74, 29), (8, -74, 57), (-10, -72, 124),
+        (-6, -72, 22), (-4, -72, 64), (-2, -72, 64), (0, -72, 34), (2, -72, 29), (4, -72, 20), (6, -72, 28),
+        (8, -72, 84), (-10, -70, 144), (-6, -70, 20), (-4, -70, 53), (-2, -70, 67), (0, -70, 33), (2, -70, 35),
+        (4, -70, 29), (6, -70, 45), (-8, -68, 113), (-6, -68, 47), (-4, -68, 52), (-2, -68, 75), (0, -68, 46),
+        (2, -68, 42), (4, -68, 35), (-6, -66, 73), (-4, -66, 51), (-2, -66, 45), (0, -66, 37), (2, -66, 47),
+        (4, -66, 53), (-6, -64, 109), (-4, -64, 77), (-2, -64, 42), (0, -64, 38), (2, -64, 38), (4, -64, 69),
+        (-2, -62, 37), (0, -62, 42), (2, -62, 45), (-2, -60, 44), (0, -60, 33), (0, -46, 50), (0, -44, 43),
+        (0, -42, 43), (0, -40, 23), (0, -38, 19), (0, -36, 19), (0, -34, 19), (0, -32, 19), (0, -30, 13),
+        (-4, -26, 56), (-2, -26, 78), (0, -26, 111), (2, -26, 162), (4, -26, 137), (-4, -24, 58), (-2, -24, 97),
+        (0, -24, 131), (2, -24, 168), (4, -24, 134), (-4, -22, 66), (-2, -22, 103), (0, -22, 141), (2, -22, 127),
+        (4, -22, 127), (-4, -20, 68), (-2, -20, 96), (0, -20, 150), (2, -20, 122), (4, -20, 124), (-4, -18, 70),
+        (-2, -18, 97), (0, -18, 140), (2, -18, 131), (4, -18, 129), (-4, -16, 73), (-2, -16, 108), (0, -16, 120),
+        (2, -16, 129), (4, -16, 128), (-4, -14, 78), (-2, -14, 118), (0, -14, 99), (2, -14, 98), (4, -14, 123),
+        (-4, -12, 81), (-2, -12, 109), (0, -12, 90), (2, -12, 89), (2, -8, 87), (2, -6, 85), (2, -2, 88),
+        (2, 2, 76), (2, 4, 75))},
+    "Halibut Harpoon": {"fill": 54, "rows": (3, 4, 5), "progress": (30, 0.274), "color": (2, 108), "tall": (0.25, 0.1), "fish": (
+        (6, -39, 200), (8, -39, 184), (-4, -37, 6), (-2, -37, 43), (-4, -35, 29), (6, -35, 201), (0, -31, 247),
+        (2, -31, 227), (-2, -29, 214), (0, -29, 218), (2, -29, 176), (-4, -27, 182), (0, -15, 32), (0, -13, 32),
+        (-2, -11, 51), (0, -11, 23), (2, -11, 93), (0, -9, 10), (2, -9, 30), (0, -7, 8), (-2, -5, 31), (0, -5, 14),
+        (2, -5, 51), (-2, -3, 28), (0, -3, 8), (2, -3, 47), (-2, -1, 25), (0, -1, 9), (2, -1, 25), (-2, 1, 25),
+        (0, 1, 13), (2, 1, 19), (-2, 3, 19), (0, 3, 19), (2, 3, 38), (-2, 5, 27), (0, 5, 12), (2, 5, 39),
+        (-2, 7, 15), (0, 7, 15), (2, 7, 21))},
+}
+
+
+def glow_strip(rgb, w, h, scale, left, track, y, search=0):
+    """
+    Blade Of Glorp: the bar is bright green while the fish is inside, and dark and see-through with
+    two green arrows without it; its laser makes the bar a third as wide for a moment. The fish marker
+    is a dark line with a light rim that reaches out below the bar.
+    left: screen x of the picture's edge; track: its ends on the screen; y: the row of the reel's middle;
+    search: look for a lit bar up to so many rows higher and lower first.
+    Returns (Reading, y).
+    """
+    tw = track[1] - track[0]
+    k = scale * tw / 402.0
+    a, b = max(0, int(round((track[0] - left) * scale))), min(w, int(round((track[1] - left) * scale)))
+    n = b - a
+    step = max(1, int(round(k)))
+    px = lambda row, ch: rgb[(row * w + a) * 3 + ch:(row * w + b) * 3:3]
+    off = lambda d: min(h - 1, max(0, y + int(round(d * k))))
+
+    def lit_run(row):
+        r, g, bl = px(row, 0), px(row, 1), px(row, 2)
+        on = [i for i in range(0, n, step) if g[i] >= 180 and g[i] - bl[i] >= 70 and g[i] >= r[i] + 15]
+        best = None
+        for i in on:                                # the marker leaves a gap of a few points
+            if best is None or i - cur[1] > 11 * k:
+                cur = [i, i, 0]
+                best = best or cur
+            cur[1] = i
+            cur[2] += step
+            if cur[2] > best[2]:
+                best = cur
+        return best if best and best[2] >= 0.75 * (best[1] - best[0]) and best[2] >= 0.08 * n else None
+
+    if search:                                      # the rows where the lit bar is
+        rows = [r for r in range(max(0, y - search), min(h, y + search + 1), step) if lit_run(r)]
+        if not rows or not 9 * k <= rows[-1] - rows[0] <= 24 * k:
+            return Reading(None, None, None, None), y
+        y = int(round((rows[0] + rows[-1]) / 2.0))
+    # the marker: dark, with something lighter on both sides, all the way from the bar's top to below it
+    rows = [off(d) for d in range(-8, 14)]
+    side = max(2, int(round(3 * k)))
+    votes = [0] * n
+    for q, row in enumerate(rows):
+        g = px(row, 1)
+        for i in range(side, n - side, step):
+            if min(g[i - side], g[i + side]) - g[i] >= 10:
+                votes[i] += 3 if q >= 18 else 1     # below the bar there is nothing else like it
+    full = len(rows) + 2 * sum(1 for q in range(len(rows)) if q >= 18)
+    fish = None
+    top = max(votes)
+    if top >= 0.62 * full:
+        peak = votes.index(top)
+        far = max([v for i, v in enumerate(votes) if abs(i - peak) > 7 * k] or [0])
+        if far <= top - 0.15 * full:
+            near = [i for i in range(max(0, peak - side), min(n, peak + side + 1)) if votes[i] >= 0.8 * top]
+            fish = sum(near) / float(len(near))
+    bar = None
+    runs = [r for r in (lit_run(off(-6)), lit_run(off(6))) if r]
+    if len(runs) == 2 and abs(runs[0][0] - runs[1][0]) <= 6 * k and abs(runs[0][1] - runs[1][1]) <= 6 * k:
+        bar = (min(runs[0][0], runs[1][0]), max(runs[0][1], runs[1][1]) + step)
+    if bar is None and not search:
+        # without the fish: more orange than the track beside it
+        warm = [0] * n
+        for d in (-6, -4, 4, 6):
+            r, bl = px(off(d), 0), px(off(d), 2)
+            for i in range(0, n, step):
+                warm[i] += r[i] - bl[i]
+        warm = [v / 4.0 - 33 for v in warm[::step]]
+        if fish is not None:
+            for i in range(max(0, int((fish - 6 * k) / step)), min(len(warm), int((fish + 6 * k) / step) + 1)):
+                warm[i] = 0
+        total, start, best = 0.0, 0, (0.0, 0, 0)
+        for i, v in enumerate(warm):
+            v = max(-25.0, min(12.0, v))
+            if total <= 0:
+                total, start = 0.0, i
+            total += v
+            if total > best[0]:
+                best = (total, start, i + 1)
+        rough = (best[1] * step, best[2] * step) if best[0] >= 0.05 * n else None
+        # and its arrows say exactly where it is
+        r, g, bl = px(y, 0), px(y, 1), px(y, 2)
+        glyphs = []
+        for i in range(0, n, step):
+            if g[i] >= 105 and g[i] - bl[i] >= 32 and g[i] >= r[i] - 2 and (fish is None or abs(i - fish) > 5 * k):
+                if glyphs and i - glyphs[-1][1] <= 3 * k:
+                    glyphs[-1][1] = i
+                else:
+                    glyphs.append([i, i])
+        glyphs = [c for c in glyphs if 4 * k <= c[1] - c[0] <= 17 * k]
+        if len(glyphs) == 2:
+            p, q = glyphs[0][0], glyphs[1][1] + step
+            if 40 * k <= q - p <= 150 * k:
+                edge = 11 * k * min(1.0, (q - p) / (120.0 * k))
+                bar = (max(0, p - edge), min(n, q + edge))
+        if bar is None and rough and 0.08 * n <= rough[1] - rough[0] <= 0.6 * n:
+            bar = rough
+    spot = lambda i: left + (a + i) / scale
+    row, half, seen = off(25), 0.277, []
+    for r in (row - step, row, row + step):
+        if r < h:
+            x0, x1 = int(n * (0.5 - half)), int(n * (0.5 + half))
+            g, bl = px(r, 1)[x0:x1], px(r, 2)[x0:x1]
+            seen.append(sum(1 for i in range(0, len(g), step) if g[i] >= 160 and g[i] - bl[i] >= 40) * step / float(max(1, len(g))))
+    return Reading(None if fish is None else spot(fish + 0.5), bar and (spot(bar[0]), spot(bar[1])),
+                   sorted(seen)[len(seen) // 2] if seen else None, None), y
+
+
+PINK_LIT = bytes(1 if v >= 205 else 0 for v in range(256))
+PINK_PROG = 0.075                                   # the progress line under its reel, in track widths
+
+
+def pink_strip(rgb, w, h, scale, left, track, y, known=None):
+    """
+    Fabulous Rod: the bar is white with a touch of pink while the fish is inside, and see-through
+    dark red without it; the fish marker is a mauve line that reaches out above and below the bar.
+    left: screen x of the picture's edge; track: its ends on the screen; y: the row of the reel's
+    middle if known, else it is looked for (that takes a bright bar, and every reel starts with one).
+    known: the bar's usual width. Returns (Reading, y).
+    """
+    tw = track[1] - track[0]
+    a, b = max(0, int(round((track[0] - left) * scale))), min(w, int(round((track[1] - left) * scale)))
+    green = lambda row: rgb[(row * w + a) * 3 + 1:(row * w + b) * 3:3].translate(PINK_LIT)
+
+    def lit(row):
+        """The bright bar on one row: its ends, stepping over arrows and the fish."""
+        seg, best, at = green(row), None, 0
+        if seg.count(1) < 0.15 * len(seg):
+            return None
+        start = seg.find(1)
+        while start >= 0:
+            end = start
+            while True:
+                gap = seg.find(0, end)
+                if gap < 0:
+                    end, nxt = len(seg), -1
+                    break
+                nxt = seg.find(1, gap)
+                if nxt < 0 or nxt - gap > 22 * scale:
+                    end = gap
+                    break
+                end = nxt
+            if (best is None or end - start > best[1] - best[0]) and seg[start:end].count(1) >= 0.6 * (end - start):
+                best = (start, end)
+            start = nxt if end < len(seg) else -1
+        return best if best and 0.2 * tw * scale <= best[1] - best[0] <= 0.75 * tw * scale else None
+
+    step = max(1, int(scale))
+    if y is None:
+        rows, runs = {}, []
+        for r in range(0, h - 1, step):
+            got = lit(r)
+            if got:
+                rows[r] = got
+        for r in sorted(rows):                      # rows on top of each other with the same ends
+            if runs and r - runs[-1][-1] <= 2 * step and all(
+                    abs(p - q) <= 4 * scale for p, q in zip(rows[r], rows[runs[-1][0]])):
+                runs[-1].append(r)
+            else:
+                runs.append([r])
+        tall = [r for r in runs if 0.035 * tw * scale <= r[-1] - r[0] <= 0.08 * tw * scale]
+        if len(tall) != 1:
+            return Reading(None, None, None), None
+        y = (tall[0][0] + tall[0][-1]) // 2
+    # The marker: columns that are mauve nearly all the way, also above and below the bar.
+    marks, n = [0] * (b - a), 0
+    for k in range(-15, 16, 3):
+        row = y + int(round(k * scale * tw / 402.0))
+        if not 0 <= row < h:
+            continue
+        n += 1
+        for i, (r, g, bl) in enumerate(_row(rgb, w, row, a, b)):
+            if 135 <= g <= 218 and 14 <= r - g <= 52 and 3 <= bl - g <= 42:
+                marks[i] += 1
+    top = max(marks) if marks else 0
+    fish = None
+    if n and top >= 0.6 * n:
+        peak = marks.index(top)
+        near = [i for i in range(max(0, peak - int(5 * scale)), min(len(marks), peak + int(9 * scale))) if marks[i] >= 0.6 * top]
+        if near[-1] - near[0] <= 9 * scale:
+            fish = left + (a + (near[0] + near[-1] + 1) / 2.0) / scale
+    edge = [int(round(y + k * scale * tw / 402.0)) for k in (-9, 9, -7, 7)]
+    edge = [r for r in edge if 0 <= r < h]
+    runs = [r for r in map(lit, edge) if r]
+    bar = dim = None
+    if len(runs) >= 2:
+        lo, hi = sorted(r[0] for r in runs)[len(runs) // 2 if len(runs) % 2 else 0], sorted(r[1] for r in runs)[len(runs) // 2]
+        if sum(abs(r[0] - lo) <= 5 * scale and abs(r[1] - hi) <= 5 * scale for r in runs) >= 2:
+            bar = left + (a + lo) / scale, left + (a + hi) / scale
+    if bar is None and edge:
+        # See-through: the piece of its width that is redder than what is left and right of it.
+        lines = [_row(rgb, w, r, a, b) for r in edge]
+        red = [sorted(max(-10, min(45, p[0] - max(p[1], p[2]))) if max(p) < 175 else 8 for p in col)[len(edge) // 2] for col in zip(*lines)]
+        total = [0]
+        for v in red:
+            total.append(total[-1] + v)
+        side, best = int(12 * scale), None
+        for wide in ([known, known + 0.2 * tw] if known else [0.297 * tw, 0.497 * tw]):
+            wide = int(round(wide * scale))
+            for i in range(0, len(red) - wide + 1):
+                j = i + wide
+                inside = (total[j] - total[i]) / float(wide)
+                ends = (total[min(j, i + side)] - total[i]) / float(side), (total[j] - total[max(i, j - side)]) / float(side)
+                out = [(total[i] - total[i - side]) / float(side) if i >= side else None,
+                       (total[j + side] - total[j]) / float(side) if j + side <= len(red) else None]
+                steps = [e - o for e, o in zip(ends, out) if o is not None]
+                score = min(steps) + 0.4 * sum(steps) / len(steps) if steps else 0
+                if inside >= 18 and min(ends) >= 16 and steps and min(steps) >= 5 and (best is None or score > best[0]):
+                    best = (score, i, j)
+        if best:
+            dim = left + (a + best[1]) / scale, left + (a + best[2]) / scale
+    mid, progress = (track[0] + track[1]) / 2.0 - left, None
+    x0, x1 = max(0, int((mid - 0.27 * tw) * scale)), min(w, int((mid + 0.27 * tw) * scale))
+    at = int(round(y + PINK_PROG * tw * scale))
+    for r in range(at - int(3 * scale), min(h, at + int(3 * scale) + 1)):       # it is only a few px high
+        seg = rgb[(r * w + x0) * 3 + 1:(r * w + x1) * 3:3].translate(PINK_LIT)
+        first = seg.find(1, 0, int(8 * scale))
+        end = seg.find(b"\0" * int(2 * scale + 1), max(first, 0)) if first >= 0 else 0
+        progress = max(progress or 0.0, (len(seg) if end < 0 else end) / float(max(1, len(seg))))
+    return Reading(fish, bar, progress, dim), y
 
 
 _BRIGHT_TABLE = None
@@ -779,6 +1118,127 @@ def glass_strip(rgb, w, h, scale, left, track, y, known=None):
         full = max(full, k / float(max(1, len(row))))
     at = lambda v: left + (x0 + v) / scale
     return Reading(None if fish is None else at(fish), (at(bar[0]), at(bar[1])) if bar else None, full), looks
+
+
+def pair_strip(rgb, w, h, scale, left, track, y, known=None):
+    """
+    Remembrance: a see-through grey track with a lighter grey bar, dark red while the white fish is
+    outside it. The white fish has a white line, the dark one a black line, both over the full height.
+    How light it all is goes with the scenery, so only steps count. Below it: the progress, in white.
+    left: where the strip starts; track: (left, right) of the track, all in screen points;
+    y: pixel row of the track's middle; known: how wide the bar was before.
+    Returns (Reading with .dark = the dark fish, how clearly it is this reel).
+    """
+    tw = (track[1] - track[0]) * scale
+    x0, x1 = max(0, int((track[0] - left) * scale)), min(w, int((track[1] - left) * scale))
+
+    def line(off):
+        r = _row(rgb, w, min(max(0, int(round(y + off * tw))), h - 1))
+        reds.append(r)
+        return [(p[0] + p[1] + p[2]) / 3.0 for p in r]
+
+    reds = []
+    rows = [line(k) for k in (-0.0185, -0.0155, 0.0155, 0.0185)]    # above and below the arrows
+    low, high = [min(c) for c in zip(*rows)], [max(c) for c in zip(*rows)]
+    level = [(sum(c) - min(c) - max(c)) / 2.0 for c in zip(*rows)]
+    near, wide = max(3, int(round(0.016 * tw))), 0.02 * tw
+
+    def marks(on):
+        out, start = [], None
+        for x in range(x0, x1 + 1):
+            here = x < x1 and on(x)
+            if here and start is None:
+                start = x
+            elif not here and start is not None:
+                if 1.5 * scale <= x - start <= wide:
+                    out.append((start, x - 1))
+                start = None
+        return out
+
+    def around(x):
+        return level[max(x0, x - near)], level[min(x1 - 1, x + near)]
+
+    black = marks(lambda x: high[x] <= 60 and min(around(x)) >= high[x] + 25)
+    white = marks(lambda x: low[x] >= 200 and level[x] >= max(around(x)) + 8)
+    dark = black[0] if len(black) == 1 else None
+    fish = white[0] if len(white) == 1 else None
+    if fish is None and dark is None:
+        return Reading(None, None, None), 0.0
+    # Dark red against grey: how far red sticks out, less the brightness.
+    red = [sum(100.0 * (p[0] - (p[1] + p[2]) / 2.0) / max(30, p[0]) for p in c) / 4.0 - v for c, v in zip(zip(*reds), level)]
+    best = (0.0, None)
+    for look in (level, red):
+        best = _pair_bar(look, [m for m in (dark, fish) if m], w, x0, x1, tw, scale, known, best)
+    bar = None
+    if best[1] and best[0] >= 18:
+        bar = (left + best[1][0] / scale, left + best[1][1] / scale)
+    at = lambda m: None if m is None else left + (m[0] + m[1] + 1) / 2.0 / scale
+    rd = Reading(at(fish), bar, _pair_progress(rgb, w, h, scale, left, track, y))
+    rd.dark = at(dark)
+    return rd, best[0]
+
+
+def _pair_progress(rgb, w, h, scale, left, track, y):
+    """How far the white has come, from the left end of the thin bar below the track."""
+    tw, mid = (track[1] - track[0]) * scale, ((track[0] + track[1]) / 2.0 - left) * scale
+    a, b = max(0, int(round(mid - (PAIR_HALF - 0.004) * tw))), min(w, int(round(mid + (PAIR_HALF - 0.004) * tw)))
+    row = int(round(y + PAIR_PROG * tw))
+    if row + 1 >= h or b - a < 20:
+        return None
+    rows = [_row(rgb, w, r, a, b) for r in (row - 1, row, row + 1)]
+    light = [sorted(min(p) for p in c)[1] for c in zip(*rows)]
+    n = next((i for i, v in enumerate(light) if v < 175), len(light))
+    rest = sorted(light[n + 3:])
+    if rest and rest[len(rest) // 2] > 150:         # not the black part: this isn't the bar
+        return None
+    return n / float(len(light))
+
+
+def _pair_bar(level, lines, w, x0, x1, tw, scale, known, best):
+    """The stretch that stands out most from what is next to it: (how much, (from, to))."""
+    level = list(level)
+    for m in lines:                                 # the fish lines, with their thin edge, are no steps
+        a, b = max(0, m[0] - int(3 * scale)), min(w - 1, m[1] + int(3 * scale))
+        for x in range(a, b + 1):
+            level[x] = level[max(0, a - 1)] if x <= (a + b) // 2 else level[min(w - 1, b + 1)]
+    total = [0.0]
+    for v in level:
+        total.append(total[-1] + v)
+
+    def mean(a, b):
+        a, b = max(x0, int(a)), min(x1, int(b))
+        return (total[b] - total[a]) / (b - a) if b > a else None
+
+    side, gap = max(4, int(0.03 * tw)), max(1, int(round(0.008 * tw)))
+    sizes = [known * scale] if known else [k * tw for k in PAIR_BARS]
+    for size in sizes:
+        for a in range(x0 - gap, int(x1 - size) + gap + 1):
+            b = a + size
+            out = [m for m in (mean(a - gap - side, a - gap), mean(b + gap, b + gap + side)) if m is not None]
+            ins = [m for m in (mean(a + gap, a + gap + side), mean(b - gap - side, b - gap)) if m is not None]
+            if not out or len(ins) < 2:
+                continue
+            score = min(ins) - max(out)
+            if score > best[0] * (1.0 if best[1] and size <= best[1][1] - best[1][0] + 0.5 else 0.93):
+                best = (score, (a, b))          # the widest that still fits: a narrower one always does
+    return best
+
+
+def pair_height(rgb, w, h, scale, left, track):
+    """Pixel rows where the middle of Remembrance's track could be: the start of its progress bar is
+    always white, thin, and at a fixed distance below."""
+    tw, mid = (track[1] - track[0]) * scale, ((track[0] + track[1]) / 2.0 - left) * scale
+    cols = [int(round(mid + k * tw)) for k in (-0.263, -0.258)]
+    out, start = [], None
+    for y in range(h + 1):
+        on = y < h and all(min(rgb[3 * (y * w + x):3 * (y * w + x) + 3]) >= 215 for x in cols)
+        if on and start is None:
+            start = y
+        elif not on and start is not None:
+            if 2 * scale <= y - start <= 0.02 * tw:
+                out.append(int(round((start + y - 1) / 2.0 - PAIR_PROG * tw)))
+            start = None
+    return [y for y in out if y > 0.03 * tw]
 
 
 _NOTE_G2 = bytes(1 if v >= 118 else 0 for v in range(256))
@@ -1208,9 +1668,16 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
 # How a rod's reel works. Nearly all rods need nothing here: the macro works out their look by itself.
 REELS = [("", "Works it out by itself"), ("normal", "Like most rods"), ("flips", "Turns against you partway"),
          ("pink", "Pink and glittering"), ("ink", "Black, fills up with ink"),
-         ("glass", "Dark glass, timed taps"), ("notes", "Falling notes to catch")]
+         ("glass", "Dark glass, timed taps"), ("notes", "Falling notes to catch"),
+         ("pair", "A white and a dark fish"), ("beat", "Metronome, clicks on the beat"), ("drawn", "Drawn just for this rod")]
 KNOWN_RODS = {                                      # "pink": see pink_strip(), and so on
     "Dreambreaker": {"reel": "flips", "notes": "Partway through, its bar does the opposite of what you press."},
+    "Black Fairy": {"reel": "drawn", "notes": "Its reel is a guitar: the box is the bar, the dagger is the fish."},
+    "Halibut Harpoon": {"reel": "drawn", "notes": "Fishes as a rod; Q would turn it into a harpoon gun, so that key is left alone."},
+    "Blade Of Glorp": {"reel": "drawn", "notes": "A green bar that turns dark without the fish. Its laser makes it small for a "
+                                                  "moment."},
+    "Lullaby": {"reel": "beat", "notes": "Clicks only when the pendulum is over a section, so each click adds time to "
+                                         "its buff. Q switches between its six modes."},
     "Fabulous Rod": {"reel": "pink", "notes": "A pink bar with glitter on it."},
     "Duskwire": {"reel": "ink", "notes": "A black reel with a white line for the fish."},
     "Ruinous Oath": {"notes": "The bar turns red and shrinks the longer you hold the fish. The macro follows it."},
@@ -1218,6 +1685,8 @@ KNOWN_RODS = {                                      # "pink": see pink_strip(), 
     "Onirifalx": {"notes": "Its reel ends early, so the macro reads the catch from the game's own message."},
     "Pinion's Aria": {"reel": "notes", "notes": "Notes fall onto the reel. The macro puts the bar under each one, and "
                                                 "keeps the fish in between."},
+    "Remembrance": {"reel": "pair", "notes": "Two fish: the white one fills the bar, the dark one empties it. The macro "
+                                             "stays on the white one. Use it in Living mode (press Q)."},
     "Requiem": {"reel": "glass", "notes": "Every press and release on the fish adds 5%, but quick ones snap the reel. "
                                           "The macro finds out how fast it can go."},
 }
@@ -1241,6 +1710,8 @@ REELS_MOST = 25000000                               # bytes; then it starts a ne
 REEL_PICS = os.path.join(HERE, "reel_pictures")     # a few of those looks as pictures, to check the reading by eye
 PICS_MOST = {"random": 1000, "odd": 300}            # of each kind, so the odd ones never push out the fair sample
 TAP_LOG = os.path.join(HERE, "tap_log.csv")         #   the fastest it tries in seconds; see learn_taps()
+PAIR_BARS = (0.17, 0.185, 0.2, 0.215, 0.23, 0.25, 0.28, 0.32)       # Remembrance: how wide its bar can be
+PAIR_PROG, PAIR_HALF = 0.1136, 0.27                 #   its progress bar: how far below, and half its width
 INK_BAR = 0.152                                     # how wide its bar usually is, in track widths
 
 
@@ -1260,6 +1731,183 @@ def rod_profile(rod, mine=None):
     if out["reel"] not in dict(REELS):
         out["reel"] = ""
     return out
+
+
+class Metronome(object):
+    """
+    Lullaby: a pendulum swings over a black half circle above the reel. The coloured pieces of it are
+    the sections: a click while the pendulum is over one is a beat, anywhere else it costs 5%. How
+    many there are, where, and how fast it swings depend on the mode, so all of it is read here.
+    """
+    USUAL = (0.795, 1.59)                           # measured in the game; the wiki: some modes swing half as fast
+    FIRST, LAST, STEP = 12, 168, 2                  # the part of the half circle above the reel, in degrees from the right
+
+    def __init__(self, left, right, y, known=None):
+        tw = right - left
+        self.cx, self.cy = (left + right) / 2.0, y - 0.0075 * tw
+        self.spots = []
+        for a in range(self.FIRST, self.LAST + 1, self.STEP):
+            c, s = math.cos(math.radians(a)) * tw, math.sin(math.radians(a)) * tw
+            self.spots.append([(self.cx + r * c, self.cy - r * s) for r in (0.1816, 0.1915, 0.2015)])
+        self.moon = [(self.cx + r * tw * math.cos(math.radians(a)), self.cy - r * tw * math.sin(math.radians(a)))
+                     for a, r in ((60, 0.1), (120, 0.1), (90, 0.149))]
+        self.box = (self.cx - 0.23 * tw, self.cy - 0.23 * tw, 0.46 * tw, 0.23 * tw)
+        self.looks, self.bright = 0, [0] * len(self.spots)
+        self.obs, self.sections, self.swing = [], [], None      # swing: (seconds for there and back, a, b)
+        self.period, self.off = known, None
+        self.bad = self.lost = 0
+        self.lag = 0.03                             # from a press until the game counts it, against the picture
+        self.red, self.flashes = 0.0, 0
+        self.presses, self.misses = [], []
+
+    def look(self, t, rgb, w, h, scale):
+        """One picture of the box. Returns True if the half circle is there."""
+        x0, y0 = self.box[0], self.box[1]
+
+        def at(p):
+            x, y = int((p[0] - x0) * scale), int((p[1] - y0) * scale)
+            i = 3 * (min(h - 1, max(0, y)) * w + min(w - 1, max(0, x)))
+            return rgb[i], rgb[i + 1], rgb[i + 2]
+        lit = [sum(max(at(p)) >= 45 for p in three) >= 2 for three in self.spots]
+        if sum(lit) > 0.6 * len(lit):
+            return False
+        self.looks += 1
+        for i, on in enumerate(lit):
+            self.bright[i] += on
+        moon = [at(p) for p in self.moon]
+        red = max(c[0] - (c[1] + c[2]) / 2.0 for c in moon)
+        if red > 25 and red > self.red + 12:        # it flashes red after a click off the beat
+            self.flashes += 1
+            before = [p for p in self.presses if 0 < t - p < 0.45]
+            if before and before[-1] not in self.misses:
+                self.misses.append(before[-1])
+        self.red = red
+        if self.looks < 5:
+            return True
+        fixed = [b >= 0.8 * self.looks for b in self.bright]
+        runs, start = [], None
+        for i, on in enumerate(fixed + [False]):
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                if i - start >= 3:
+                    runs.append((start, i - 1))
+                start = None
+        self.sections = [(self.FIRST + a * self.STEP, self.FIRST + b * self.STEP) for a, b in runs]
+        # the pendulum is what else covers the black
+        start, best = None, None
+        for i, on in enumerate(lit + [False]):
+            if on and start is None:
+                start = i
+            elif not on and start is not None:
+                mine = [k for k in range(start, i) if not fixed[k]]
+                if len(mine) >= 3 and (best is None or len(mine) > len(best[2])):
+                    best = (start, i - 1, mine)
+                start = None
+        if best:
+            a, b, mine = best
+            if len(mine) == b - a + 1:
+                angle = self.FIRST + self.STEP * (a + b) / 2.0 if b - a <= 12 else None
+            elif not fixed[b]:                      # half over a section: go by the side that sticks out
+                angle = self.FIRST + self.STEP * b - 8.0
+            elif not fixed[a]:
+                angle = self.FIRST + self.STEP * a + 8.0
+            else:
+                angle = None
+            if angle is not None and (not self.obs or t > self.obs[-1][0] + 0.005):
+                self.obs.append((t, angle))
+                self.obs = [p for p in self.obs if t - p[0] < 2.6]
+                self.fit()
+        return True
+
+    def fit(self):
+        """Which swing explains the last looks best?"""
+        if len(self.obs) < 6 or self.obs[-1][0] - self.obs[0][0] < 0.45:
+            return
+        t0 = self.obs[-1][0]
+        pts = [(t - t0, a - 90.0) for t, a in self.obs]
+
+        def off(period, use):
+            w = 2 * math.pi / period
+            ss = sc = cc = ys = yc = 0.0
+            rows = []
+            for t, y in use:
+                s, c = math.sin(w * t), math.cos(w * t)
+                rows.append((s, c, y))
+                ss, sc, cc, ys, yc = ss + s * s, sc + s * c, cc + c * c, ys + y * s, yc + y * c
+            det = ss * cc - sc * sc
+            if det < 0.05 * len(use):
+                return None
+            a, b = (ys * cc - yc * sc) / det, (yc * ss - ys * sc) / det
+            if not 45 <= math.hypot(a, b) <= 105:
+                return None
+            miss = [abs(a * s + b * c - y) for s, c, y in rows]
+            return sum(min(30.0, m) for m in miss) / len(miss), period, a, b, miss
+        if self.swing:
+            tries = [self.swing[0] * (1 + 0.004 * k) for k in range(-4, 5)]
+        elif self.lost < 2:
+            tries = [p * (1 + 0.006 * k) for p in ([self.period] if self.period else self.USUAL) for k in range(-5, 6)]
+        else:
+            tries = [0.5 * 1.018 ** k for k in range(98)]
+        found = [f for f in (off(p, pts) for p in tries) if f]
+        if not found:
+            return
+        best = min(found, key=lambda f: f[0])
+        use = [p for p, m in zip(pts, best[4]) if m < 22]
+        if 6 <= len(use) < len(pts):
+            best = off(best[1], use) or best
+        self.off = best[0]
+        if best[0] <= (14.0 if self.swing or self.lost < 2 else 9.0):
+            self.swing, self.bad = (best[1], best[2], best[3], t0), 0
+        else:
+            self.bad += 1
+            if self.bad >= 8:
+                self.swing = self.period = None     # another mode, another swing
+                self.lost, self.bad = self.lost + 1, 0
+
+    def ready(self):
+        return self.swing is not None and bool(self.sections) and self.looks >= 5
+
+    def angle(self, t):
+        period, a, b, t0 = self.swing
+        w = 2 * math.pi * (t - t0) / period
+        return 90.0 + a * math.sin(w) + b * math.cos(w)
+
+    def beats(self, start, end):
+        """[(from, to, middle), ...]: when a press counts, in press time."""
+        period, a, b, t0 = self.swing
+        size, w = max(1.0, math.hypot(a, b)), 2 * math.pi / period
+        at = t0 - self.lag + math.atan2(a, b) / w       # when it is as far left (180 degrees) as it goes
+        size = min(92.0, max(size, 74.0)) if any(lo <= self.FIRST + 2 or hi >= self.LAST - 2 for lo, hi in self.sections) else size
+        out = []
+        n0, n1 = int(math.floor((start - at) / period)) - 1, int(math.ceil((end - at) / period)) + 1
+        for lo, hi in self.sections:
+            for n in range(n0, n1 + 1):
+                turn = at + n * period
+                spans = []
+                if hi >= self.LAST - 2:
+                    d = math.acos(max(-1.0, min(1.0, (lo - 90.0) / size))) / w
+                    spans.append((turn - d, turn + d))
+                elif lo <= self.FIRST + 2:
+                    d = math.acos(max(-1.0, min(1.0, (90.0 - hi) / size))) / w
+                    spans.append((turn + period / 2 - d, turn + period / 2 + d))
+                else:                               # it passes this one on the way there and on the way back
+                    d1 = math.acos(max(-1.0, min(1.0, (hi - 90.0) / size))) / w
+                    d2 = math.acos(max(-1.0, min(1.0, (lo - 90.0) / size))) / w
+                    if d2 - d1 > 0.01:
+                        spans += [(turn + d1, turn + d2), (turn - d2, turn - d1)]
+                for p, q in spans:
+                    trim = 0.25 * (q - p)
+                    if q - trim >= start and p + trim <= end:
+                        out.append((p + trim, q - trim, (p + q) / 2.0))
+        return sorted(out)
+
+    def apart(self):
+        """How close to a press another one is still the same beat."""
+        return min(0.14, 0.3 * self.swing[0] / max(1, len(self.sections))) if self.swing else 0.1
+
+
+BEAT_WORTH = 1.0                                    # a beat hit, against keeping the bar centred on the fish
 
 
 class AdaptiveController(object):
@@ -1298,6 +1946,7 @@ class AdaptiveController(object):
         self.speeds = None                # bar and fish now, for the recording only
         self.track = None                 # (time, place, speed) at the last look, see update()
         self.turn = self.again = None     # when the plan wants the button the other way round, and back
+        self.beat, self.beat_used, self.beat_apart, self.low = None, [], 0.12, False     # Lullaby: see _beats()
 
     # what the rest of the program reports and remembers between reels
     @property
@@ -1430,6 +2079,104 @@ class AdaptiveController(object):
         self.action = not self.action
         self.cmds.append((when, self.action))
 
+    def _beats(self, now, x, v, acc, f, fv, lead):
+        """Lullaby: a press counts as a click for its metronome. On a section of it that is worth
+        something, anywhere else it costs 5%. Letting go is free. So this may let go at any time,
+        but presses only while the pendulum is over a section, and on as many of them as it can
+        without letting the fish out of the bar."""
+        dt, half = 0.025, self.half
+        lo, hi, steps = half, 1.0 - half, 48
+        fish = [min(1.0, max(0.0, f + fv * min(lead + k * dt, 0.3))) for k in range(steps)]
+        near = [min(hi, max(lo, p)) for p in fish]
+        spots, plan = [], self.beat(now, now + steps * dt)      # (step, which beat, exactly when) a press would count
+        price = {}
+        if plan is None:                            # the pendulum isn't measured yet: as few presses as possible
+            spots, worth = [(k, k, now + k * dt) for k in range(0, steps, 4)], -0.15
+        else:
+            worth = BEAT_WORTH
+            for a, b, mid in plan:
+                if any(abs(mid - u) < self.beat_apart for u in self.beat_used[-6:]):
+                    continue
+                for at in ((a, mid, b) if a > now else (now, mid, b) if mid > now else (now, b) if b > now else ()):
+                    k = int(math.ceil((at - now) / dt - 1e-6))
+                    if k < steps:
+                        spots.append((k, mid, at))
+            if self.low:                            # the fish is getting away: that matters more than a wrong click
+                for k in range(0, steps, 4):
+                    price[-1 - k] = -0.5
+                    spots.append((k, -1 - k, now + k * dt))
+            spots.sort()
+        best = None
+
+        def run(x, v, push, k, until):
+            cost = 0.0
+            until = min(until, steps)
+            while k < until:
+                v += push * dt
+                x += v * dt
+                if x < lo:
+                    x, v = lo, -self.BOUNCE * v
+                elif x > hi:
+                    x, v = hi, -self.BOUNCE * v
+                over = abs(x - near[k]) - 0.5 * half
+                if over > 0:
+                    cost += 40.0 * over * over
+                if abs(x - fish[k]) > 0.9 * half and near[k] == fish[k]:
+                    cost += 0.6
+                k += 1
+            return x, v, k, cost
+
+        def close(x, v, cost, plan):
+            nonlocal best
+            cost += 0.25 * v * v + 1.5 * (x - near[-1]) ** 2
+            if best is None or cost < best[0]:
+                best = (cost, plan)
+
+        offs = (2, 4, 6, 9, 13, 18, 25)
+        if self.action:                             # held: let go now or later, then press on a section
+            for k1 in (0, 1, 2, 3, 5, 7, 10, 14, 19, 26, steps):
+                a = run(x, v, acc, 0, k1)
+                if k1 >= steps:
+                    close(a[0], a[1], a[3], (None, None))
+                    continue
+                b = run(a[0], a[1], -acc, k1, steps)
+                close(b[0], b[1], a[3] + b[3], (k1, None))
+                for k2, name, _ in spots:
+                    if k2 <= k1:
+                        continue
+                    b = run(a[0], a[1], -acc, k1, k2)
+                    for more in offs:
+                        c = run(b[0], b[1], acc, k2, k2 + more)
+                        d = run(c[0], c[1], -acc, k2 + more, steps)
+                        close(d[0], d[1], a[3] + b[3] + c[3] + d[3] - price.get(name, worth) * (1 - 0.3 * k2 / steps), (k1, k2))
+        else:
+            a = run(x, v, -acc, 0, steps)
+            close(a[0], a[1], a[3], (None, None))
+            for k1, name, _ in spots:
+                a = run(x, v, -acc, 0, k1)
+                for more in offs:
+                    b = run(a[0], a[1], acc, k1, k1 + more)
+                    c = run(b[0], b[1], -acc, k1 + more, steps)
+                    got = a[3] + b[3] - price.get(name, worth) * (1 - 0.3 * k1 / steps)
+                    close(c[0], c[1], got + c[3], (k1, k1 + more))
+                    for k3, other, _ in spots:
+                        if other != name and k3 > k1 + more:
+                            c = run(b[0], b[1], -acc, k1 + more, k3)
+                            d = run(c[0], c[1], acc, k3, steps)
+                            close(d[0], d[1], got + c[3] + d[3] - price.get(other, worth) * (1 - 0.3 * k3 / steps), (k1, k1 + more))
+        k1, k2 = best[1]
+        exact = lambda k: min([at for q, _, at in spots if q == k] or [now + k * dt])
+        first = None if k1 is None else now + k1 * dt if self.action else exact(k1)
+        then = None if k2 is None or k2 >= steps else exact(k2) if self.action else now + k2 * dt
+        if k1 == 0:
+            self.action = not self.action
+            self.cmds.append((now, self.action))
+            del self.cmds[:-400]
+            self.turn = then
+        elif k1 is not None:
+            self.turn, self.again = first, then
+        return self.action
+
     def _notes(self, now, x, v, acc, f, fv, lead, aims):
         """Pinion's Aria: a missed note costs as much as a few seconds away from the fish. So plan the next
         three switches: under each note when it lands, and on the fish the rest of the time."""
@@ -1516,6 +2263,12 @@ class AdaptiveController(object):
                     self.cmds.append((now, self.action))
                     del self.cmds[:-400]
                 return self.action
+            if self.beat and abs(x - self.first) < 0.012:   # every press is a click for the metronome: wait
+                self.hist = [(t, x, f)]
+                if abs(f - x) > 0.6 * self.half and self.action != (f > x):
+                    self.action = f > x
+                    self.cmds.append((now, self.action))
+                return self.action
             if abs(x - self.first) < 0.012:
                 # Alternate, so that it doesn't shoot off to one side when it's let go.
                 self.hist = [(t, x, f)]
@@ -1583,6 +2336,8 @@ class AdaptiveController(object):
         self.speeds = (v0, fv)
         if self.gap:
             return self._taps(now, x0, v0, acc, f, fv, lead)
+        if self.beat:
+            return self._beats(now, x0, v0, acc, f, fv, lead)
         if aims is not None and self.moving:
             return self._notes(now, x0, v0, acc, f, fv, lead, aims)
 
@@ -2266,6 +3021,120 @@ class Macro(object):
                 self.geom = (left, right, y)
         return rd
 
+    pair_y = pair_was = None                        # Remembrance: how high its reel is, and at the look before
+
+    pink_y = pink_was = None                        # the same for Fabulous
+    drawn_off = drawn_look = 0                      # read_drawn(): how far the reel is from where it was expected
+
+    def read_pink(self):
+        """The reel of Fabulous: see pink_strip(). It finds the height by itself."""
+        x, top, w, h = self.win
+        left, right = self.geom[:2] if self.geom else (x + 0.299 * w, x + 0.701 * w)
+        tw = right - left
+        known = self.pink_y if self.reeling else None
+        if known is not None:
+            y0, tall = known - 0.045 * tw, 0.135 * tw
+        else:
+            y0, tall = top + 0.72 * h, 0.27 * h
+        shot, scale = self.scr.grab(left - 0.02 * tw, y0, 1.04 * tw, tall)
+        self.strip = shot
+        x0, y0 = round(left - 0.02 * tw), round(y0)
+        rd, row = pink_strip(shot.rgb, shot.size.width, shot.size.height, scale, x0, (left, right),
+                             None if known is None else int(round((known - y0) * scale)), self.bar_known)
+        if known is not None:
+            if rd.fish is None:                     # no line: no reel either
+                rd.dim = None
+            return rd
+        at = row / float(scale) + y0 if row is not None and rd.fish is not None and rd.bar is not None else None
+        was, self.pink_was = self.pink_was, at
+        if at is None or was is None or abs(was - at) > 1.5:            # still sliding in
+            return Reading(None, None, None)
+        self.pink_y = at
+        if not self.geom:
+            self.geom = (left, right, at)
+        return rd
+
+    def read_drawn(self):
+        """Reels drawn just for one rod: see drawn_strip()."""
+        art = ART.get(self.cfg.get("rod_name"))
+        if art is None:
+            return Reading(None, None, None)
+        if self.geom:
+            left, right, y = self.geom
+        else:                                       # no other rod has shown yet where the reel is
+            x, top, w, h = self.win
+            left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
+        tw = right - left
+        x0, y0 = left - 0.04 * tw, y - art["tall"][0] * tw
+        shot, scale = self.scr.grab(x0, y0, 1.08 * tw, sum(art["tall"]) * tw)
+        self.strip = shot
+        off = self.drawn_off                        # another rod's reel can sit a few points higher or lower
+        if not self.reeling:
+            self.drawn_look += 1                    # below 0 just after a find: stay there
+            if self.drawn_look > 0 and self.drawn_look % 2:
+                off += (-2, 2, -4, 4)[self.drawn_look // 2 % 4]
+        if "glow" in art:
+            look = lambda s: glow_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0), (left, right),
+                                        int(round((y + self.drawn_off - round(y0)) * scale)), int(s * scale))
+            self.drawn_look += 1
+            rd = look(0)[0] if self.reeling else Reading(None, None, None)
+            if rd.fish is None or rd.bar is None or self.drawn_look % 12 == 0:      # the reel may still slide into place
+                lit, at = look(14)
+                if lit.bar is not None and (lit.fish is not None or self.reeling):
+                    self.drawn_off = max(-14, min(14, at / scale + round(y0) - y))
+                    if self.reeling:
+                        rd = look(0)[0]
+                    else:
+                        rd, self.geom = lit, self.geom or (left, right, y)
+            return rd
+        rd = drawn_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0), (left, right),
+                         int(round((y + off - round(y0)) * scale)), art)
+        if not self.reeling and rd.bar is not None and rd.fish is not None:
+            # the drawing also fits a little too high or low: take the row where it fits best
+            k, x = scale * tw / 402.0, int((rd.fish - round(x0)) * scale)
+            fits = [(max(drawn_marks(shot.rgb, shot.size.width, shot.size.height, max(0, x - 6), x + 7,
+                                     int(round((y + off + d - round(y0)) * scale)), k, art["fish"]) or [0]), -abs(d), d)
+                    for d in range(-4, 5)]
+            self.drawn_off, self.drawn_look = max(-8, min(8, off + max(fits)[2])), -8
+            self.geom = self.geom or (left, right, y)
+        return rd
+
+    def reel_y(self):
+        """How high the reel of this rod is. These two have a place of their own."""
+        return {"pair": self.pair_y, "pink": self.pink_y}.get(self.reel_kind()) or self.geom[2]
+
+    def read_pair(self):
+        """The reel of Remembrance: see pair_strip(). It finds the height by itself."""
+        x, top, w, h = self.win
+        left, right = self.geom[:2] if self.geom else (x + 0.299 * w, x + 0.701 * w)
+        tw = right - left
+        if self.reeling and self.pair_y is not None:
+            y0, tall = self.pair_y - 0.045 * tw, 0.18 * tw
+        else:
+            y0, tall = top + 0.62 * h, 0.36 * h
+        shot, scale = self.scr.grab(left - 0.02 * tw, y0, 1.04 * tw, tall)
+        self.strip = shot
+        x0, y0 = round(left - 0.02 * tw), round(y0)
+        size = (shot.rgb, shot.size.width, shot.size.height, scale, x0, (left, right))
+        if self.reeling and self.pair_y is not None:
+            rd, _ = pair_strip(*(size + (int(round((self.pair_y - y0) * scale)), self.bar_known)))
+            if rd.fish is None and rd.dark is None:
+                rd.bar = None                       # both lines are gone: so is the reel
+            return rd
+        found = None
+        for row in pair_height(*size)[:6]:
+            rd, _ = pair_strip(*(size + (row,)))
+            if rd.fish is not None and rd.bar is not None and rd.progress is not None:
+                found = (row / float(scale) + y0, rd)
+                break
+        was, self.pair_was = self.pair_was, found and found[0]
+        if not found or was is None or abs(was - found[0]) > 1.5:       # still sliding in
+            return Reading(None, None, None)
+        self.pair_y = found[0]
+        if not self.geom:
+            self.geom = (left, right, self.pair_y)
+        return found[1]
+
     def tap_limits(self):
         """Requiem: (seconds between press and release now, the least it may go down to)."""
         c = self.cfg
@@ -2320,7 +3189,7 @@ class Macro(object):
         save_config(c)
 
     def reel_kind(self):
-        """"flips", "pink", "ink", "glass" or "": see REELS."""
+        """"flips", "pink", "ink", "glass", "notes", "pair", "drawn" or "": see REELS."""
         kind = self.cfg.get("_reel")
         return KNOWN_RODS.get(self.cfg.get("rod_name"), {}).get("reel", "") if kind is None else kind
 
@@ -2357,6 +3226,12 @@ class Macro(object):
             return self.read_ink()
         if self.reel_kind() == "glass":
             return self.read_glass()
+        if self.reel_kind() == "pair":
+            return self.read_pair()
+        if self.reel_kind() == "pink":
+            return self.read_pink()
+        if self.reel_kind() == "drawn":
+            return self.read_drawn()
         left, right, y = self.geom
         tw = right - left
         ro = max(2.0, ROW_OFF * tw)
@@ -2370,8 +3245,6 @@ class Macro(object):
         prog = int(round((y + po - top) * scale))
         h = shot.size.height
         rows = [min(max(0, r), h - 1) for r in rows]
-        if self.reel_kind() == "pink":
-            return pink_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog, tw)
         rd = None
         if self.style != "red":
             rd = analyze_strip(shot.rgb, shot.size.width, h, scale, left, rows, prog,
@@ -2416,6 +3289,9 @@ class Macro(object):
         return found is not None
 
     # --- fishing phases
+    def before_cast(self):
+        """For the Lullaby's buff mode: see fisch_night.py."""
+
     def cast(self):
         faulthandler.dump_traceback_later(150)
         x, y, w, h = self.win
@@ -2457,7 +3333,7 @@ class Macro(object):
             if r:
                 return r
             now = time.time()
-            if self.geom is None and self.reel_kind() not in ("ink", "glass", "notes"):
+            if self.geom is None and self.reel_kind() not in ("ink", "glass", "notes", "pair", "pink", "drawn"):
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
@@ -2505,12 +3381,17 @@ class Macro(object):
         ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips",
                                  self.tap_limits()[0] if taps else 0.0)
         notes = Notes(left, right, self.note_speed) if self.reel_kind() == "notes" else None
+        metro = None
+        if self.reel_kind() == "beat":
+            metro = Metronome(left, right, self.geom[2], self.beat_period)
+            metro.lag = self.beat_lag
+            ctl.beat = lambda a, b: metro.beats(a, b) if metro.ready() else None
         looks = [] if self.went is not None or notes else None       # a rod test, or notes: how fast it looks
         edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned, self.learned_delay)
-        y, tw = self.geom[2], right - left
-        up = 1.24 if notes else 0.2                 # the notes fall from high above
+        y, tw = self.reel_y(), right - left
+        up = 1.24 if notes else 0.27 if metro else 0.2      # the notes fall from high above
         self.scr.follow(left - 0.05 * tw, y - up * tw, 1.1 * tw, (up + 0.17) * tw)
         start = last_seen = time.time()
         self.trace = [] if c.get("_trace") else None
@@ -2521,6 +3402,7 @@ class Macro(object):
         progress_hist = []
         fish_v = bar_v = 0.0
         prev = last_fish = odd = None
+        end_seen = start                  # when the fish was last seen anywhere but at the very end
         seen_fish = None
         bar_w = None                      # width of the bar while it was bright
         self.bar_known, widths = None, []
@@ -2537,9 +3419,13 @@ class Macro(object):
             rd = self.read_reel()
             for done in self.end_turn():
                 ctl.turned(done)
+                if metro and ctl.action:
+                    self.beat_press(metro, ctl, done)
                 if taps:
                     edges.append([done, on_fish, None])
                     was_held = self.holding
+            if metro:
+                self.watch_metro(metro)
             now = time.time()
             frames += 1
             begun = t0
@@ -2577,6 +3463,8 @@ class Macro(object):
                         self.learned, self.learned_delay = ctl.accel, ctl.delay
                     if notes:
                         self.tell_notes(notes, start)
+                    if metro:
+                        self.tell_beat(metro, last_seen - start)
                     if looks:
                         self.tell_looks(looks, ctl)
                         self.tell_path(looks, ctl)
@@ -2605,6 +3493,7 @@ class Macro(object):
                 self.trace.append([round(t0 - start, 4), round(now - start, 4), rd.fish, rd.bar[0], rd.bar[1],
                                    rd.progress, int(self.holding), int(rd.bar is rd.dim)])
             if rd.progress is not None:
+                ctl.low = rd.progress < (0.2 if ctl.low else 0.12)
                 progress_hist.append((now, rd.progress))
                 if len(progress_hist) > 60:
                     del progress_hist[:20]
@@ -2613,6 +3502,12 @@ class Macro(object):
                     if e[2] is None and now - e[0] >= 0.15:
                         before = [p for tt, p in progress_hist if tt <= e[0] + 0.03]
                         e[2] = rd.progress - before[-1] if before else 0.0
+            if rd.fish is not None and last_fish is not None and not rd.bar[0] <= rd.fish <= rd.bar[1] \
+                    and min(rd.fish - left, right - rd.fish) < 0.012 * tw and abs(rd.fish - last_fish) > 0.15 * tw \
+                    and now - end_seen < 0.6:
+                rd.fish = None            # the track's own end, seen beside the bar (Olympian Godbreaker)
+            elif rd.fish is not None:
+                end_seen = now
             if rd.fish is None:
                 if last_fish is None:
                     continue
@@ -2643,7 +3538,10 @@ class Macro(object):
                 aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else None
                 self.aria_gap = 0.18 if aims else 0.09
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time(), aims=aims)
+            pressed = want and not self.holding
             self.hold(want)
+            if metro and pressed and self.holding:
+                self.beat_press(metro, ctl, time.time())
             if self.film:
                 self.film[-1][6], self.film[-1][8], self.film[-1][9] = rd.progress, int(want), ctl.turn
                 self.film[-1][11] = (time.time(), ctl.accel, ctl.delay) + (ctl.speeds or (None, None))
@@ -2673,6 +3571,47 @@ class Macro(object):
                  mid([q[2] - q[4] for q in looks]), mid([q[2] - q[0] for q in looks]),
                  mid([b[4] - a[2] for a, b in zip(looks, looks[1:])]),
                  ", ".join("%.1f/%.2f: %.0f" % (f[1], f[2], f[0]) for f in fits[:4])), flush=True)
+
+    beat_period, beat_lag, beat_tally, beat_last = None, 0.03, {}, None
+    BEAT_LAGS = (0.03, 0.06, 0.0, 0.09, -0.03)
+
+    def watch_metro(self, metro):
+        """The part of the picture with the Lullaby's metronome, from the same moment as the reel."""
+        x, y, w, h = metro.box
+        region = {"left": int(x), "top": int(y), "width": int(w), "height": int(h)}
+        got = self.scr.stream.cut(region, self.scr.used - 1) if self.scr.stream is not None and self.scr.streamed else None
+        if got:
+            _, shot, shown = got
+        else:
+            shown = time.time()
+            shot = self.scr.sct.grab(region)
+        rgb = shot.rgb
+        metro.box = (region["left"], region["top"], region["width"], region["height"])
+        metro.look(shown, rgb, shot.size.width, shot.size.height, shot.size.width / float(region["width"]))
+
+    def beat_press(self, metro, ctl, when):
+        ctl.beat_used.append(when)
+        del ctl.beat_used[:-12]
+        ctl.beat_apart = metro.apart()
+        if metro.ready():
+            metro.presses.append(when)
+
+    def tell_beat(self, metro, seconds):
+        """One line about the clicks of this reel. If many of them miss, the game counts them
+        sooner or later than expected: try another delay, and keep the best."""
+        n, bad = len(metro.presses), len(metro.misses)
+        self.beat_last = (n, bad, seconds)
+        if metro.swing:
+            self.beat_period = metro.swing[0]
+        got = self.beat_tally.setdefault(self.beat_lag, [0, 0])
+        got[0], got[1] = got[0] + n, got[1] + bad
+        print("   beat: %d clicks, %d off (red %d times), swing %s, off by %s degrees, sections %s, delay %.2f"
+              % (n, bad, metro.flashes, "%.3f s" % metro.swing[0] if metro.swing else "not found",
+                 "-" if metro.off is None else "%.0f" % metro.off, metro.sections, self.beat_lag), flush=True)
+        share = lambda lag: self.beat_tally[lag][1] / float(max(1, self.beat_tally[lag][0]))
+        if got[0] >= 12 and share(self.beat_lag) > 0.2:
+            fresh = [v for v in self.BEAT_LAGS if v not in self.beat_tally]
+            self.beat_lag = fresh[0] if fresh else min(self.beat_tally, key=share)
 
     paths_told = 0
 
@@ -2724,6 +3663,9 @@ class Macro(object):
         self.style = None                           # look of this rod's reel: "white" or "red"
         self.reds = self.pinks = 0
         self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
+        self.drawn_off = self.drawn_look = 0
+        if c.get("reel_proved"):                    # a search during the last rod may have ended in the wrong place:
+            self.win = None                         # refresh_window() goes back to where a reel was really played
         k.reset()
         if not self.refresh_window():
             say(c, "I can't find the Roblox window. Open Roblox and join Fisch first.")
@@ -2751,6 +3693,8 @@ class Macro(object):
             self.halted = True
         finally:
             self.hold(False)
+            if self.nav_on and not roblox_in_front() and roblox_window():
+                focus_roblox()            # stopped from the panel, so that is in front
             if self.nav_on and roblox_in_front():
                 self.tap("\\")            # put Roblox UI navigation back the way it was
                 self.nav_on = self.nav_confirmed = False
@@ -2797,7 +3741,8 @@ class Macro(object):
                 if self.interrupted():
                     continue
             self.hold_rod()
-            if self.cast():
+            self.before_cast()
+            if self.interrupted() or self.cast():
                 continue
             r = self.wait_for_reel()
             if r == "timeout":
@@ -2840,7 +3785,7 @@ class Macro(object):
                 r, stats = self.reel()
             finally:
                 self.scr.unfollow()
-            if r == "caught" and self.geom:
+            if r == "caught" and self.geom and self.reel_kind() not in ("pair", "pink"):    # those find it themselves
                 x, y, w, h = self.win
                 spot = [self.geom[0] - x, self.geom[1] - x, self.geom[2] - y, w, h]
                 if stats["inside"] > 0.5 and spot != c.get("reel_proved"):

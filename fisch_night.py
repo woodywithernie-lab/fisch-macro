@@ -17,6 +17,7 @@ enchant, fishes, reads the real count from the Quest Book, claims the reward, ne
 these one after the other. It sells only in money mode, and only after you switched selling on.
 Progress is written to night_log.txt.
 """
+import difflib
 import json
 import math
 import os
@@ -178,6 +179,99 @@ def plain_relics(words, kind="enchant relic"):
 
 def plain(text):
     return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+class Tuning(object):
+    """
+    Which of the Lullaby's six modes to play next. The user's way: ten minutes of one buff, then on to
+    the next (Q), round and round with ten minutes more each time. A buff about to run out goes first.
+    """
+    NAMES = ("Resistant", "Quickening", "Strengthening", "Fortuitous", "Prismatic", "Serenity")     # the order of Q
+    STEP, SOON = 600, 120
+
+    def __init__(self, cap=8 * 3600):
+        self.at = None                              # the mode the rod is in; None: not known yet
+        self.goal, self.cap = self.STEP, cap
+        self.last, self.unseen = {}, {}             # name: (seconds left, when); looks in a row without it
+        self.peak, self.stuck, self.top = {}, {}, {}
+        self.turned = self.gained = self.played = 0.0
+
+    def left(self, name, now):
+        s, when = self.last.get(name, (0, now))
+        return max(0.0, s - (now - when))
+
+    def seen(self, now, times, clicks):
+        """The time left on each buff before the next cast, and how many beats the last reel had."""
+        grew = {}
+        for i, name in enumerate(self.NAMES):
+            before = self.left(name, now)
+            if name in times:
+                # more than that was misread before, and one that was hidden may only look new
+                if clicks and 4 < times[name] - before < 22 * clicks + 20 and (i == self.at or not self.unseen.get(name)):
+                    grew[i] = times[name] - before
+                self.last[name], self.unseen[name] = (times[name], now), 0
+            elif before:                            # one look can miss it: go by the clock for a while
+                self.unseen[name] = self.unseen.get(name, 0) + 1
+                if self.unseen[name] >= 4:
+                    self.last.pop(name)
+        if grew:
+            i = max(grew, key=grew.get)
+            if grew.get(self.at, 0) > 0.4 * grew[i]:
+                i = self.at
+            self.at, self.gained, self.played = i, self.gained + grew[i], self.played + clicks
+        if self.at is not None and clicks >= 5 and self.NAMES[self.at] in times:
+            name, value = self.NAMES[self.at], times[self.NAMES[self.at]]
+            if value > self.peak.get(name, 0) + 2:
+                self.peak[name], self.stuck[name] = value, 0
+            else:                                   # plenty of beats and no higher: that's as far as it goes
+                self.stuck[name] = self.stuck.get(name, 0) + 1
+                if self.stuck[name] >= 3 and value >= 1500:
+                    self.top[name] = self.peak[name]
+        return grew
+
+    def full(self, name, now):
+        return self.left(name, now) >= self.top.get(name, self.cap) - 90
+
+    def presses(self, now):
+        """How many times to press Q before the next cast."""
+        if self.at is None:
+            return 0
+        left = [self.left(n, now) for n in self.NAMES]
+        ahead = [(self.at + k) % 6 for k in range(1, 6)]
+        soon = [i for i in ahead if 0 < left[i] < self.SOON]
+        if soon and left[self.at] >= 1.5 * self.SOON:
+            return (min(soon, key=lambda i: left[i]) - self.at) % 6
+        while True:
+            open_ = [i for i in range(6) if left[i] < self.goal and not self.full(self.NAMES[i], now)]
+            if open_ or self.goal >= self.cap:
+                break
+            self.goal += self.STEP
+        if self.at in open_:
+            return 0
+        if not open_:                               # all full: keep up the lowest
+            return (min(range(6), key=lambda i: left[i]) - self.at) % 6
+        return next((i - self.at) % 6 for i in ahead if i in open_)
+
+    def turn(self, n):
+        self.at = (self.at + n) % 6
+
+
+def buff_times(words):
+    """{"Serenity": 244, ...} from [(text, x, y)]: the name of each buff with its time right under it."""
+    out, clocks = {}, []
+    for text, x, y in words:
+        t = text.strip().replace("O", "0").replace("o", "0").replace(".", ":").replace(";", ":").replace(" ", "")
+        if re.fullmatch(r"(\d{1,2}:)?\d{1,2}:\d{2}", t):
+            n = 0
+            for part in t.split(":"):
+                n = 60 * n + int(part)
+            clocks.append((n, x, y))
+    for text, x, y in words:
+        name = difflib.get_close_matches(plain(text), [plain(n) for n in Tuning.NAMES], 1, 0.78)
+        under = [(cy - y, n) for n, cx, cy in clocks if abs(cx - x) < 0.022 and 0.02 < cy - y < 0.075]
+        if name and under:
+            out[next(n for n in Tuning.NAMES if plain(n) == name[0])] = min(under)[1]
+    return out
 
 
 PROBLEMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "problems.txt")
@@ -1477,10 +1571,47 @@ class Night(ft.Traveler):
         return False
 
     # --- money mode and just fishing
-    def free(self, money, setup):
+    tuning, tuned = None, 0
+    BUFFS = (0.0, 0.5, 0.29, 0.5)                   # the icons at the bottom left
+
+    def before_cast(self):
+        """Lullaby buffs: read how long each one lasts, and switch the rod's mode with Q if it's time."""
+        t = self.tuning
+        if t is None:
+            return
+        times, now = buff_times(self.read(self.BUFFS, 2)), time.time()
+        hits, bad, _ = self.beat_last or (0, 0, 0)
+        self.beat_last = None
+        grew = t.seen(now, times, max(0, hits - bad))
+        if grew:
+            note("   buffs: %s" % ", ".join("%s +%d s with %d beats" % (t.NAMES[i], g, hits - bad) for i, g in grew.items()))
+        n, was = t.presses(now), t.at
+        if now - self.tuned > 60 or n:
+            self.tuned = now
+            note("   buffs: %s" % (", ".join("%s %d:%02d" % ((k,) + divmod(int(t.left(k, now)), 60))
+                                              for k in t.NAMES if t.left(k, now)) or "none yet"))
+        if n and not self.interrupted():
+            self.periods[was] = self.beat_period
+            for _ in range(n):
+                self.tap("q", 0.05)
+                time.sleep(0.8)
+            t.turn(n)
+            self.beat_period = self.periods.get(t.at)
+            note("   Lullaby: on to %s" % t.NAMES[t.at])
+            self.hold_rod()
+
+    def free(self, money, setup, buffs=False):
+        """See fish_freely(). With buffs: the Lullaby, going round its six modes."""
+        self.tuning, self.periods = Tuning() if buffs else None, {}
+        try:
+            return self.fish_freely(money, dict(setup, rod="Lullaby") if buffs else setup)
+        finally:
+            self.tuning = None
+
+    def fish_freely(self, money, setup):
         """Fish without a quest, at a saved spot or on the deck. Returns "enough", "skipped" or "stopped"."""
         mine = fm.rod_profile(setup.get("rod") or "")       # what the setup leaves open, the rod's page says
-        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Making money" if money else "Just fishing"}
+        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Lullaby buffs" if self.tuning else "Making money" if money else "Just fishing"}
         q.update({k: setup.get(k) or mine[k] for k in ("bait", "enchant", "sky")})
         note("== %s: %s" % (q["rod"], q["quest"]))
         if setup.get("rod"):
@@ -1873,7 +2004,7 @@ def load_plan(chosen):
     steps = read_json(PLAN, []) if mode == "lineup" else [{"do": mode, "setup": chosen.get("setup", "")}]
     out = []
     for step in steps:
-        if step.get("do") not in ("quests", "money", "fish"):
+        if step.get("do") not in ("quests", "money", "fish", "buffs"):
             continue
         mine = {} if step["do"] == "quests" else setups.get(step.get("setup"), {})
         out.append({"do": step["do"], "setup": mine, "spot": spots.get(mine.get("spot")), "until": step.get("until")})
@@ -1997,7 +2128,7 @@ def try_rods(n, which):
 
 def say_step(step):
     u = step.get("until") or {}
-    what = {"quests": "quests", "money": "making money", "fish": "just fishing"}[step["do"]]
+    what = {"quests": "quests", "money": "making money", "fish": "just fishing", "buffs": "Lullaby buffs"}[step["do"]]
     unit = {"fish": "%s fish", "minutes": "%s minutes", "quests": "%s quests", "money": "%s C$"}.get(u.get("what"))
     return what + (" for " + unit % format(u["n"], ",") if unit and u.get("n") else "")
 
@@ -2026,9 +2157,9 @@ def run_plan(n, plan, only=None, going_on=False):
             for k, v in run_all(n, quests).items():
                 results.setdefault(k, []).extend(v)
         else:
-            r = n.free(step["do"] == "money", step["setup"])
+            r = n.free(step["do"] == "money", step["setup"], step["do"] == "buffs")
             n.tally()
-            name = "making money" if step["do"] == "money" else "just fishing"
+            name = say_step({"do": step["do"]})
             if r == "skipped":
                 problem({"rod": step["setup"].get("name", "Your rod"), "quest": name}, note.last)
             results.setdefault("done" if r == "enough" else r, []).append(name)
