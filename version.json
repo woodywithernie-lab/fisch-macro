@@ -1,5 +1,5 @@
 {
- "version": 38,
+ "version": 39,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Finds out faster that it isn't on the deck, no longer loses its way on the hill near Merlin, and can test one rod or all rods (Rods tab)"
+ "notes": "Reads the compass much better and faster on an ordinary screen, so it turns the right way and gets to the deck sooner"
 }
