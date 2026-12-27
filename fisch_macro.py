@@ -778,6 +778,7 @@ def glass_strip(rgb, w, h, scale, left, track, y, known=None):
     return Reading(None if fish is None else at(fish), (at(bar[0]), at(bar[1])) if bar else None, full), looks
 
 
+_NOTE_G2 = bytes(1 if v >= 118 else 0 for v in range(256))
 _NOTE_G = bytes(1 if v >= 165 else 0 for v in range(256))
 
 
@@ -841,10 +842,41 @@ def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
                 i = g.find(1, i + 1)
         return out
     step = max(1, int(0.006 * u))
+
+    def pale(y0, y1):
+        """Like specks(), for the notes: they can be faint, so what counts is that they are paler than
+        what is left and right of them."""
+        out, d, many = [], int(0.062 * u), 0
+        for r in range(max(0, y0), min(h, y1), 2 * step):
+            a = 3 * r * w
+            row = rgb[a + 1:a + 3 * w:3]
+            g = row.translate(_NOTE_G2)
+            if 1 not in g:
+                continue
+            i = g.find(1)
+            while i >= 0:
+                v = row[i]
+                if (v - row[max(0, i - d)] >= 38 and v - row[min(w - 1, i + d)] >= 38
+                        and rgb[a + 3 * i] >= 0.86 * v and rgb[a + 3 * i + 2] >= 1.02 * v):
+                    many += 1
+                    if many > 6000:
+                        return []
+                    for b in out:
+                        if b[0] - 0.022 * u <= i <= b[1] + 0.022 * u and r - b[3] <= 0.022 * u:
+                            b[0], b[1], b[3], b[4] = min(b[0], i), max(b[1], i), r, b[4] + 1
+                            break
+                    else:
+                        out.append([i, i, r, r, 1])
+                i = g.find(1, i + 1)
+        return out
     notes = []
-    for a, b, c, d, n in specks(0, line(-0.032), step):
-        if 0.025 * u <= b - a <= 0.065 * u and 0.055 * u <= d - c <= 0.095 * u and (c + d) / 2.0 < line(-0.10):
-            notes.append((left + (a + b) / 2.0 / scale, (y - (c + d) / 2.0) / u))
+    for found, gap in ((specks(0, line(-0.032), step), step), (pale(0, line(-0.032)), 2 * step)):
+        for a, b, c, d, n in found:
+            x, up = left + (a + b) / 2.0 / scale, (y - (c + d) / 2.0) / u
+            if (0.025 * u <= b - a <= 0.068 * u and 0.055 * u <= d - c + gap - step <= 0.097 * u and 0.10 < up < 1.16
+                    and n * gap >= 0.22 * (b - a + 1) * (d - c + 1)
+                    and not any(abs(x - q) < 0.05 * tw and abs(up - v) < 0.05 for q, v in notes)):
+                notes.append((x, up))
     # the feather, but not a note that is passing it
     top, fish, best = line(-0.092), None, None
     for a, b, c, d, n in specks(line(-0.125), line(-0.068), 1):
@@ -866,7 +898,7 @@ def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
 
 class Notes(object):
     """Pinion's Aria: follows the falling notes and tells when and where each will land."""
-    SPEED = 0.5                                     # track widths per second, until it has seen them fall
+    SPEED = 0.78                                    # track widths per second, until it has seen them fall
 
     def __init__(self, left, right, speed=None):
         self.left, self.span = float(left), float(right - left)
@@ -918,7 +950,8 @@ class Notes(object):
                 continue
             keep.append(n)
         self.live = keep
-        return sorted(((n[0], self.lands(n)) for n in keep), key=lambda q: q[1])
+        # Only what has been seen falling: letters and lights stay where they are.
+        return sorted(((n[0], self.lands(n)) for n in keep if n[1][0][1] - n[1][-1][1] > 0.04), key=lambda q: q[1])
 
 
 def locate_reel(rgb, w, h, scale, bright=236):
