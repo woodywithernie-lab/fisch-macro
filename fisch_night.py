@@ -1186,6 +1186,9 @@ class Night(ft.Traveler):
         return self.on_deck or self.home()
 
     def elsewhere(self):
+        return self.on_foot(self.elsewhere_)
+
+    def elsewhere_(self):
         """Is it plainly not on the deck? Reading the numbers takes long on an older Mac, and at the
         railing it only believes numbers that fit there. So first a look without any expectations."""
         if not (self.hold_slot("gps") or self.take("gps")):
@@ -1206,6 +1209,9 @@ class Night(ft.Traveler):
 
     # --- saved spots
     def at_spot(self):
+        return self.on_foot(self.at_spot_)
+
+    def at_spot_(self):
         """Already there? Then take the last steps. Reads the GPS without guessing where it is."""
         s = self.spot
         low, high = s["y"] - 15, s["y"] + 15

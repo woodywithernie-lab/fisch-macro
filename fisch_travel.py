@@ -1118,6 +1118,16 @@ class Traveler(fm.Macro):
             return False
         if self.hold_slot(name):
             return True
+        if self.walking:                            # in first person the game keeps the pointer in the middle
+            self.set_zoom()
+            try:
+                return self.take_out(name)
+            finally:
+                self.look_from(self.view)
+        return self.take_out(name)
+
+    def take_out(self, name):
+        """Put an item in your hand from the inventory."""
         if not self.inventory_open():
             self.hold_rod()      # picking an item you already hold would put it away
         for _ in range(2):
@@ -1415,7 +1425,7 @@ class Traveler(fm.Macro):
     walking, astern = False, 0
 
     def on_foot(self, go, *how, **more):
-        """walk() or follow() with the view that is best for reading the compass and the GPS."""
+        """walk(), follow() or the last steps with the view that is best for reading the compass and the GPS."""
         if not self.soft or self.walking:
             return go(*how, **more)
         self.walking, self.astern = True, 0
@@ -1767,7 +1777,10 @@ class Traveler(fm.Macro):
     def to_railing(self):
         return self.stand_at(RAILING[0], 131, RAILING[1], HOME_FACING, 110, 150)
 
-    def stand_at(self, x, y, z, facing, low, high):
+    def stand_at(self, *how):
+        return self.on_foot(self.stand_, *how)
+
+    def stand_(self, x, y, z, facing, low, high):
         """Stand on one spot just behind the railing, looking at the water. Further back a short
         cast lands on the planks; walking on without the GPS can end in the sea.
         self.astray says whether the GPS clearly showed another place (not just unreadable)."""

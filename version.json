@@ -1,5 +1,5 @@
 {
- "version": 41,
+ "version": 42,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "The compass is now read by its real shape and on dark backgrounds too, so walking no longer goes the wrong way."
+ "notes": "The last steps to the railing also look in first person, so they no longer take minutes."
 }
