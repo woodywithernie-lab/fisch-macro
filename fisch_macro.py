@@ -2579,6 +2579,7 @@ class Macro(object):
                         self.tell_notes(notes, start)
                     if looks:
                         self.tell_looks(looks, ctl)
+                        self.tell_path(looks, ctl)
                     recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
                     final = max(recent) if recent else 0.0
                     if taps:                        # each tap adds 5%, so the last look can be short of full
@@ -2672,6 +2673,22 @@ class Macro(object):
                  mid([q[2] - q[4] for q in looks]), mid([q[2] - q[0] for q in looks]),
                  mid([b[4] - a[2] for a, b in zip(looks, looks[1:])]),
                  ", ".join("%.1f/%.2f: %.0f" % (f[1], f[2], f[0]) for f in fits[:4])), flush=True)
+
+    paths_told = 0
+
+    def tell_path(self, looks, ctl):
+        """For the first reels of a rod test: where the bar was, and when the button changed."""
+        pts = [(q[0], q[3]) for q in looks if q[3] is not None]
+        if self.went is None or self.paths_told >= 6 or len(pts) < 40:
+            return
+        self.paths_told += 1
+        t0, last = pts[0][0], pts[0][0]
+        out = []
+        for t, x in pts:
+            out.append("%d:%03d" % (round((t - last) * 1000), round(x * 1000)))
+            last = t
+        print("   path: half %.3f; %s" % (ctl.half, " ".join(out)))
+        print("   button: " + " ".join("%s%.3f" % ("+" if on else "-", t - t0) for t, on in ctl.cmds if t > 0), flush=True)
 
     def tell_notes(self, notes, start):
         """Pinion's Aria: one line about the notes of this reel."""
