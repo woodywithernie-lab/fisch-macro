@@ -1257,6 +1257,45 @@ class Traveler(fm.Macro):
         self.press("o", out)
         time.sleep(0.3)
 
+    VIEW = (0.6, 420)                               # zooming out, in seconds; then the slope, see tilt()
+
+    def fishing_view(self, view=None):
+        """The same view for every reel: this far away, looking down this steeply."""
+        out, up = view or self.VIEW
+        self.set_zoom(out)
+        self.tilt(up)
+
+    def tilt(self, up):
+        """Look straight down (as far as the game goes), then this many mouse points up again: about
+        a quarter of a degree each. Moving the mouse with the right button held turns the camera."""
+        if not self.gate():
+            return
+        x, y, w, h = self.win
+        at = Quartz.CGPointMake(x + w * 0.5, y + h * 0.4)
+        self.mouse.position = (at.x, at.y)
+        time.sleep(0.05)
+        self.mouse.move(1, 0)
+        time.sleep(0.05)
+
+        def send(kind, dy=0):
+            e = Quartz.CGEventCreateMouseEvent(None, kind, at, Quartz.kCGMouseButtonRight)
+            Quartz.CGEventSetIntegerValueField(e, Quartz.kCGMouseEventDeltaX, 0)
+            Quartz.CGEventSetIntegerValueField(e, Quartz.kCGMouseEventDeltaY, int(dy))
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, e)
+        send(Quartz.kCGEventRightMouseDown)
+        try:
+            time.sleep(0.1)
+            for way, much in ((1, 900), (-1, up)):
+                while much > 0 and not self.interrupted():
+                    step = min(20, much)
+                    send(Quartz.kCGEventRightMouseDragged, way * step)
+                    much -= step
+                    time.sleep(0.012)
+                time.sleep(0.1)
+        finally:
+            send(Quartz.kCGEventRightMouseUp)
+        time.sleep(0.2)
+
     view = 0
 
     def look_from(self, view=0):

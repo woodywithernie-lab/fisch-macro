@@ -1164,8 +1164,9 @@ class App(F.NSObject):
 
     def setupSave_(self, _):
         name, rod, bait = (str(f.stringValue()).strip() for f in (self.s_name, self.s_rod, self.s_bait))
+        name = name or rod
         if not name:
-            return self.s_note.setStringValue_("Give the setup a name first.")
+            return self.s_note.setStringValue_("Give the setup a name or pick a rod first.")
         if bait and not rod:
             return self.s_note.setStringValue_("Pick a rod too. The bait is put on together with it.")
         new = {"name": name, "rod": rod, "bait": bait,

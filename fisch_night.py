@@ -187,9 +187,10 @@ class Tuning(object):
     the next (Q), round and round with ten minutes more each time. A buff about to run out goes first.
     """
     NAMES = ("Resistant", "Quickening", "Strengthening", "Fortuitous", "Prismatic", "Serenity")     # the order of Q
+    WANTED = ("Resistant", "Quickening", "Fortuitous", "Prismatic")     # the user doesn't need the other two
     STEP, SOON = 600, 120
 
-    def __init__(self, cap=8 * 3600):
+    def __init__(self, cap=7.5 * 3600):
         self.at = None                              # the mode the rod is in; None: not known yet
         self.goal, self.cap = self.STEP, cap
         self.last, self.unseen = {}, {}             # name: (seconds left, when); looks in a row without it
@@ -237,19 +238,20 @@ class Tuning(object):
         if self.at is None:
             return 0
         left = [self.left(n, now) for n in self.NAMES]
-        ahead = [(self.at + k) % 6 for k in range(1, 6)]
+        mine = [i for i, n in enumerate(self.NAMES) if n in self.WANTED]
+        ahead = [i for i in ((self.at + k) % 6 for k in range(1, 6)) if i in mine]
         soon = [i for i in ahead if 0 < left[i] < self.SOON]
-        if soon and left[self.at] >= 1.5 * self.SOON:
+        if soon and (left[self.at] >= 1.5 * self.SOON or self.at not in mine):
             return (min(soon, key=lambda i: left[i]) - self.at) % 6
         while True:
-            open_ = [i for i in range(6) if left[i] < self.goal and not self.full(self.NAMES[i], now)]
+            open_ = [i for i in mine if left[i] < self.goal and not self.full(self.NAMES[i], now)]
             if open_ or self.goal >= self.cap:
                 break
             self.goal += self.STEP
         if self.at in open_:
             return 0
         if not open_:                               # all full: keep up the lowest
-            return (min(range(6), key=lambda i: left[i]) - self.at) % 6
+            return (min(mine, key=lambda i: left[i]) - self.at) % 6
         return next((i - self.at) % 6 for i in ahead if i in open_)
 
     def turn(self, n):
@@ -1703,6 +1705,24 @@ class Night(ft.Traveler):
     def buffs_due(self):
         return not self.stay and super(Night, self).buffs_due()
 
+    viewed = None                                   # the view it set last
+
+    def before_reel_view(self):
+        """The camera for fishing, once after every arrival at the water."""
+        if self.stay or self.interrupted() or not getattr(self, "on_deck", False):
+            return
+        want = self.VIEW
+        if self.viewed != want:
+            try:
+                self.fishing_view(want)
+            except Exception as e:
+                note("The camera view couldn't be set (%s). Fishing with it as it is." % e)
+            self.viewed = want
+
+    def set_zoom(self, *how):
+        self.viewed = None
+        return super(Night, self).set_zoom(*how)
+
     def fish(self, q, catches):
         c = self.cfg
         c["goal"], c["rod_name"], c["keep_sky"], c["speak"] = catches, q["rod"], q.get("sky", ""), False
@@ -1712,6 +1732,7 @@ class Night(ft.Traveler):
         if not q.get("place") and not self.aim():
             self.home()
         self.fishing = not q.get("place")
+        self.before_reel_view()
         # On the deck a fresh start from Merlin cures it when nothing bites, so don't wait long.
         c["give_up_after_no_bites"] = 6 if self.fishing and not self.stay else 12
         self.run(countdown=0)
