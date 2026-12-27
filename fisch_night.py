@@ -594,9 +594,22 @@ class Night(ft.Traveler):
         for _ in range(3):
             if self.inventory_open() and self.find(r"ench\w{2,5}\s*rod", (0.3, 0.33, 0.2, 0.12)):
                 return True
+            if self.inventory_open() and self.enchant_button():
+                return True                         # it was only hidden by a label
             self.tap("g", 0.05)
             time.sleep(1.5)
         return False
+
+    def enchant_button(self):
+        """Where the inventory's Enchant Rod button is, or None. The price label of the box under the pointer
+        stays after a click and can lie right over the button, so the pointer goes off the grid first."""
+        self.point_at((0.9, 0.75))
+        for _ in range(3):                          # a letter can be misread, and the label takes a moment to go
+            time.sleep(0.4)
+            button = self.find(r"^\W*(?:enchant|ench\w{2,5})\s*rod\W*$", (0.3, 0.33, 0.24, 0.12))
+            if button or self.interrupted():
+                break
+        return button if button and 0.34 < button[1] < 0.43 else None       # Sell All is right next to it
 
     def pick_relic(self, kind="enchant relic"):
         """Take a plain relic of this kind, starred or not. The inventory stays open."""
@@ -762,9 +775,8 @@ class Night(ft.Traveler):
     def use_relic(self, name, again=3):
         """Enchant the rod with the relic in hand. True once the relic is gone."""
         had, was = self.items(), self.text(SLOT_1)
-        area = (0.3, 0.33, 0.24, 0.12)
-        button = self.find(r"^\W*enchant rod\W*$", area)
-        if not button or not 0.34 < button[1] < 0.43:       # Sell All is right next to it
+        button = self.enchant_button()
+        if not button:
             return False
         self._click(button[1:])
         go = None
@@ -828,14 +840,13 @@ class Night(ft.Traveler):
     def charge(self):
         """Use the relic in hand for the rod's Power Level. True if the game says it went up, False if it
         should be tried again (the altar needs a few seconds each time), None if something is not as expected."""
-        for _ in range(3):                          # a letter can be misread, or hidden by the pointer
-            button = self.find(r"^\W*(?:enchant|ench\w{2,5})\s*rod\W*$", (0.3, 0.33, 0.24, 0.12))
-            if button or self.interrupted():
-                break
-            time.sleep(0.4)
-        if not button or not 0.34 < button[1] < 0.43:       # Sell All is right next to it
+        button = self.enchant_button()
+        if not button:
+            if not self.interrupted():
+                note("   can't find the Enchant Rod button")
             return None
         if not sovereign_on(self.text(SLOT_1)) and not sovereign_on(self.text(SLOT_1, 3)):
+            note("   can't read the rod's enchant, so no relic is used")
             return None                             # on any other rod the relic would change the enchant
         self._click(button[1:])
         go = None
@@ -1106,6 +1117,8 @@ class Night(ft.Traveler):
                 page = self.text(BOOK_PAGE)
                 if name[:10] in without_rod(q, page) and rod_key(q) in plain(page):
                     got = count_in(page)
+                    if not got and re.search(r"claim\s*your\s*reward", page, re.I):
+                        got = "done"                # one catch can count for several: 25067 of 25000
                     if got:
                         break
                 time.sleep(0.7)

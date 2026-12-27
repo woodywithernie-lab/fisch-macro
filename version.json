@@ -1,5 +1,5 @@
 {
- "version": 35,
+ "version": 36,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Plaguereaver keeps Swift Might and uses Obsidian-Bone bait"
+ "notes": "Refilling a Sovereign enchant works when a price label covers the button; finished quests are claimed when the count goes past the goal"
 }
