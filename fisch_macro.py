@@ -254,7 +254,7 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red", "dark")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red", "dark", "sure", "ends", "aims")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
@@ -263,6 +263,8 @@ class Reading(object):
                                   # were, and how many marks looked like the fish
         self.notes, self.red = (), False    # see aria_strip()
         self.dark = None          # Remembrance's second fish, see pair_strip()
+        self.sure, self.ends = 0, 0     # Noiseform: how many rows showed the fish; how many ends of the track were seen
+        self.aims = None          # Noiseform: [(place, time), ...] where the bar has to be, in track widths
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -590,6 +592,7 @@ def drawn_strip(rgb, w, h, scale, left, track, y, art):
 # What drawn_strip() looks for, at 402 px of track. "fish": points of the marker (dx, dy from the reel's middle, green);
 # "bar": its width in track widths; "rows": where its end lines are; "progress": row and half width; "tall": the picture.
 ART = {
+    "Noiseform": {"noise": True, "tall": (0.76, 0.1)},                      # see noise_strip(); the warning flashes high above
     "Blade Of Glorp": {"glow": True, "tall": (0.06, 0.08)},                 # see glow_strip()
     "Black Fairy": {"bar": 0.387, "rows": (-7, 8), "progress": (29, 0.274), "tall": (0.25, 0.1), "fish": (
         (-2, -88, 78), (0, -88, 51), (-4, -86, 72), (-2, -86, 96), (0, -86, 48), (2, -86, 51), (-6, -84, 83),
@@ -622,6 +625,249 @@ ART = {
         (0, 1, 13), (2, 1, 19), (-2, 3, 19), (0, 3, 19), (2, 3, 38), (-2, 5, 27), (0, 5, 12), (2, 5, 39),
         (-2, 7, 15), (0, 7, 15), (2, 7, 21))},
 }
+
+
+def noise_strip(rgb, w, h, scale, left, track, y, last=None, spots=()):
+    """
+    Noiseform: a box with two arrows is the bar, a dark line with a glowing rim the fish. Three zones can lie
+    on the track, each with a white sign: circle (green), triangle (black), square (grey).
+    left: screen x of the picture's edge; track: its ends on the screen; y: the row of the reel's middle;
+    last: (left end, width, how far it can have moved since) of the bar, in track widths; spots: where zones are, on the screen.
+    Returns (Reading, [(sign, x), ...] or None): the zones only if all three were seen.
+    """
+    tw = track[1] - track[0]
+    k = scale * tw / 402.0
+    a, b = max(0, int(round((track[0] - left) * scale - 7 * k))), min(w, int(round((track[1] - left) * scale + 7 * k)))
+    n, rows = b - a, {}
+    at = lambda i: left + (a + i) / scale
+
+    def px(d, ch=1):
+        r = min(h - 1, max(0, y + int(round(d * k))))
+        if (r, ch) not in rows:
+            rows[(r, ch)] = rgb[(r * w + a) * 3 + ch:(r * w + b) * 3:3]
+        return rows[(r, ch)]
+    # the fish: it reaches out above and below the track, where nothing else covers it
+    rim, core = max(3, int(round(4 * k))), max(2, int(round(3 * k)))
+    votes = {}
+    for d in (-15, -13, -11, -9, 10, 12, 14, 16):
+        v = px(d)
+        dark = v.translate(NOISE_DARK)
+        i = dark.find(b"\1\1")
+        while i >= 0:
+            j = i
+            while j < n and dark[j]:
+                j += 1
+            low = min(v[i:j])
+            i0, i1 = i, j                           # the line's own few points, without a dark background next to it
+            while i0 < j and v[i0] > low + 16:
+                i0 += 1
+            while i1 > i0 + 1 and v[i1 - 1] > low + 16:
+                i1 -= 1
+            if i1 - i0 <= 6 * k and i0 >= rim and i1 + rim <= n and max(v[i0 - rim:i0]) >= low + 24 and max(v[i1:i1 + rim]) >= low + 24:
+                c = int(round((i0 + i1 - 1) / 2.0))
+                votes[c] = votes.get(c, 0) + 1
+            i = dark.find(b"\1\1", j)
+    fish, top = None, 0
+    for c in votes:
+        near = [q for q in range(c - 2, c + 3) if q in votes]
+        total = sum(votes[q] for q in near)
+        if total > top:
+            top, fish = total, sum(q * votes[q] for q in near) / float(total)
+    if top < 5:
+        fish = None
+    # the white line at each end of the track: without them there is no reel
+    framed = 0
+    for x in (track[0], track[1]):
+        i, found = int(round((x - left) * scale)) - a, {}
+        for d in (-6, -3, 0, 3, 6):
+            v = px(d)
+            for q in range(max(4, i - int(7 * k)), min(n - 4, i + int(8 * k) + 1)):
+                if v[q] >= 85 and v[q] >= max(v[q - 1], v[q + 1]) - 12 and min(v[q - 3], v[q - 2]) <= v[q] - 35 and \
+                        min(v[q + 2], v[q + 3]) <= v[q] - 35:
+                    found[q] = found.get(q, 0) + 1
+        q = max(found, key=found.get) if found else None
+        if q is not None and found[q] >= 4:
+            framed += 1
+    # the zones: a white sign in the middle of each
+    signs = []
+    for d in (-1, 1, 3):
+        white = bytes(x & z for x, z in zip(px(d, 0).translate(NOISE_WHITE), px(d, 2).translate(NOISE_WHITE)))
+        i = white.find(1)
+        while i >= 0:
+            j = white.find(0, i)
+            j = n if j < 0 else j
+            if 6 * k <= j - i <= 15 * k:
+                c = (i + j - 1) / 2.0
+                for s in signs:
+                    if abs(s[0] - c) <= 3 * k:
+                        s[1] += 1
+                        break
+                else:
+                    signs.append([c, 1])
+            i = white.find(1, j)
+    signs = sorted(s[0] for s in signs if s[1] >= 2)
+    zones = None
+    if len(signs) == 3 and min(signs[1] - signs[0], signs[2] - signs[1]) >= 40 * k:
+        look = []
+        for c in signs:                             # how red and how green each zone is beside its sign
+            r = g = m = 0
+            for d in (-5, -2, 2, 5):
+                for off in (-20, -17, -14, -11, 11, 14, 17, 20):
+                    q = int(round(c + off * k))
+                    if 0 <= q < n and (fish is None or abs(q - fish) > 7 * k):
+                        r, g, m = r + px(d, 0)[q], g + px(d)[q], m + 1
+            look.append((r / float(max(1, m)), g / float(max(1, m))))
+        order = [0, 1, 2]
+        square = max(order, key=lambda q: look[q][0])
+        order.remove(square)
+        circle = max(order, key=lambda q: look[q][1])
+        order.remove(circle)
+        zones = [("square", at(signs[square] + 0.5)), ("circle", at(signs[circle] + 0.5)), ("triangle", at(signs[order[0]] + 0.5))]
+    # the bar: two thin black lines, a known width apart
+    edge, rim_edge = {}, {}
+    lines = (-9, -8, -5, -3, 0, 3, 5, 9, 10)
+    for d in lines:
+        outer = abs(d) >= 8                         # a zone doesn't reach that far
+        v = px(d)
+        dark = v.translate(NOISE_BLACK)
+        i = dark.find(1, 3)
+        while 0 <= i < n - 5:
+            if dark[i + 1] or v[i + 1] <= v[i] + 25:
+                low = min(v[i], v[i + 1]) + (12 if outer else 18)
+                if (max if outer else min)(v[i - 2], v[i - 3]) >= low and max(v[i + 3], v[i + 4]) >= low:
+                    edge[i] = edge.get(i, 0) + 1
+                    if outer:
+                        rim_edge[i] = rim_edge.get(i, 0) + 1
+            i = dark.find(1, i + 1)
+    peaks = []
+    hidden = [(q[1] - left) * scale - a for q in zones] if zones else [(q - left) * scale - a for q in spots]
+    for i in sorted(edge):
+        s = sum(edge.get(q, 0) for q in (i - 1, i, i + 1)) / float(len(lines))
+        if any(abs(i - q) <= 26 * k for q in hidden):
+            s = max(s, 0.225 * sum(rim_edge.get(q, 0) for q in (i - 1, i, i + 1)))
+        s = min(1.0, s)
+        if peaks and i - peaks[-1][0] <= 3:
+            if s > peaks[-1][1]:
+                peaks[-1] = (i, s)
+        elif s >= 0.2:
+            peaks.append((i, s))
+    end0, end1 = (track[0] - left) * scale - a, (track[1] - left) * scale - a
+    # at the very ends the bar's line is the track's own
+    sure = 0.45 if last is not None and last[2] < 0.6 else 0.15
+    ends = [(end0 - 3.0 * k, sure), (end1 + 2.0 * k, sure)]
+    peaks = [p for p in peaks if (fish is None or abs(p[0] + 0.5 - fish) > 4 * k)
+             and end0 + 5 * k < p[0] < end1 - 5 * k] + (ends if last is not None else [(-1, 0.0), (-1, 0.0)])
+    away = lambda at: min(1.0, 0.5 * abs(at - last[0]) + 4.0 * max(0.0, abs(at - last[0]) - last[2]))
+    best = None
+    for p, sp in peaks:
+        for q, sq in peaks:
+            wide = (q - p) / (tw * scale)
+            if not 0.07 <= wide <= 0.6 or sp + sq < 0.85 or max(sp, sq) < 0.5:
+                continue
+            s = sp + sq
+            if last is not None:                    # a wrong zone makes it 0.72 times as wide
+                s -= min(0.8, 25.0 * abs(wide - last[1]), 0.1 + 25.0 * abs(wide - 0.72 * last[1])) + \
+                    away((p - end0) / (tw * scale))
+            else:
+                s -= min(0.5, 2.0 * abs(wide - 0.3))
+            if best is None or s > best[0]:
+                best = (s, p, q)
+    if best is not None and best[0] < 0.6:
+        best = None
+    if best is None and last is not None and last[2] < 0.5:       # one end hidden: go by the other and the width
+        wide = last[1] * tw * scale
+        for p, sp in peaks[:-2]:
+            for q in (p, p - wide):
+                far = abs((q - end0) / (tw * scale) - last[0])
+                if sp >= 0.55 and far < last[2] + 0.02 and end0 - 5 * k <= q <= end1 - wide + 5 * k and (best is None or sp - 3 * far > best[0]):
+                    best = (sp - 3 * far, q, q + wide)
+    bar = None if best is None else (at(best[1] + 1), at(best[2] + 1))
+    # the progress line
+    mid, half = (track[0] + track[1]) / 2.0 - left, 0.274 * tw
+    x0, x1, seen = max(0, int((mid - half) * scale)), min(w, int((mid + half) * scale)), []
+    for d in (28, 29, 30):
+        r = min(h - 1, y + int(round(d * k)))
+        seg = rgb[(r * w + x0) * 3 + 1:(r * w + x1) * 3:3].translate(NOISE_LINE)
+        first = seg.find(1, 0, int(8 * k) + 1)
+        end = seg.find(b"\0" * int(2 * k + 1), max(first, 0)) if first >= 0 else 0
+        seen.append((len(seg) if end < 0 else end) / float(max(1, len(seg))))
+    fish = None if fish is None else at(fish + 0.5)
+    rd = Reading(fish, bar, sorted(seen)[1], None)
+    rd.sure, rd.ends = top, framed
+    return rd, zones
+
+
+def noise_row(rgb, w, h, scale, left, track, y):
+    """The row of the reel's middle, found by the light line at the track's right end, near row y. None if it isn't there."""
+    k = scale * (track[1] - track[0]) / 402.0
+    x = (track[1] - left) * scale
+    best = None
+    for i in range(max(3, int(x - 6 * k)), min(w - 4, int(x + 8 * k) + 1)):
+        col = [rgb[(r * w + i) * 3 + 1] for r in range(h)]
+        side = [min(rgb[(r * w + i - 3) * 3 + 1], rgb[(r * w + i + 3) * 3 + 1]) for r in range(h)]
+        run = None
+        for r in range(h + 1):
+            on = r < h and col[r] >= 85 and side[r] <= col[r] - 35
+            if on and run is None:
+                run = r
+            elif not on and run is not None:
+                if 12 * k <= r - run <= 24 * k and abs((r + run - 1) / 2.0 - y) <= 16 * k:
+                    q = (sum(col[run:r]) / float(r - run), (r + run - 1) / 2.0)
+                    best = max(best, q) if best else q
+                run = None
+    return best and int(round(best[1]))
+
+
+# Noiseform's warning, 402 px of track wide: points just inside and just outside of each sign's outline, from its middle.
+def _noise_outline():
+    out = {"circle": [], "square": [], "triangle": []}
+    for i in range(24):
+        c, s = math.cos(i * math.pi / 12), math.sin(i * math.pi / 12)
+        out["circle"].append(((84 * c, 84 * s), (94 * c, 94 * s)))
+    for q in range(-65, 66, 26):
+        out["square"] += [((q, -83), (q, -94)), ((q, 83), (q, 94)), ((-83, q), (-94, q)), ((83, q), (94, q))]
+        out["triangle"].append(((q, 80), (q, 92)))
+    for i in range(1, 8):                           # its slanted sides, from (0, -83) to (93, 85)
+        x, y = 93 * (0.1 + 0.1 * i), -83 + 168 * (0.1 + 0.1 * i)
+        for side in (-1, 1):
+            out["triangle"].append(((side * (x - 5), y + 3), (side * (x + 6), y - 3)))
+    return out
+
+
+NOISE_SIGNS = _noise_outline()
+
+
+def noise_sign(rgb, w, h, scale, mx, my, tw):
+    """Noiseform: which big sign flashes above the reel, or None. mx, my: its middle in the picture."""
+    k = scale * tw / 402.0
+
+    def at(p):
+        x, y = int(round(mx + p[0] * k)), int(round(my + p[1] * k))
+        if 0 <= x < w and 0 <= y < h:
+            return rgb[(y * w + x) * 3:(y * w + x) * 3 + 3]
+    best = None
+    for name, pairs in NOISE_SIGNS.items():
+        hits = seen = 0
+        for p, q in pairs:
+            a, b = at(p), at(q)
+            if not a or not b:
+                continue
+            seen += 1
+            if name == "circle":
+                hits += (a[1] - a[0]) - (b[1] - b[0]) >= 12 and a[1] - b[1] >= 5
+            elif name == "square":
+                hits += min(a[i] - b[i] for i in range(3)) >= 9
+            else:
+                hits += max(a[i] - b[i] for i in range(3)) <= -5 and max(a) <= 110
+        if seen >= 12 and hits >= 0.8 * seen and (best is None or hits / float(seen) > best[1]):
+            best = (name, hits / float(seen))
+    return best and best[0]
+
+
+NOISE_DARK = bytes(1 if v <= 128 else 0 for v in range(256))
+NOISE_BLACK = bytes(1 if v <= 62 else 0 for v in range(256))
+NOISE_WHITE = bytes(1 if v >= 180 else 0 for v in range(256))
+NOISE_LINE = bytes(1 if v >= 125 else 0 for v in range(256))
 
 
 def glow_strip(rgb, w, h, scale, left, track, y, search=0):
@@ -1700,6 +1946,8 @@ KNOWN_RODS = {                                      # "pink": see pink_strip(), 
     "Dreambreaker": {"reel": "flips", "notes": "Partway through, its bar does the opposite of what you press."},
     "Black Fairy": {"reel": "drawn", "notes": "Its reel is a guitar: the box is the bar, the dagger is the fish."},
     "Halibut Harpoon": {"reel": "drawn", "notes": "Fishes as a rod; Q would turn it into a harpoon gun, so that key is left alone."},
+    "Noiseform": {"reel": "drawn", "notes": "Three times a big sign flashes, then three zones show up: the bar goes to the zone "
+                                              "with that sign every time, and stays on the fish as well as it can meanwhile."},
     "Blade Of Glorp": {"reel": "drawn", "notes": "A green bar that turns dark without the fish. Its laser makes it small for a "
                                                   "moment."},
     "Lullaby": {"reel": "beat", "notes": "Clicks only when the pendulum is over a section, so each click adds time to "
@@ -2024,6 +2272,7 @@ class AdaptiveController(object):
         self.action = False
         self.speeds = None                # bar and fish now, for the recording only
         self.track = None                 # (time, place, speed) at the last look, see update()
+        self.must = 1.0                   # how much more than a note a place counts: Noiseform's zones come first
         self.turn = self.again = None     # when the plan wants the button the other way round, and back
         self.beat, self.beat_used, self.beat_apart, self.low = None, [], 0.12, False     # Lullaby: see _beats()
 
@@ -2287,7 +2536,7 @@ class AdaptiveController(object):
                 for n, part in land.get(k, ()):
                     over = abs(x - n) - 0.7 * half
                     if over > 0:
-                        cost += part * (3.0 * min(1.0, over / (0.25 * half)) + 6.0 * over)
+                        cost += self.must * part * (3.0 * min(1.0, over / (0.25 * half)) + 6.0 * over)
                 k += 1
             return x, v, k, cost
         best = None
@@ -3107,6 +3356,8 @@ class Macro(object):
     pink_y = pink_was = None                        # the same for Fabulous
     drawn_off = drawn_look = 0                      # read_drawn(): how far the reel is from where it was expected
     drawn_seen = 0.0                                # when it last saw both, bar and marker (Blade Of Glorp)
+    zone = noise_y = None                           # Noiseform: see read_noise()
+    worth = ()                                      # its catches of this run, see tell_worth()
     drawn_miss = 0                                  # looks in a row without its marker
 
     def read_pink(self):
@@ -3150,6 +3401,8 @@ class Macro(object):
             x, top, w, h = self.win
             left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
         tw = right - left
+        if "noise" in art:
+            return self.read_noise(left, right, y)
         x0, y0 = left - 0.04 * tw, y - art["tall"][0] * tw
         shot, scale = self.scr.grab(x0, y0, 1.08 * tw, sum(art["tall"]) * tw)
         self.strip = shot
@@ -3204,6 +3457,95 @@ class Macro(object):
             self.drawn_off = max(-8, min(8, off + max(fits)[2]))
             self.geom = self.geom or (left, right, y)
         return rd
+
+    ZONES_LAST = 2.1                                # seconds from the zones showing up to the beam
+
+    def read_noise(self, left, right, y):
+        """Noiseform: see noise_strip(). Also watches for the warning sign and says where the bar has to be, and when."""
+        tw, now = right - left, time.time()
+        x0, y0 = int(round(left - 0.03 * tw)), int(round(y + self.drawn_off - 0.1 * tw))
+        shot, scale = self.scr.grab(x0, y0, 1.06 * tw, 0.22 * tw)
+        self.strip = shot
+        w, h, row = shot.size.width, shot.size.height, int(round((y + self.drawn_off - y0) * scale))
+        if not self.reeling:
+            self.zone = dict(wide=None, last=None, at=0, small=0, height=0, zones=None, since=None, seen=0, sign=None, count={}, cover=None, votes={}, looked=0, before=None, told=[],
+                             first=[])
+            at = noise_row(shot.rgb, w, h, scale, x0, (left, right), row)
+            was, self.noise_y = self.noise_y, None if at is None else at / scale + y0
+            if at is None or was is None or abs(was - self.noise_y) > 0.8:      # it slides into place first
+                return Reading(None, None, None)
+            rd, _ = noise_strip(shot.rgb, w, h, scale, x0, (left, right), at)
+            if rd.ends < 2 or rd.sure < 7 or rd.bar is None or not rd.bar[0] <= rd.fish <= rd.bar[1]:
+                return Reading(None, None, None)
+            self.drawn_off += (at - row) / scale
+            self.geom = self.geom or (left, right, y)
+            return rd
+        z = self.zone
+        if now >= z["height"]:                      # is it still where it was?
+            z["height"] = now + 0.4
+            at = noise_row(shot.rgb, w, h, scale, x0, (left, right), row)
+            if at is not None:
+                self.drawn_off += (at - row) / scale
+                row = at
+        t = min(now, self.scr.shot_at) if self.scr.streamed else now
+        last = None if z["wide"] is None else (z["last"], z["wide"], 0.07 + 1.3 * max(0.0, t - z["at"]))
+        rd, zones = noise_strip(shot.rgb, w, h, scale, x0, (left, right), row, last, (z["zones"] or {}).values())
+        if not rd.ends:                             # the track is gone: so is the reel
+            return Reading(None, None, None)
+        if rd.bar is not None:
+            wide = (rd.bar[1] - rd.bar[0]) / tw
+            if len(z["first"]) < 5:
+                z["first"].append(wide)
+                z["wide"] = sorted(z["first"])[len(z["first"]) // 2]
+            z["small"] = z["small"] + 1 if abs(wide - 0.72 * z["wide"]) < 0.02 else 0
+            if z["small"] >= 4:
+                z["wide"], z["small"] = 0.72 * z["wide"], 0
+            z["last"], z["at"] = (rd.bar[0] - left) / tw, t
+        # the warning: while no zones are there, look for the big sign
+        if zones is None and z["zones"] is None and now - z["looked"] >= 0.045:
+            z["looked"] = now
+            sign = self.look_sign((left + right) / 2.0, y + self.drawn_off - 0.5025 * tw, tw)
+            if sign:
+                z["votes"].setdefault(sign, []).append(t)
+        if zones is not None:
+            if z["zones"] is None:
+                z["since"], z["before"] = t, rd.progress
+                votes = dict((s, len([v for v in at if t - v < 2.5])) for s, at in z["votes"].items())
+                z["sign"] = max(votes, key=votes.get) if votes and max(votes.values()) else None
+                z["count"], z["cover"] = votes, None
+            z["zones"], z["seen"] = dict(zones), t
+        if z["zones"] is not None:
+            gone = t - z["seen"]
+            if gone > 0.25 or t - z["since"] > 3.5:
+                x = z["zones"].get(z["sign"] or "triangle")     # black on a dark background can go unseen
+                z["told"].append([z["sign"], z["count"], z["seen"] - z["since"], z["cover"], z["before"], rd.progress, x])
+                z["zones"], z["votes"] = None, {}
+            else:
+                x = (z["zones"][z["sign"] or "triangle"] - left) / tw
+                if gone <= 0.03 and rd.bar is not None:         # how far the bar covers its middle, in track widths
+                    z["cover"] = round(min(x - (rd.bar[0] - left) / tw, (rd.bar[1] - left) / tw - x), 3)
+                due = z["since"] + self.ZONES_LAST
+                if gone <= 0.12:
+                    rd.aims = [(x, max(due + d, t + 0.1)) for d in (-0.35, -0.15, 0.0, 0.12)]
+        return rd
+
+    def look_sign(self, mx, my, tw):
+        """Noiseform's big sign above the reel, from the same moment as the reel."""
+        half = 0.245 * tw
+        region = {"left": int(mx - half), "top": int(my - half), "width": int(2 * half), "height": int(2 * half)}
+        got = self.scr.stream.cut(region, self.scr.used - 1) if self.scr.stream is not None and self.scr.streamed else None
+        shot = got[1] if got else self.scr.sct.grab(region)
+        scale = shot.size.width / float(region["width"])
+        return noise_sign(shot.rgb, shot.size.width, shot.size.height, scale, (mx - region["left"]) * scale,
+                          (my - region["top"]) * scale, tw)
+
+    def tell_noise(self):
+        """Noiseform: one line about the zones of this reel."""
+        told = self.zone["told"]
+        good = sum(1 for q in told if q[3] is not None and q[3] > -0.06)
+        print("   zones: %d of %d reached; bar %.3f wide at the end%s" % (good, len(told), self.zone["wide"] or 0, "".join(
+            "; %s %s, stood %.2f s, covered by %s, progress %s to %s" % (
+                q[0] or "no sign seen", q[1], q[2], q[3], *("-" if v is None else "%.2f" % v for v in q[4:6])) for q in told)), flush=True)
 
     def reel_y(self):
         """How high the reel of this rod is. These two have a place of their own."""
@@ -3441,7 +3783,7 @@ class Macro(object):
         seen = 0
         self.shakes = 0
         self.cast_time = start
-        self.reeling = False
+        self.reeling, self.zone = False, None
         shake_seen = toggled = False
         while time.time() < deadline:
             r = self.interrupted()
@@ -3503,6 +3845,8 @@ class Macro(object):
             ctl.beat = lambda a, b: metro.beats(a, b) if metro.ready() else None
         looks = [] if self.went is not None or notes else None       # a rod test, or notes: how fast it looks
         edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
+        if self.zone:
+            ctl.must = 4.0
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned, self.learned_delay)
         y, tw = self.reel_y(), right - left
@@ -3584,6 +3928,8 @@ class Macro(object):
                         self.tell_notes(notes, start)
                     if metro:
                         self.tell_beat(metro, last_seen - start)
+                    if self.zone:
+                        self.tell_noise()
                     if looks:
                         self.tell_looks(looks, ctl)
                         self.tell_path(looks, ctl)
@@ -3654,7 +4000,7 @@ class Macro(object):
                 want = decide_hold(rd.fish, rd.bar, fish_v, bar_v, left, right,
                                    c["lookahead_seconds"], c["deadzone_px"])
             else:
-                aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else None
+                aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else rd.aims
                 self.aria_gap = 0.18 if aims else 0.09
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time(), aims=aims)
             pressed = want and not self.holding
@@ -3808,6 +4154,7 @@ class Macro(object):
         self.reds = self.pinks = 0
         self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
         self.drawn_off = self.drawn_look = 0
+        self.zone, self.worth = None, []
         if c.get("reel_proved"):                    # a search during the last rod may have ended in the wrong place:
             self.win = None                         # refresh_window() goes back to where a reel was really played
         k.reset()
@@ -3909,6 +4256,8 @@ class Macro(object):
                 self.style, self.blood, self.reds, self.pinks = None, False, 0, 0
                 if timeouts == 4:
                     self.geom = None      # or it looks in the wrong place
+                if timeouts % 2 == 0:
+                    self.rod_away()
                 if timeouts == 2:
                     say(c, "No bites for a while. Check that your rod is equipped and you are facing water.")
                     known = c.get("reel_proved")
@@ -3956,6 +4305,8 @@ class Macro(object):
                     "the look before" % (s[0], s[1], s[3] - s[2] if s[2] is not None else 0),
                     stats["fps"], stats["unseen"][0], stats["unseen"][1]), flush=True)
             self.log_catch(r, stats)
+            if self.zone and r == "caught":
+                self.tell_worth(self.catch_line((0.27, 0.685, 0.5, 0.115)), stats)      # its extra fish has a line of its own
             rest = time.time() + self.wait
             if self.film:
                 self.keep_film(r, stats, self.catch_line() if r == "caught" else "")
@@ -4061,7 +4412,24 @@ class Macro(object):
         except (OSError, ValueError, AttributeError):
             return None
 
-    def catch_line(self):
+    WORTH = {"rhythmic": 11.0, "soultorn": 8.5, "flowed": 6.5}      # what the Noiseform's own mutations multiply a price by
+
+    def tell_worth(self, text, stats):
+        """Noiseform: what this catch brought, and the average so far. The game shows no prices, so it counts mutations."""
+        fish = re.findall(r"caught an? (.+?) at ([\d.,]+)\s*kg", text, re.I)
+        found = [next((m for m in self.WORTH if m in name.lower()), "") for name, _ in fish]
+        told = self.zone["told"] if self.zone else []
+        self.worth = list(self.worth) + [(time.time(), len(fish), sum(self.WORTH.get(m, 1.0) for m in found), found, stats["seconds"], len(told))]
+        hours = max(0.02, (time.time() - self.worth[0][0] + 40) / 3600.0)
+        every = [m for w in self.worth for m in w[3]]
+        zoned = [w for w in self.worth if w[5]]
+        print("   worth: %s | so far %d catches, %d fish, %s; %.1f fish an hour, worth %.0f plain ones an hour; reels %.1f s with zones, %.1f s without"
+              % ("; ".join("%s %s kg" % q for q in fish) or "not read", len(self.worth), len(every),
+                 ", ".join("%d %s" % (every.count(m), m.capitalize()) for m in self.WORTH), len(every) / hours,
+                 sum(w[2] for w in self.worth) / hours, sum(w[4] for w in zoned) / max(1, len(zoned)),
+                 sum(w[4] for w in self.worth if not w[5]) / max(1, len(self.worth) - len(zoned))), flush=True)
+
+    def catch_line(self, area=None):
         """Hook for fisch_travel.py: what the game says about the fish just caught."""
         return ""
 
@@ -4196,6 +4564,15 @@ class Macro(object):
             self.tap("1")
             time.sleep(1.0)
         return self.rod_held()
+
+    def rod_away(self):
+        """Put the rod away. Now and then the game gets stuck in the middle of a cast: it takes no
+        clicks any more until the rod has been away once. It comes out again before the next cast."""
+        if self.interrupted() or not self.rod_held():
+            return
+        print("   putting the rod away once, in case the cast is stuck", flush=True)
+        self.tap("1")
+        time.sleep(1.2)
 
     def tend_sky(self):
         """Use totems if the sky isn't what "keep_sky" and "keep_surge" ask for."""

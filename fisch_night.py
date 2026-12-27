@@ -1706,22 +1706,32 @@ class Night(ft.Traveler):
         return not self.stay and super(Night, self).buffs_due()
 
     viewed = None                                   # the view it set last
+    tilted = True                                   # the slope may still be the one for fishing
 
     def before_reel_view(self):
         """The camera for fishing, once after every arrival at the water."""
         if self.stay or self.interrupted() or not getattr(self, "on_deck", False):
             return
-        want = self.VIEW
-        if self.viewed != want:
+        want = self.chosen_view()
+        if want and self.viewed != want:
+            self.tilted = False                     # one tilt is enough, see set_zoom()
             try:
                 self.fishing_view(want)
             except Exception as e:
                 note("The camera view couldn't be set (%s). Fishing with it as it is." % e)
-            self.viewed = want
+            self.viewed, self.tilted = want, True
 
     def set_zoom(self, *how):
+        """Also back to the usual slope: against the sky the compass can't be read, and Merlin's
+        words can end up off the screen."""
         self.viewed = None
-        return super(Night, self).set_zoom(*how)
+        super(Night, self).set_zoom(*how)
+        if self.tilted and not self.stay and self.chosen_view():
+            self.tilted = False
+            try:
+                self.tilt(self.WALKING)
+            except Exception as e:
+                note("The camera couldn't be tilted (%s)" % e)
 
     def fish(self, q, catches):
         c = self.cfg

@@ -85,6 +85,8 @@ MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("buffs", "
 DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("buffs", "Lullaby buffs")]
 UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
          ("quests", "this many quests"), ("money", "this many C$ earned")]
+CAMERA = [("steep", "Steeply down"), ("down", "Down at the water"), ("flat", "Slightly down"),
+          ("level", "Straight ahead"), ("own", "Leave it as it is")]
 LEFT = 6.0                                          # seconds between leaving the game and joining it again
 BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
@@ -94,7 +96,7 @@ TRACE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "trace"]
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
-    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True,
+    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down",
     "mode": "quests", "setup": "",
     "sell": False, "sell_every": 100, "keep_over": 100000, "keep": "relic",
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
@@ -1711,6 +1713,15 @@ class App(F.NSObject):
             b.setAccessibilityLabel_("Change the hotkey for " + text)
             self.key_buttons[name] = b
             v.addSubview_(b)
+        v.addSubview_(label("Camera while fishing", 350, 386, 240, 20, 14, True))
+        self.c_camera = popup([t for _, t in CAMERA], 346, 350, 200, "Camera while fishing")
+        self.c_camera.selectItemAtIndex_(max(0, [k for k, _ in CAMERA].index(self.cfg["camera"])
+                                             if self.cfg["camera"] in dict(CAMERA) else 1))
+        self.c_camera.setTarget_(self)
+        self.c_camera.setAction_("camera:")
+        v.addSubview_(self.c_camera)
+        v.addSubview_(label("Set after every arrival at the water. A change counts from the next Start.",
+                            350, 304, 236, 40, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True))
         v.addSubview_(button("Use the original keys", 146, 254, 180, 26, self, "resetKeys:"))
         self.key_note = label("Click a button, then press the new keys. They work in every app.",
                               16, 218, 570, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
@@ -2435,6 +2446,10 @@ class App(F.NSObject):
 
     def enchant_(self, sender):
         self.cfg["enchant"] = bool(sender.state())
+        self.save()
+
+    def camera_(self, sender):
+        self.cfg["camera"] = CAMERA[max(0, sender.indexOfSelectedItem())][0]
         self.save()
 
     def reopen_(self, sender):

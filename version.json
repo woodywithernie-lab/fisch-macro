@@ -1,5 +1,5 @@
 {
- "version": 54,
+ "version": 55,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Rod fixes: Remembrance, Fabulous Rod, Black Fairy, Blade Of Glorp and Lullaby are read better; one fixed camera angle for fishing"
+ "notes": "Noiseform: goes to the right zone every time; camera angle can be chosen; Merlin's buffs and stuck casts fixed"
 }

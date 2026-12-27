@@ -357,7 +357,7 @@ def offered(words):
     """The words of an offer that is still appearing: nothing while his list is on the screen,
     whose lines have a number or brackets and name every boost."""
     text = " ".join(words)
-    if re.search(r"never\s?mind|see your shop|thinking", text, re.I) and not re.search(r"\bdeal\b", text, re.I):
+    if re.search(r"never\s?mind|see your sh|thinking", text, re.I) and not re.search(r"\bdeal\b", text, re.I):
         return ""
     if len(re.findall(r"[li1|]u(?:ck|re)\W*b[o0]|\bxp\b", text, re.I)) > 1:
         return ""
@@ -932,13 +932,13 @@ class Traveler(fm.Macro):
                             area[1] + area[3] * (1 - b.origin.y - b.size.height / 2.0)))
         return out
 
-    def catch_line(self):
+    def catch_line(self, area=None):
         """The game's own words about the fish just caught, with its mutation. "" if it can't be read."""
         for wait in (0, 0.3):
             time.sleep(wait)
             if self.interrupted():
                 break
-            words = self.read(CAUGHT_LINE, 2)
+            words = self.read(area or CAUGHT_LINE, 2)
             if caught_line(words):
                 return " ".join(t for t, _, _ in words)[:160]
         return ""
@@ -1257,7 +1257,20 @@ class Traveler(fm.Macro):
         self.press("o", out)
         time.sleep(0.3)
 
-    VIEW = (0.6, 420)                               # zooming out, in seconds; then the slope, see tilt()
+    # How steeply the camera looks down while fishing: mouse points up from straight down, see tilt().
+    # Looking up (420) it shows the sky, and the compass can't be read against that.
+    VIEWS = {"steep": 100, "down": 180, "flat": 240, "level": 310, "own": None}
+    WALKING = 260                                   # the slope the game itself starts with, about
+    VIEW = (0.6, VIEWS["down"])                     # zooming out, in seconds; then the slope
+
+    def chosen_view(self):
+        """The view picked in the app's settings. None: leave the camera as it is."""
+        try:
+            with open(SETTINGS_PATH) as f:
+                up = self.VIEWS.get(json.load(f).get("camera", "down"), self.VIEW[1])
+        except (OSError, ValueError, AttributeError, TypeError):
+            up = self.VIEW[1]
+        return None if up is None else (self.VIEW[0], up)
 
     def fishing_view(self, view=None):
         """The same view for every reel: this far away, looking down this steeply."""
@@ -1866,7 +1879,7 @@ class Traveler(fm.Macro):
         line = BOOST_WORDS[name] + r"\W*b[o0]{2}"
         if not self.shop_open(0):
             self.press("e", 0.1)                    # else his list is still open
-            if not self.say_to(r"see your shop") and not self.shop_open(2):
+            if not self.say_to(r"see your sh") and not self.shop_open(2):
                 return "see your shop"
         for _ in range(2):                          # too close, his list runs off the screen
             if self.find(r"never\s?mind", ANSWERS) or self.interrupted():
