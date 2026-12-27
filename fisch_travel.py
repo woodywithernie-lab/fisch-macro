@@ -2083,7 +2083,8 @@ class Traveler(fm.Macro):
             time.sleep(1.0)
             panel = (0.19, 0.25, 0.62, 0.52)
             words = self.read(panel)
-            name = next((w for w in words if re.search(re.escape(place), w[0], re.I)), None)
+            # the shortest text with the name in it: another place's name may contain this one
+            name = min((w for w in words if re.search(re.escape(place), w[0], re.I)), key=lambda w: len(w[0]), default=None)
             go = name and next((w for w in words if re.search(r"teleport\]?$", w[0], re.I) and w[2] > 0.6
                                 and abs(w[1] - name[1]) < 0.06), None)
             if go:
@@ -2098,6 +2099,14 @@ class Traveler(fm.Macro):
             time.sleep(0.6)
         return ok
 
+    @staticmethod
+    def spawn_button(words, boat=BOAT):
+        """(how far below the boat's name, the nearest Spawn button there). None if there is none."""
+        name = next((w for w in words if boat.lower() in w[0].lower()), None)
+        below = [(w[2] - name[2], w) for w in words
+                 if name and w[2] > name[2] and re.search(r"^\W*spawn\W*$", w[0], re.I)]
+        return min(below, key=lambda q: q[0]) if below else None
+
     def boat(self):
         """Spawn the boat (needs the spawn-boats-anywhere pass); the game seats you in it."""
         if self.seated():
@@ -2108,10 +2117,13 @@ class Traveler(fm.Macro):
         if not self.wait_for(r"despawn", 5):
             print("   the boat list didn't open", flush=True)
             return False
-        words = self.read((0.33, 0.2, 0.34, 0.65))
-        name = next((w for w in words if BOAT.lower() in w[0].lower()), None)
-        spawn = name and next((w for w in sorted(words, key=lambda w: w[2])
-                               if re.search(r"^\W*spawn\W*$", w[0], re.I) and w[2] > name[2]), None)
+        words, spawn = [], None
+        for zoom in (1, 2):                         # its own button may go unread once: then the next one's looks right
+            words = self.read((0.33, 0.2, 0.34, 0.65), zoom) or words
+            found = self.spawn_button(words)
+            if found and (spawn is None or found[0] < spawn[0] - 0.01):
+                spawn = found
+        spawn = spawn and spawn[1]
         if not spawn:
             print("   no %s in the boat list: %s" % (BOAT, [w[0] for w in words][:12]), flush=True)
             return False
@@ -2155,16 +2167,24 @@ class Traveler(fm.Macro):
         return b if b and (not far(b, prev, time.time() - prev_t) or not far(b, a, time.time() - t)) else None
 
     def point(self, target, pos, rate):
-        """Before moving, turn the boat towards the target (the camera follows the boat)."""
-        for _ in range(3):
+        """Before moving, turn the boat towards the target (the camera follows the boat).
+        False if the direction can't be read at all."""
+        seen = False
+        for _ in range(5):
             have = self.heading()
             if have is None:
-                return
+                if self.interrupted():
+                    break
+                self.press("d", 0.15)               # something behind the compass: look a bit further round
+                time.sleep(0.6)
+                continue
+            seen = True
             err = turn_error(bearing(target[0] - pos[0], target[1] - pos[2]), have)
             if abs(err) < 10:
-                return
+                break
             self.press("d" if err > 0 else "a", min(abs(err) / rate, 1.5))
             time.sleep(1.2)
+        return seen
 
     def remember_bump(self, x, z):
         bumps = load_bumps()
@@ -2203,7 +2223,7 @@ class Traveler(fm.Macro):
                 if not mine:
                     self.key("w", False)
                     lost += 1
-                    if far is not None and far < near * 2.5:    # the sign goes away right by the island
+                    if lost >= 3 and far is not None and far < near * 2.5:  # the sign goes away right by the island
                         return True
                     if lost > 34:
                         print("   no sign for %s in sight" % place.title(), flush=True)
@@ -2267,7 +2287,10 @@ class Traveler(fm.Macro):
         rate, misses, stuck, slow = 84.0, 0, 0, False     # rate: degrees per second of A or D
         cut = 200                                   # this close to a corner it heads for the next one
         shores = 0                                  # how often the shore of the place itself stopped it
-        self.point(way[0], pos, rate)
+        if not self.point(way[0], pos, rate):       # never set off without knowing where to
+            print("   I can't read the direction, so the boat stays here", flush=True)
+            self.why = "the direction couldn't be read"
+            return None
         pos_t = ref_t = time.time()
         ref = pos
         try:

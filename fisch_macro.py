@@ -1989,6 +1989,7 @@ BY_HAND = ["Pinion's Aria", "Remembrance", "Noiseform", "Tryhard Rod", "Magnet R
 RODS_PATH = os.path.join(HERE, "rods.json")         # what you set yourself: {"rod": {"reel": ..., "bait": ...}}
 TAP_GAP, TAP_LEAST = 400, 0.30                      # Requiem: first interval between press and release in ms, and
 TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds being away from the fish
+CASTS_LOG = os.path.join(HERE, "casts.jsonl")        # one line for every cast, see ended()
 REELS_LOG = os.path.join(HERE, "reels.jsonl")        # every look at Duskwire's and Requiem's reels; see keep_film()
 REELS_MOST = 25000000                               # bytes; then it starts a new file and keeps the last one
 REEL_PICS = os.path.join(HERE, "reel_pictures")     # a few of those looks as pictures, to check the reading by eye
@@ -3367,6 +3368,8 @@ class Macro(object):
     drawn_off = drawn_look = 0                      # read_drawn(): how far the reel is from where it was expected
     drawn_seen = 0.0                                # when it last saw both, bar and marker (Blade Of Glorp)
     zone = noise_y = None                           # Noiseform: see read_noise()
+    noise_home = 0.0                                # and how far from the expected row its reel stood when one was really played
+    refused = None                                  # {why: how often}: looks at a reel, or something like it, that didn't count
     worth = ()                                      # its catches of this run, see tell_worth()
     drawn_miss = 0                                  # looks in a row without its marker
 
@@ -3468,6 +3471,16 @@ class Macro(object):
             self.geom = self.geom or (left, right, y)
         return rd
 
+    NOISE_SWAY = 0.02                               # how far the reel may move up or down while it is played, in track widths
+
+    def refuse(self, why):
+        """While waiting: something like a reel is there, but it doesn't count. Said in the log if nothing bites."""
+        if self.refused is None:
+            self.refused = {}
+        self.refused[why] = self.refused.get(why, 0) + 1
+        return Reading(None, None, None)
+
+    SIGN_FIRST = 1.1                                # seconds from the sign's first flash to the zones, at most (films: 0.35 to 1.05)
     ZONES_LAST = 2.1                                # seconds from the zones showing up to the beam
 
     def read_noise(self, left, right, y):
@@ -3482,24 +3495,31 @@ class Macro(object):
                              first=[])
             at = noise_row(shot.rgb, w, h, scale, x0, (left, right), row)
             was, self.noise_y = self.noise_y, None if at is None else at / scale + y0
-            if at is None or was is None or abs(was - self.noise_y) > 0.8:      # it slides into place first
+            if at is None:
                 return Reading(None, None, None)
+            if was is None or abs(was - self.noise_y) > 0.8:                    # it slides into place first
+                return self.refuse("still moving")
             rd, _ = noise_strip(shot.rgb, w, h, scale, x0, (left, right), at)
             if rd.ends < 2 or rd.sure < 7 or rd.bar is None or not rd.bar[0] <= rd.fish <= rd.bar[1]:
-                return Reading(None, None, None)
+                return self.refuse("no track" if rd.ends < 2 else "not sure" if rd.sure < 7 else "no bar" if rd.bar is None
+                                   else "fish outside the bar")
             self.drawn_off += (at - row) / scale
+            self.zone["entry"] = self.drawn_off
             self.geom = self.geom or (left, right, y)
             return rd
         z = self.zone
         if now >= z["height"]:                      # is it still where it was?
             z["height"] = now + 0.4
             at = noise_row(shot.rgb, w, h, scale, x0, (left, right), row)
-            if at is not None:
+            # Only while the bar and the fish are there: the finished reel slides away, and the next one
+            # would then be looked for in the wrong place. A real reel stays within a few points.
+            if at is not None and z.get("clear") and abs(self.drawn_off + (at - row) / scale - z["entry"]) <= self.NOISE_SWAY * tw:
                 self.drawn_off += (at - row) / scale
                 row = at
         t = min(now, self.scr.shot_at) if self.scr.streamed else now
         last = None if z["wide"] is None else (z["last"], z["wide"], 0.07 + 1.3 * max(0.0, t - z["at"]))
         rd, zones = noise_strip(shot.rgb, w, h, scale, x0, (left, right), row, last, z["zones"] or {})
+        z["clear"] = rd.ends >= 2 and rd.bar is not None and rd.fish is not None
         if not rd.ends:                             # the track is gone: so is the reel
             return Reading(None, None, None)
         if rd.bar is not None:
@@ -3523,6 +3543,9 @@ class Macro(object):
                 votes = dict((s, len([v for v in at if t - v < 2.5])) for s, at in z["votes"].items())
                 z["sign"] = max(votes, key=votes.get) if votes and max(votes.values()) else None
                 z["count"], z["cover"] = votes, None
+                # Zones read too late: the sign's first flash still tells when they really showed up.
+                flash = [v for v in z["votes"].get(z["sign"], ()) if t - v < 2.5]
+                z["due"] = min([t] + [v + self.SIGN_FIRST for v in flash]) + self.ZONES_LAST
             z["zones"], z["seen"] = dict(zones), t
         if z["zones"] is not None:
             gone = t - z["seen"]
@@ -3534,7 +3557,7 @@ class Macro(object):
                 x = (z["zones"][z["sign"] or "triangle"] - left) / tw
                 if gone <= 0.03 and rd.bar is not None:         # how far the bar covers its middle, in track widths
                     z["cover"] = round(min(x - (rd.bar[0] - left) / tw, (rd.bar[1] - left) / tw - x), 3)
-                due = z["since"] + self.ZONES_LAST
+                due = z["due"]
                 if gone <= 0.12:
                     rd.aims = [(x, max(due + d, t + 0.1)) for d in (-0.35, -0.15, 0.0, 0.12)]
         return rd
@@ -3793,7 +3816,9 @@ class Macro(object):
         seen = 0
         self.shakes = 0
         self.cast_time = start
-        self.reeling, self.zone = False, None
+        self.reeling, self.zone, self.refused, self.noise_y = False, None, {}, None
+        if "noise" in ART.get(c.get("rod_name"), ()):
+            self.drawn_off = self.noise_home        # not where the last reel slid away to
         shake_seen = toggled = False
         while time.time() < deadline:
             r = self.interrupted()
@@ -3880,7 +3905,8 @@ class Macro(object):
         bar_w = None                      # width of the bar while it was bright
         self.bar_known, widths = None, []
         on_fish = False
-        slip, unseen = None, [0, 0]       # Duskwire: how the perfect was lost; looks without fish, without bar
+        slip, unseen = None, [0, 0]       # how the perfect was lost; looks without fish, without bar
+        margin, gap, was_seen = None, 0.0, None     # how near the fish came to the bar's end; longest time without a look
         votes = 0                         # 3 or more: this progress bar fills up with black
         while True:
             r = self.interrupted()
@@ -3953,7 +3979,7 @@ class Macro(object):
                         "inside": inside / max(1, tracked),
                         "progress": final, "snapped": bool(recent) and 0.08 < max(recent) and bool(edges)
                         and last_seen - edges[-1][0] < 0.6, "taps": edges,
-                        "slip": slip, "unseen": unseen,
+                        "slip": slip, "unseen": unseen, "gap": gap, "margin": margin if margin is None else round(margin, 3),
                         "a_hold": ctl.a_hold / ctl.span, "a_rel": ctl.a_rel / ctl.span}
                 continue
             last_seen = now
@@ -3994,6 +4020,11 @@ class Macro(object):
                 odd = None
             last_fish = rd.fish
             tracked += 1
+            near = min(rd.fish - rd.bar[0], rd.bar[1] - rd.fish) / ctl.span
+            margin = near if margin is None else min(margin, near)
+            if was_seen is not None:
+                gap = max(gap, t0 - was_seen)
+            was_seen = t0
             on_fish = rd.bar[0] <= rd.fish <= rd.bar[1]
             if on_fish:
                 inside += 1
@@ -4139,6 +4170,57 @@ class Macro(object):
                                         for n in notes.done)), flush=True)
 
     # --- logging
+    counted_for, reel_over = None, 0.0              # the rod these numbers belong to; when the last reel ended
+    casts = 0
+    ends = {}                                       # how they ended: {what: how many}
+    slips = []                                      # the last catches: True if the fish never left the bar, None if it can't tell
+
+    def ended(self, how, stats=None, line=""):
+        """One line for every cast, so that nothing gets lost quietly: reels it missed, slips, long gaps between looks."""
+        self.ends[how] = self.ends.get(how, 0) + 1
+        row = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "rod": self.cfg.get("rod_name", ""), "end": how,
+               "wait": round(self.bites[-1] if stats and self.bites else time.time() - self.cast_time, 1)}
+        if stats:
+            self.reel_over = time.time()
+            whole = None if stats["unseen"][0] + stats["unseen"][1] > 3 or stats["gap"] > 0.2 else stats["slip"] is None
+            if stats["slip"] is not None:
+                whole = False
+            if how == "caught":
+                self.slips = list(self.slips)[-199:] + [whole]
+            row.update(seconds=round(stats["seconds"], 2), inside=round(stats["inside"], 4), whole=whole, margin=stats["margin"],
+                       slip=None if stats["slip"] is None else round(stats["slip"][0], 2), unseen=stats["unseen"],
+                       gap=round(stats["gap"], 3), looks=round(stats["fps"]), line=line)
+        elif how == "no bite":
+            row.update(refused=self.refused or {}, off=round(self.drawn_off, 1))
+        try:
+            if os.path.exists(CASTS_LOG) and os.path.getsize(CASTS_LOG) > 5000000:
+                os.replace(CASTS_LOG, CASTS_LOG + ".old")
+            with open(CASTS_LOG, "a") as f:
+                f.write(json.dumps(row) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+
+    def no_bite(self):
+        """Nothing bit, or it didn't notice: the game's own line about a catch gives that away.
+        It stays for up to 8 seconds, so right after a reel it is still about that one."""
+        how = "missed reel" if time.time() - self.reel_over > 14 and self.says_caught() else "no bite"
+        self.ended(how)
+        if how == "missed reel" or self.refused:
+            print("   %s; not taken for a reel: %s; looked %.1f points from the usual row" % (
+                "a fish came in without me, I didn't notice the reel" if how == "missed reel" else "nothing I took for a bite",
+                ", ".join("%s %d times" % q for q in sorted(self.refused.items())) or "nothing seen", self.drawn_off), flush=True)
+        self.noise_home = 0.0                       # maybe that was wrong: back to the usual row
+
+    def tell_casts(self):
+        """For the log now and then: how the casts ended, and how many catches never let go of the fish."""
+        known = [v for v in self.slips if v is not None]
+        text = "%d casts: %s" % (self.casts, ", ".join("%d %s" % (n, k) for k, n in sorted(self.ends.items(), key=lambda q: -q[1])) or "-")
+        if self.slips:
+            text += "; fish never left the bar in %d of the last %d catches" % (sum(known), len(known))
+            if len(known) < len(self.slips):
+                text += " (%d more couldn't be judged)" % (len(self.slips) - len(known))
+        return text
+
     def log_catch(self, result, stats):
         new = not os.path.exists(LOG_PATH)
         try:
@@ -4148,7 +4230,7 @@ class Macro(object):
                     wr.writerow(["time", "rod", "result", "seconds", "fish_inside_bar_pct",
                                  "fps", "final_progress_pct", "time_of_day", "weather", "event"])
                 wr.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), self.cfg.get("rod_name", ""),
-                             result, "%.1f" % stats["seconds"], "%.0f" % (100 * stats["inside"]),
+                             result, "%.1f" % stats["seconds"], "%d" % int(100 * stats["inside"] + 1e-6),     # 99.6 isn't "never let go"
                              "%.0f" % stats["fps"], "%.0f" % (100 * stats["progress"]),
                              self.sky["time"] or "", self.sky["weather"] or "", self.sky["event"] or ""])
         except OSError:
@@ -4164,6 +4246,9 @@ class Macro(object):
         self.reds = self.pinks = 0
         self.blood = False                          # its bar turns red and shrinks (Ruinous Oath)
         self.drawn_off = self.drawn_look = 0
+        self.noise_home = 0.0
+        if self.counted_for != c.get("rod_name"):   # it goes on counting from round to round
+            self.counted_for, self.casts, self.ends, self.slips = c.get("rod_name"), 0, {}, []
         self.zone, self.worth = None, []
         if c.get("reel_proved"):                    # a search during the last rod may have ended in the wrong place:
             self.win = None                         # refresh_window() goes back to where a reel was really played
@@ -4245,9 +4330,11 @@ class Macro(object):
             self.before_cast()
             if self.interrupted() or self.cast():
                 continue
+            self.casts += 1
             r = self.wait_for_reel()
             if r == "timeout":
                 timeouts += 1
+                self.no_bite()
                 if self.rejoined():           # the game had disconnected
                     timeouts = 0
                     was, self.win, self.bites = self.win, None, []
@@ -4278,6 +4365,7 @@ class Macro(object):
                     break
                 continue
             if r != "reel":
+                self.ended("interrupted")
                 continue
             timeouts = 0
             self.after_catch = False
@@ -4295,9 +4383,13 @@ class Macro(object):
                     c["reel_proved"] = spot
                     save_config(c)
             if r not in ("caught", "lost"):
+                self.ended("interrupted")
                 continue
             if stats["seconds"] < 1.0:        # a leftover glimpse of the last reel, not a fish
+                self.ended("glimpse")
                 continue
+            if self.zone and stats["inside"] > 0.3 and stats["seconds"] > 2.0:
+                self.noise_home = self.zone.get("entry", self.noise_home)      # a reel was really played there
             if r == "lost" and self.says_caught():
                 r = "caught"                  # an enchant like Rage finished it before the bar was full
             if r == "caught":
@@ -4315,9 +4407,14 @@ class Macro(object):
                     "the look before" % (s[0], s[1], s[3] - s[2] if s[2] is not None else 0),
                     stats["fps"], stats["unseen"][0], stats["unseen"][1]), flush=True)
             self.log_catch(r, stats)
+            line = ""
             if self.zone and r == "caught":
-                self.tell_worth(self.catch_line((0.27, 0.685, 0.5, 0.115)), stats)      # its extra fish has a line of its own
+                line = self.catch_line((0.27, 0.685, 0.5, 0.115))       # its extra fish has a line of its own
+                self.tell_worth(line, stats)
             rest = time.time() + self.wait
+            if c.get("_lines") and not line and r == "caught":
+                line = self.catch_line()            # in the pause that is there anyway
+            self.ended(r, stats, line)
             if self.film:
                 self.keep_film(r, stats, self.catch_line() if r == "caught" else "")
             if self.trace:

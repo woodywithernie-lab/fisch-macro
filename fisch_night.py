@@ -1356,6 +1356,27 @@ class Night(ft.Traveler):
                 return self.hold_rod()
         return False
 
+    def landed_near(self, first, far=450):
+        """Is it anywhere near the start of the walk? The boat can stop short, and a teleport can fail."""
+        was = None
+        if not (self.hold_slot("gps") or self.take("gps")):
+            return True
+        for _ in range(5):
+            if self.interrupted() == "stop":
+                return False
+            pos = self.near_gps(None, -3000, 4000)
+            if pos and was and math.dist(pos[:3], was[:3]) < 15:        # two looks have to agree
+                off = math.hypot(pos[0] - first[0], pos[2] - first[2])
+                if off > far:
+                    self.why = "it ended up %d studs from where the walk begins" % off
+                    note("   %s" % self.why)
+                return off <= far
+            was = pos or was
+            if not pos:
+                self.press("right", 0.12)
+                time.sleep(0.3)
+        return True                                 # can't tell: the walk reads the GPS again anyway
+
     def last_stretch(self):
         """On foot from where the boat, whistle or mirror left you to the saved spot: along the walk
         you recorded, or straight there."""
@@ -1364,6 +1385,8 @@ class Night(ft.Traveler):
         first = trail[0] if trail else (s["x"], s["y"], s["z"])
         self.leave_seat()
         self.set_zoom()
+        if not self.on_foot(self.landed_near, first):
+            return False
         self.heights, self.sea = (min(110, min(ys) - 60), max(265, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
         try:
             self.walk([(first[0], first[2])])
@@ -1629,6 +1652,7 @@ class Night(ft.Traveler):
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge, self.dry = 0, False, 0
         since, idle = 0, 0
+        self.counted_for = None                     # count the casts and the slips anew
         while not self.enough():
             if self.buffs_due():
                 self.check_buffs()                  # maybe you bought them yourself
@@ -1636,16 +1660,19 @@ class Night(ft.Traveler):
                 note("   topping up the boosts at Merlin")
                 self.home()
             batch = self.at_most(20)
+            self.cfg["_lines"] = money              # what each catch was, for casts.jsonl
             self.recharge()
             if self.interrupted() == "stop":
                 return "stopped"
             caught, lost = self.fish(q, batch)
+            self.cfg["_lines"] = False
             since += caught
+            note("   " + self.tell_casts())
             if self.keys.stop.is_set() or self.halted:
                 return "stopped"
             if caught + lost < batch and caught < batch:      # it gave up: no bites
                 note("   it stopped early (%d caught, %d lost)" % (caught, lost))
-                idle += 1
+                idle = 1 if caught >= 5 else idle + 1      # it did fish in between: start counting again
                 if idle > 2:
                     return "skipped"
                 self.gate()

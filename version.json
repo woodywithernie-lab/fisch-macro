@@ -1,5 +1,5 @@
 {
- "version": 56,
+ "version": 57,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Noiseform: sees every zone now; the chosen camera angle holds, also where you stand"
+ "notes": "Finds the Noiseform's reel again after losing its height, and times its zones by the warning sign too. Counts every cast and how it ended, and catches where the fish never left the bar. Long runs no longer stop while fish still bite. Trips check the boat's button, the direction and the arrival."
 }
