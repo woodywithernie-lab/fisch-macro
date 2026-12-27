@@ -1206,12 +1206,17 @@ class Traveler(fm.Macro):
     def dots_heading(self):
         x, y, w, h = self.win
         if abs(w - 1000) > 2 or abs(h - 665) > 3:
+            self.refresh_window()                   # remembered wrongly, or moved in the meantime
+            x, y, w, h = self.win
+        if abs(w - 1000) > 2 or abs(h - 665) > 3:
+            self.compass_why = "the window is %d x %d" % (w, h)
             return None
         img = Quartz.CGWindowListCreateImage(
             Quartz.CGRectMake(round(x + w / 2.0) - 110, round(y), 220, 22),
             Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageNominalResolution)
         rows = dot_rows(img)
         if not rows or len(rows) != 22 or len(rows[0]) != 220:
+            self.compass_why = "no picture" if not rows else "a picture of %d x %d" % (len(rows[0]), len(rows))
             return None
         for y in COMPASS_ROWS:
             got = read_compass(rows, 110, (y,), 10, 10 if y == COMPASS_ROWS[0] else 20)
@@ -1220,7 +1225,21 @@ class Traveler(fm.Macro):
                     print("   reading the compass dot by dot", flush=True)
                 self.compass_at = y
                 return got[0]
+        self.compass_rows = rows
+        self.compass_why = ""
         return None
+
+    compass_why, compass_rows = "", None
+
+    def compass_doubt(self):
+        """Why the compass couldn't be read just now, in one line for the log."""
+        rows = self.compass_rows
+        if self.compass_why or not rows:
+            return self.compass_why or "no picture"
+        got = [(y, read_compass(rows, 110, (y,), -9e9, -9e9)) for y in range(2, 10)]
+        return "window %s; %s; bright %d to %d" % (
+            [round(v) for v in self.win], " ".join("%d:%.0f/%.0f/%.0f" % ((y,) + tuple(g[:3])) for y, g in got if g),
+            min(map(min, rows)), max(map(max, rows)))
 
     def _labels(self, area, zoom):
         got = []
@@ -1312,7 +1331,9 @@ class Traveler(fm.Macro):
             self.askew = 0
             return False
         self.askew += 1
-        print("   not turned to %d degrees (looking %s)" % (way, self.heading()), flush=True)
+        have = self.heading()
+        print("   not turned to %d degrees (%s)" % (way, "looking %d" % have if have is not None else
+                                                     "can't read the compass: " + self.compass_doubt()), flush=True)
         if self.askew < 4:
             time.sleep(0.4)
             return False
@@ -1824,7 +1845,7 @@ class Traveler(fm.Macro):
                 last = pos
                 if self.soft:
                     print("   at the railing: (%d, %d, %d), %d studs off" % (pos[0], pos[1], pos[2], dist), flush=True)
-                if dist < (4 if self.blurry else 2):
+                if dist < (4 if self.blurry else 3 if (x, z) == RAILING else 2):
                     good = True
                     break
                 still = still + 1 if was and math.hypot(pos[0] - was[0], pos[2] - was[2]) < 0.7 else 0

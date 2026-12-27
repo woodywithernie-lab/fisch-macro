@@ -251,13 +251,14 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
         self.ink = None           # see ink_fill()
         self.raw = None           # Duskwire: both edges as found, before the known width is used, how clear they
                                   # were, and how many marks looked like the fish
+        self.notes, self.red = (), False    # see aria_strip()
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
 
@@ -777,6 +778,149 @@ def glass_strip(rgb, w, h, scale, left, track, y, known=None):
     return Reading(None if fish is None else at(fish), (at(bar[0]), at(bar[1])) if bar else None, full), looks
 
 
+_NOTE_G = bytes(1 if v >= 165 else 0 for v in range(256))
+
+
+def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
+    """
+    Pinion's Aria: a pale track, a bar with a bright outline that is a little taller than the track, a
+    feather above the fish, and notes falling from above that have to land on the bar.
+    y: the middle of the track in the picture, tw: the track's width in points, last: where the fish was.
+    Returns a Reading; its .notes are [(x, how far above the middle, in track widths), ...], .red is
+    True while the bar is red after a missed note.
+    """
+    u = tw * scale
+
+    def line(off):
+        return min(h - 1, max(0, int(round(y + off * u))))
+
+    def lum(row):
+        a = 3 * row * w
+        r = rgb[a:a + 3 * w]
+        return [i + j + k for i, j, k in zip(r[0::3], r[1::3], r[2::3])]
+
+    def most(a, b):
+        return [max(v) for v in zip(*[lum(r) for r in range(line(a), line(b) + 1)])]
+    # The outline: a bright line above and below the track, with something darker right outside it.
+    up, down = zip(most(-.034, -.026), lum(line(-.050))), zip(most(.026, .034), lum(line(.050)))
+    edge = [min(a - b, c - d) for (a, b), (c, d) in zip(up, down)]
+    lots = sorted(edge)[int(0.88 * len(edge))]
+    bar, red = None, False
+    if lots >= 150:
+        run = _largest_run([i for i, v in enumerate(edge) if v >= 0.6 * lots], 0.06 * u)
+        if run and 0.10 * u <= run[1] - run[0] <= 0.9 * u:
+            bar = (left + run[0] / scale, left + run[1] / scale)
+    mid = _row(rgb, w, line(0.012))
+    warm = [p[0] - p[1] for p in mid]
+    if sorted(warm)[int(0.88 * len(warm))] >= 70:
+        red = True
+        if bar is None:                             # the outline drowns in red for a moment
+            top = sorted(warm)[int(0.95 * len(warm))]
+            run = _largest_run([i for i, v in enumerate(warm) if v >= 0.6 * top], 0.035 * u)
+            if run and 0.10 * u <= run[1] - run[0] <= 0.6 * u:
+                bar = (left + run[0] / scale, left + run[1] / scale)
+
+    def specks(y0, y1, step):
+        """White and pale blue pixels, in groups: [left, right, top, bottom, how many]."""
+        out, many = [], 0
+        for r in range(max(0, y0), min(h, y1), step):
+            a = 3 * r * w
+            g = rgb[a + 1:a + 3 * w:3].translate(_NOTE_G)
+            i = g.find(1)
+            while i >= 0:
+                if rgb[a + 3 * i] >= 165 and rgb[a + 3 * i + 2] >= 215:
+                    many += 1
+                    if many > 6000:                 # a bright scene, not notes
+                        return []
+                    for b in out:
+                        if b[0] - 0.022 * u <= i <= b[1] + 0.022 * u and r - b[3] <= 0.022 * u:
+                            b[0], b[1], b[3], b[4] = min(b[0], i), max(b[1], i), r, b[4] + 1
+                            break
+                    else:
+                        out.append([i, i, r, r, 1])
+                i = g.find(1, i + 1)
+        return out
+    step = max(1, int(0.006 * u))
+    notes = []
+    for a, b, c, d, n in specks(0, line(-0.032), step):
+        if 0.025 * u <= b - a <= 0.065 * u and 0.055 * u <= d - c <= 0.095 * u and (c + d) / 2.0 < line(-0.10):
+            notes.append((left + (a + b) / 2.0 / scale, (y - (c + d) / 2.0) / u))
+    # the feather, but not a note that is passing it
+    top, fish, best = line(-0.092), None, None
+    for a, b, c, d, n in specks(line(-0.125), line(-0.068), 1):
+        if n < 8 or b - a > 0.07 * u or d < top + 0.008 * u:
+            continue
+        x = left + (a + b) / 2.0 / scale
+        off = (abs(x - last) if last is not None else 0.0) + (0.15 * tw if c <= line(-0.118) else 0.0)
+        if best is None or off < best:
+            fish, best = x, off
+    progress, cx = None, w / 2.0
+    prow = [rgb[3 * (line(o) * w + max(0, int(cx - 0.262 * u))):3 * (line(o) * w + min(w, int(cx + 0.262 * u)))][0::3]
+            for o in (.070, .074, .078)]
+    if prow[0]:                                     # white, or red after a miss; its frame above and below is white too
+        progress = min(sum(1 for r in row if r >= 192) for row in prow) / float(len(prow[0]))
+    rd = Reading(fish, bar, progress)
+    rd.notes, rd.red = notes, red
+    return rd
+
+
+class Notes(object):
+    """Pinion's Aria: follows the falling notes and tells when and where each will land."""
+    SPEED = 0.5                                     # track widths per second, until it has seen them fall
+
+    def __init__(self, left, right, speed=None):
+        self.left, self.span = float(left), float(right - left)
+        self.speed = speed or self.SPEED
+        self.live, self.done = [], []               # [x, [(time, height), ...]] ; [x, when, on the bar, speed]
+        self.reds, self.red = [], False
+
+    def fall(self, n):
+        """Its own speed once it was seen long enough."""
+        p = n[1][-8:]
+        if len(p) >= 3 and p[-1][0] - p[0][0] >= 0.2:
+            m = float(len(p))
+            mt, my = sum(q[0] for q in p) / m, sum(q[1] for q in p) / m
+            v = -sum((q[0] - mt) * (q[1] - my) for q in p) / sum((q[0] - mt) ** 2 for q in p)
+            return v if 0.2 <= v <= 3.0 else (0.0 if v < 0.05 else self.speed)
+        return self.speed
+
+    def lands(self, n):
+        v = self.fall(n) or self.speed
+        return n[1][-1][0] + n[1][-1][1] / v
+
+    def look(self, t, seen, bar, red):
+        """Returns [(x, when it lands), ...], both the way the controller wants them."""
+        for x, up in sorted(seen, key=lambda q: q[1]):
+            x = (x - self.left) / self.span
+            for n in self.live:
+                lt, ly = n[1][-1]
+                if abs(n[0] - x) < 0.03 and lt < t and -0.03 <= ly - up <= max(0.25, 3.0 * self.speed * (t - lt)):
+                    n[1].append((t, up))
+                    break
+            else:
+                self.live.append([x, [(t, up)]])
+        if red and not self.red:
+            self.reds.append(t)
+        self.red = red
+        keep = []
+        for n in self.live:
+            lt, ly = n[1][-1]
+            due, v = self.lands(n), self.fall(n)
+            if not v:                               # doesn't fall: something on the screen
+                continue
+            if t - lt > 0.5 and ly - v * (t - lt) > 0.15:       # gone long before it could land
+                continue
+            if t >= due:
+                on = bar is not None and (bar[0] - self.left) / self.span <= n[0] <= (bar[1] - self.left) / self.span
+                self.done.append([n[0], due, on, v, len(n[1])])
+                if len(n[1]) >= 3:
+                    self.speed = 0.5 * self.speed + 0.5 * v
+                continue
+            keep.append(n)
+        self.live = keep
+        return sorted(((n[0], self.lands(n)) for n in keep), key=lambda q: q[1])
+
+
 def locate_reel(rgb, w, h, scale, bright=236):
     """
     Find the reel in a capture of the Roblox window (only works while a reel is showing).
@@ -1015,7 +1159,7 @@ def decide_hold(fish, bar, fish_v, bar_v, track_left, track_right, lookahead, de
 # How a rod's reel works. Nearly all rods need nothing here: the macro works out their look by itself.
 REELS = [("", "Works it out by itself"), ("normal", "Like most rods"), ("flips", "Turns against you partway"),
          ("pink", "Pink and glittering"), ("ink", "Black, fills up with ink"),
-         ("glass", "Dark glass, timed taps")]
+         ("glass", "Dark glass, timed taps"), ("notes", "Falling notes to catch")]
 KNOWN_RODS = {                                      # "pink": see pink_strip(), and so on
     "Dreambreaker": {"reel": "flips", "notes": "Partway through, its bar does the opposite of what you press."},
     "Fabulous Rod": {"reel": "pink", "notes": "A pink bar with glitter on it."},
@@ -1023,6 +1167,8 @@ KNOWN_RODS = {                                      # "pink": see pink_strip(), 
     "Ruinous Oath": {"notes": "The bar turns red and shrinks the longer you hold the fish. The macro follows it."},
     "Tryhard Rod": {"notes": "A small red bar that can only be read at night. Many fish get away."},
     "Onirifalx": {"notes": "Its reel ends early, so the macro reads the catch from the game's own message."},
+    "Pinion's Aria": {"reel": "notes", "notes": "Notes fall onto the reel. The macro puts the bar under each one, and "
+                                                "keeps the fish in between."},
     "Requiem": {"reel": "glass", "notes": "Every press and release on the fish adds 5%, but quick ones snap the reel. "
                                           "The macro finds out how fast it can go."},
 }
@@ -1101,7 +1247,7 @@ class AdaptiveController(object):
         self.half = 0.1
         self.action = False
         self.speeds = None                # bar and fish now, for the recording only
-        self.turn = None                  # when the plan wants the button the other way round
+        self.turn = self.again = None     # when the plan wants the button the other way round, and back
 
     # what the rest of the program reports and remembers between reels
     @property
@@ -1231,10 +1377,77 @@ class AdaptiveController(object):
         self.action = not self.action
         self.cmds.append((when, self.action))
 
-    def update(self, t, fish, bar, now=None):
+    def _notes(self, now, x, v, acc, f, fv, lead, aims):
+        """Pinion's Aria: a missed note costs as much as a few seconds away from the fish. So plan the next
+        three switches: under each note when it lands, and on the fish the rest of the time."""
+        dt, half = 0.03, self.half
+        lo, hi = half, 1.0 - half
+        first = now + self.delay                        # when the plan's first step begins
+        due = [(n, (when - first) / dt) for n, when in aims if when > first - 0.03]
+        steps = int(min(46, max([20] + [k + 4 for _, k in due[:1]])))
+        fish = [min(1.0, max(0.0, f + fv * min(lead + k * dt, 0.3))) for k in range(steps)]
+        land = {}
+        for n, k in due:
+            for off, part in ((-2, 0.25), (-1, 0.25), (0, 0.25), (1, 0.25)):    # it has some size, and the time is a guess
+                if 0 <= int(round(k)) + off < steps:
+                    land.setdefault(int(round(k)) + off, []).append((min(hi + 0.7 * half, max(lo - 0.7 * half, n)), part))
+        near, out, push0 = 0.8 * half, 0.95 * half, acc * dt
+
+        def run(x, v, push, k, until):
+            cost = 0.0
+            while k < until:
+                v += push
+                x += v * dt
+                if x < lo:
+                    x, v = lo, -self.BOUNCE * v
+                elif x > hi:
+                    x, v = hi, -self.BOUNCE * v
+                d = abs(x - fish[k])
+                cost += dt * (0.3 * d * d / (half * half) if d <= near else 0.2 + 1.0 * min(1.0, (d - near) / (out - near))
+                              + 0.5 * d)
+                for n, part in land.get(k, ()):
+                    over = abs(x - n) - 0.7 * half
+                    if over > 0:
+                        cost += part * (3.0 * min(1.0, over / (0.25 * half)) + 6.0 * over)
+                k += 1
+            return x, v, k, cost
+        best = None
+        for hold in (True, False):
+            push = push0 if hold else -push0
+            xa, va, ka, ca = x, v, 0, 0.0
+            for s1 in (1, 2, 3, 5, 7, 9, 12, 15, 19, 24, 30, 46):
+                if s1 > steps and ka >= steps:
+                    break
+                xa, va, ka, more = run(xa, va, push, ka, min(s1, steps))
+                ca += more
+                if best is not None and ca >= best[0]:
+                    break
+                xb, vb, kb, cb = xa, va, ka, ca
+                for s2 in (2, 4, 7, 10, 14, 19, 25, 46):
+                    xb, vb, kb, more = run(xb, vb, -push, kb, min(s1 + s2, steps))
+                    cb += more
+                    if best is not None and cb >= best[0]:
+                        break
+                    xc, vc, _, cc = run(xb, vb, push, kb, steps)
+                    cost = cb + cc + 0.15 * vc * vc
+                    if best is None or cost < best[0]:
+                        best = (cost, hold, s1, s1 + s2)
+                    if kb >= steps:
+                        break
+        self.action = best[1]
+        if best[2] < steps:
+            self.turn = now + best[2] * dt
+            if best[3] < steps:
+                self.again = now + best[3] * dt
+        if self.cmds[-1][1] != self.action:
+            self.cmds.append((now, self.action))
+            del self.cmds[:-40]
+        return self.action
+
+    def update(self, t, fish, bar, now=None, aims=None):
         """t: when the frame was captured, now: when the decision takes effect."""
         now = t if now is None else now
-        self.turn = None
+        self.turn = self.again = None
         x = ((bar[0] + bar[1]) / 2.0 - self.left) / self.span
         f = (fish - self.left) / self.span
         half = (bar[1] - bar[0]) / 2.0 / self.span
@@ -1304,6 +1517,8 @@ class AdaptiveController(object):
         self.speeds = (v0, fv)
         if self.gap:
             return self._taps(now, x0, v0, acc, f, fv, lead)
+        if aims is not None and self.moving:
+            return self._notes(now, x0, v0, acc, f, fv, lead, aims)
 
         # try "this now, then the other from time s on" for several s, both ways round
         lo, hi = self.half, 1.0 - self.half
@@ -1630,6 +1845,7 @@ class Macro(object):
         self.after_catch = False     # is this the first cast after a catch
         self.reeling, self.bar_known, self.ink_off = False, None, None      # see read_ink()
         self.tap_run = 0                            # see learn_taps()
+        self.aria_fish = self.note_speed = None     # see read_aria()
 
     # --- input
     def come_back(self):
@@ -1683,27 +1899,33 @@ class Macro(object):
         if t and self.clicks is not None:
             self.clicks.append((t, time.time(), int(down)))
 
-    def plan_turn(self, when):
-        """Switch the mouse button at this time, even while the next picture is being taken."""
+    def plan_turn(self, when, again=None):
+        """Switch the mouse button at this time, even while the next picture is being taken. And
+        once more at `again`, if given."""
         token = self.turn_token = object()
-        self.turn_done = None
+        self.turn_done = []
 
-        def go():
+        def go(more):
             with self.turn_lock:
                 if self.turn_token is token:
-                    self.turn_token = None
+                    if not more:
+                        self.turn_token = None
                     self.hold(not self.holding)
-                    self.turn_done = time.time()
+                    self.turn_done.append(time.time())
+                    if more:
+                        start(more, None)
 
-        timer = threading.Timer(max(0.0, when - time.time()), go)
-        timer.daemon = True
-        timer.start()
+        def start(at, more):
+            timer = threading.Timer(max(0.0, at - time.time()), go, (more,))
+            timer.daemon = True
+            timer.start()
+        start(when, again)
 
     def end_turn(self):
-        """Call off a planned switch. Returns when it happened, or None if it didn't."""
+        """Call off the planned switches. Returns when those that happened did: [time, ...]"""
         with self.turn_lock:
-            self.turn_token, done, self.turn_done = None, self.turn_done, None
-        return done
+            self.turn_token, done, self.turn_done = None, self.turn_done, []
+        return done or []
 
     def tap(self, key, hold=0.02):
         """Press a key by name ("enter", "\\") or Mac virtual keycode, via Quartz.
@@ -1894,7 +2116,29 @@ class Macro(object):
         kind = self.cfg.get("_reel")
         return KNOWN_RODS.get(self.cfg.get("rod_name"), {}).get("reel", "") if kind is None else kind
 
+    def read_aria(self):
+        """The reel of Pinion's Aria: see aria_strip()."""
+        if self.geom:
+            left, right, y = self.geom
+        else:                                       # no other rod has shown yet where the reel is
+            x, top, w, h = self.win
+            left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
+        tw = right - left
+        tall = 1.2 if self.reeling else 0.13        # the notes only matter once it runs
+        x0, y0 = left - 0.02 * tw, y - tall * tw
+        shot, scale = self.scr.grab(x0, y0, 1.04 * tw, (tall + 0.09) * tw)
+        self.strip = shot
+        rd = aria_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0),
+                        (y - round(y0)) * scale, tw, self.aria_fish if self.reeling else None)
+        if rd.fish is not None:
+            self.aria_fish = rd.fish
+        if not self.reeling and rd.bar is not None and rd.fish is not None and not self.geom:
+            self.geom = (left, right, y)
+        return rd
+
     def read_reel(self):
+        if self.reel_kind() == "notes":
+            return self.read_aria()
         if self.reel_kind() == "ink":
             return self.read_ink()
         if self.reel_kind() == "glass":
@@ -1999,7 +2243,7 @@ class Macro(object):
             if r:
                 return r
             now = time.time()
-            if self.geom is None and self.reel_kind() not in ("ink", "glass"):
+            if self.geom is None and self.reel_kind() not in ("ink", "glass", "notes"):
                 if now >= next_locate:
                     next_locate = now + 0.4
                     if self.try_locate():
@@ -2046,6 +2290,7 @@ class Macro(object):
         taps = self.reel_kind() == "glass"
         ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips",
                                  self.tap_limits()[0] if taps else 0.0)
+        notes = Notes(left, right, self.note_speed) if self.reel_kind() == "notes" else None
         edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned)
@@ -2072,8 +2317,7 @@ class Macro(object):
                 return r, None
             t0 = time.time()
             rd = self.read_reel()
-            done = self.end_turn()
-            if done:
+            for done in self.end_turn():
                 ctl.turned(done)
                 if taps:
                     edges.append([done, on_fish, None])
@@ -2107,6 +2351,8 @@ class Macro(object):
                         continue
                     if ctl.samples >= 20:
                         self.learned = ctl.accel
+                    if notes:
+                        self.tell_notes(notes, start)
                     recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
                     final = max(recent) if recent else 0.0
                     if taps:                        # each tap adds 5%, so the last look can be short of full
@@ -2167,7 +2413,8 @@ class Macro(object):
                 want = decide_hold(rd.fish, rd.bar, fish_v, bar_v, left, right,
                                    c["lookahead_seconds"], c["deadzone_px"])
             else:
-                want = ctl.update(t0, rd.fish, rd.bar, now=time.time())
+                aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else None
+                want = ctl.update(t0, rd.fish, rd.bar, now=time.time(), aims=aims)
             self.hold(want)
             if self.film:
                 self.film[-1][6], self.film[-1][8], self.film[-1][9] = rd.progress, int(want), ctl.turn
@@ -2176,7 +2423,15 @@ class Macro(object):
                 edges.append([time.time(), on_fish, None])
                 was_held = self.holding
             if ctl.turn is not None and self.holding == want:
-                self.plan_turn(ctl.turn)
+                self.plan_turn(ctl.turn, ctl.again)
+
+    def tell_notes(self, notes, start):
+        """Pinion's Aria: one line about the notes of this reel."""
+        self.note_speed = notes.speed
+        print("   notes: %d of %d under the bar, red %d times%s; falling %.2f/s; %s"
+              % (sum(1 for n in notes.done if n[2]), len(notes.done), len(notes.reds),
+                 " (at %s s)" % ", ".join("%.1f" % (r - start) for r in notes.reds) if notes.reds else "",
+                 notes.speed, " ".join("%.1f%s" % (n[1] - start, "" if n[2] else "x") for n in notes.done)), flush=True)
 
     # --- logging
     def log_catch(self, result, stats):

@@ -38,6 +38,7 @@ QUEUE_PATH, LOG_PATH = os.path.join(HERE, "fisch_quests.json"), os.path.join(HER
 
 # Places in the game window, as parts of its width and height.
 ROD_SEARCH, ROD_EQUIP, CROWN, BACK = (0.679, 0.230), (0.260, 0.652), (0.324, 0.306), (0.640, 0.273)
+ROD_VIEW = (0.463, 0.227)                           # small tiles or big cards
 ROD_CARD = (0.175, 0.27, 0.17, 0.42)
 BAIT_SEARCH, BAIT_CARD = (0.805, 0.273), (0.695, 0.32, 0.13, 0.19)
 BOOK_SEARCH, BOOK_LIST, BOOK_PAGE = (0.30, 0.193), (0.085, 0.21, 0.32, 0.63), (0.41, 0.17, 0.51, 0.62)
@@ -565,6 +566,12 @@ class Night(ft.Traveler):
         if not self.type_in(ROD_SEARCH, q.get("find", q["rod"]), box=(0.48, 0.205, 0.215, 0.05)):
             return None
         card = self.text(ROD_CARD)
+        for _ in range(2):                          # the list can be set to small tiles, without Equip on them
+            if "equip" in plain(card) or plain(q.get("find", q["rod"])) not in plain(card) or self.interrupted():
+                break
+            self._click(ROD_VIEW)
+            time.sleep(1.0)
+            card = self.text(ROD_CARD)
         if self.debug:
             print("   card %r" % card, flush=True)
         return card if plain(q.get("find", q["rod"])) in plain(card) else None
