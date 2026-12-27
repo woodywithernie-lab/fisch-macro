@@ -1,5 +1,5 @@
 {
- "version": 39,
+ "version": 40,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Reads the compass much better and faster on an ordinary screen, so it turns the right way and gets to the deck sooner"
+ "notes": "Walks in first person, so your name and the rod's glow don't cover the compass, and notices when it went the wrong way"
 }

@@ -593,7 +593,7 @@ def dot_rows(img):
 
 # The compass at the top, dot by dot, on an ordinary screen: the Mac's text reader misses most of it
 # when the background is bright. Each dot as in DOT_CHARS; 23 wide and 11 high around a label's middle.
-COMPASS_ROW = 5                             # the labels' first row, in a game 1000 x 665 points big
+COMPASS_ROWS = 5, 6, 4                      # the labels' first row, give or take one, in a game 1000 x 665 points big
 COMPASS_CHARS = {
     "N": (
         "006400650063025f045c035a0358035d055b055600580259035f07590557005f0060045c035d035e025f02600260"
@@ -706,10 +706,13 @@ def compass_shapes():
 
 
 COMPASS_SHAPES = compass_shapes()
+VIEWS = 0, 1.2, 0.6                         # how long to zoom out from first person, in seconds
 
 
-def compass_fit(rows, behind, top, middle, heading, few):
-    """How much better the labels explain the dots than the bare background does, for this heading."""
+def compass_fit(rows, low, high, top, middle, heading, few):
+    """How much better the labels explain the dots than the bare background does, for this heading.
+    `low` and `high`: how dark and bright it is above and below the labels in each column. Where both
+    differ a lot (the edge of something, the player's name), a dot says little or nothing."""
     total = 0.0
     for k, deg in COMPASS.items():
         off = ((deg - heading + 180) % 360 - 180) / 0.6     # 600 points for the full circle
@@ -723,31 +726,35 @@ def compass_fit(rows, behind, top, middle, heading, few):
                 continue
             line, i = rows[top + r], middle + x
             v = line[i] + part * (line[i + 1] - line[i]) if part else line[i]
-            b = behind[i]
-            bare, label = v - b, v - own - share * b
+            lo, hi = low[i], high[i]
+            bare = lo - v if v < lo else v - hi if v > hi else 0.0
+            lo, hi = own + share * lo, own + share * hi
+            label = lo - v if v < lo else v - hi if v > hi else 0.0
             total += min(bare * bare, 2025.0) - min(label * label, 2025.0)
     return total / 2025.0
 
 
-def read_compass(rows, middle, tops):
+def read_compass(rows, middle, tops, least=20, ahead=18):
     """rows[y][x]: brightness of the strip with the compass; middle: the game's middle in it; tops:
     rows where the labels may begin. Returns (heading, fit, lead over the next best, row) or None."""
     best = None
     for top in tops:
-        above = [(a + b) / 2.0 for a, b in zip(rows[top - 2], rows[top - 3])]
-        behind = [sum(above[max(0, i - 1):i + 2]) / len(above[max(0, i - 1):i + 2]) for i in range(len(above))]
-        first = sorted(((compass_fit(rows, behind, top, middle, h, 1), h) for h in range(360)), reverse=True)
+        near = [rows[y] for y in (top - 3, top - 2, top + 12, top + 13, top + 14) if y < len(rows)]
+        darkest, brightest = [min(c) for c in zip(*near)], [max(c) for c in zip(*near)]
+        low = [min(darkest[max(0, i - 2):i + 3]) for i in range(len(darkest))]
+        high = [max(brightest[max(0, i - 2):i + 3]) for i in range(len(brightest))]
+        first = sorted(((compass_fit(rows, low, high, top, middle, h, 1), h) for h in range(360)), reverse=True)
         picks = []
         for f, h in first:
             if all(abs(turn_error(h, p)) > 10 for p in picks):
                 picks.append(h)
                 if len(picks) == 4:
                     break
-        fine = sorted((max((compass_fit(rows, behind, top, middle, h + d * 0.5, 0), (h + d * 0.5) % 360)
+        fine = sorted((max((compass_fit(rows, low, high, top, middle, h + d * 0.5, 0), (h + d * 0.5) % 360)
                            for d in range(-3, 4)) for h in picks), reverse=True)
         if not best or fine[0][0] > best[1]:
             best = fine[0][1], fine[0][0], fine[0][0] - fine[1][0], top
-    return best if best and best[1] > 20 and best[2] > 18 else None
+    return best if best and best[1] > least and best[2] > ahead else None
 
 
 def dot_layouts():
@@ -1177,13 +1184,14 @@ class Traveler(fm.Macro):
         rows = dot_rows(img)
         if not rows or len(rows) != 22 or len(rows[0]) != 220:
             return None
-        got = read_compass(rows, 110, (3, 4, 5, 6, 7, 8) if self.compass_at is None else (self.compass_at,))
-        if not got:
-            return None
-        if self.compass_at is None and got[1] > 60:
-            self.compass_at = got[3]
-            print("   reading the compass dot by dot", flush=True)
-        return got[0]
+        for y in COMPASS_ROWS:
+            got = read_compass(rows, 110, (y,), 12)
+            if got:
+                if self.compass_at is None:
+                    print("   reading the compass dot by dot", flush=True)
+                self.compass_at = y
+                return got[0]
+        return None
 
     def _labels(self, area, zoom):
         got = []
@@ -1201,19 +1209,39 @@ class Traveler(fm.Macro):
         self.press("o", out)
         time.sleep(0.3)
 
+    view = 0
+
+    def look_from(self, view=0):
+        """On an ordinary screen, for walking: first person. Your name above your head and the glow
+        of the rod would cover the compass and the GPS. If it can't read there either: from further away."""
+        self.view = view % len(VIEWS)
+        self.press("i", 1.6)
+        if VIEWS[self.view]:
+            self.press("o", VIEWS[self.view])
+        time.sleep(0.3)
+
     def face(self, want):
         """Turn the camera to a heading with the arrow keys."""
         rate = 120.0                                # degrees per second, corrected as it turns
-        dead = 0
+        dead = unread = 0
         for _ in range(24 if self.compass_at is not None else 12):
             have = self.heading()
             if have is None:
+                unread += 1
+                if self.walking and unread % 4 == 0 and not self.interrupted():
+                    self.look_from(self.view + 1)
                 self.press("right", 0.1)
                 time.sleep(0.2)
                 continue
             err = turn_error(want, have)
             if abs(err) < 8:
-                return True
+                if not self.soft:
+                    return True
+                time.sleep(0.12)                    # it may still have been turning
+                have = self.heading()
+                if have is None or abs(turn_error(want, have)) < 12:
+                    return True
+                err = turn_error(want, have)
             hold = max(0.02, min(abs(err) / rate, 1.5))
             self.press("right" if err > 0 else "left", hold)
             time.sleep(0.3)
@@ -1365,7 +1393,39 @@ class Traveler(fm.Macro):
         z = last[2] - far * math.cos(math.radians(way))
         return min(last[0], x) - spare, max(last[0], x) + spare, min(last[2], z) - spare, max(last[2], z) + spare
 
-    def walk(self, points, near=5, limit=240, start=None, dry=False):
+    walking, astern = False, 0
+
+    def on_foot(self, go, *how, **more):
+        """walk() or follow() with the view that is best for reading the compass and the GPS."""
+        if not self.soft or self.walking:
+            return go(*how, **more)
+        self.walking, self.astern = True, 0
+        try:
+            self.look_from(0)
+            return go(*how, **more)
+        finally:
+            self.walking = False
+            if self.interrupted() != "stop":
+                self.set_zoom()
+
+    def wrong_way(self, last, pos, way):
+        """It went somewhere else than it was facing: the compass was misread. Look from elsewhere."""
+        dx, dz = pos[0] - last[0], pos[2] - last[2]
+        if not self.walking or math.hypot(dx, dz) < 7 or abs(turn_error(bearing(dx, dz), way)) < 60:
+            return False
+        self.astern += 1
+        print("   went %d degrees instead of %d" % (bearing(dx, dz), way), flush=True)
+        if self.astern % 2 == 0:
+            self.look_from(self.view + 1)
+        return True
+
+    def walk(self, *how, **more):
+        return self.on_foot(self.walk_, *how, **more)
+
+    def follow(self, *how, **more):
+        return self.on_foot(self.follow_, *how, **more)
+
+    def walk_(self, points, near=5, limit=240, start=None, dry=False):
         """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
         self.walked says whether it got to the last point. `start`: where it stands now, if known.
         `dry`: the way is on land only, so stop when it swims for a few steps."""
@@ -1404,6 +1464,8 @@ class Traveler(fm.Macro):
                 blind = 0
                 went = math.hypot(pos[0] - last[0], pos[2] - last[2]) if last and trail else 99
                 stuck = stuck + 1 if went < (3 if self.soft else 2) else 0
+                if took and last and not stuck:
+                    self.wrong_way(last, pos, way)
                 last = pos
                 trail.append(tuple(round(v) for v in pos[:3]))
                 dist = math.hypot(tx - pos[0], tz - pos[2])
@@ -1472,7 +1534,7 @@ class Traveler(fm.Macro):
         over.set()
         return out, leaps
 
-    def follow(self, trail, hops=()):
+    def follow_(self, trail, hops=()):
         """Walk a recorded way again, point by point. When it slips off, it goes back to the nearest
         point it can reach. True at the end; if not, self.slip is the point where it went wrong."""
         pts, n = [tuple(p[:3]) for p in trail], len(trail)
@@ -1499,6 +1561,8 @@ class Traveler(fm.Macro):
                 continue
             blind = 0
             went = math.dist(pos[:3], last[:3]) if last and took else 99
+            if last and took:
+                self.wrong_way(last, pos, way)
             last = pos
             if fresh:                               # it may already be further along
                 fresh = False
