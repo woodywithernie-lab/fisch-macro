@@ -46,7 +46,7 @@ BUFF_ICONS = (0.0, 0.70, 0.185, 0.27)      # bottom left: "Lucky V" and "Lure IV
 BUFF_NAMES = {"luck": r"l[uv]c[kr]y\s*v\b", "lure": r"l[uv]re\s*[il1|]v\b"}
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
 MERLIN_TALK = (0.3, 0.15, 0.69, 0.6)        # his words and the answers: wide, for they are drawn
-ANSWERS = (0.38, 0.3, 0.61, 0.45)           # bigger the closer the camera is
+ANSWERS = (0.38, 0.2, 0.61, 0.55)           # bigger the closer the camera is
 BOOST_WORDS = {"luck": r"[li1|]uck", "lure": r"[li1|]ure"}
 COMPASS = {"N": 0, "NW": 45, "W": 90, "SW": 135, "S": 180, "SE": 225, "E": 270, "NE": 315}
 WHISTLE_KEY, MYSTIC_KEY = "6", "8"
@@ -378,7 +378,7 @@ def beside(words, name):
         x, y, step = at["xp"][0], (at["luck"][1] + at["xp"][1]) / 2, (at["xp"][1] - at["luck"][1]) / 2
     else:
         return None
-    return (name, x, y) if 0.02 < step < 0.08 else None
+    return (name, x, y) if 0.02 < step < 0.13 else None
 
 
 def parse_gps(text):
@@ -1823,6 +1823,11 @@ class Traveler(fm.Macro):
             self.press("e", 0.1)                    # else his list is still open
             if not self.say_to(r"see your shop") and not self.shop_open(2):
                 return "see your shop"
+        for _ in range(2):                          # too close, his list runs off the screen
+            if self.find(r"never\s?mind", ANSWERS) or self.interrupted():
+                break
+            self.press("o", 0.3)
+            time.sleep(0.6)
         if not self.say_to(line, pause=0) and not self.say_to(lambda words: beside(words, name), pause=0):
             return "temporary %s" % name
         right = self.offer(name)
