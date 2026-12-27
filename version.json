@@ -1,5 +1,5 @@
 {
- "version": 40,
+ "version": 41,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Walks in first person, so your name and the rod's glow don't cover the compass, and notices when it went the wrong way"
+ "notes": "The compass is now read by its real shape and on dark backgrounds too, so walking no longer goes the wrong way."
 }
