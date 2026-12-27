@@ -1488,7 +1488,7 @@ class AdaptiveController(object):
                 self.again = now + best[3] * dt
         if self.cmds[-1][1] != self.action:
             self.cmds.append((now, self.action))
-            del self.cmds[:-40]
+            del self.cmds[:-400]
         return self.action
 
     def update(self, t, fish, bar, now=None, aims=None):
@@ -1508,7 +1508,7 @@ class AdaptiveController(object):
                 if now >= due and (abs(f - x) <= 0.03 or self.action != (f > x)):
                     self.action = not self.action
                     self.cmds.append((now, self.action))
-                    del self.cmds[:-40]
+                    del self.cmds[:-400]
                 return self.action
             if abs(x - self.first) < 0.012:
                 # Alternate, so that it doesn't shoot off to one side when it's let go.
@@ -1520,7 +1520,7 @@ class AdaptiveController(object):
                 else:
                     self.action = not self.action
                 self.cmds.append((now, self.action))
-                del self.cmds[:-40]
+                del self.cmds[:-400]
                 return self.action
             else:
                 self.moving = True        # it has been speeding up from a standstill
@@ -1535,8 +1535,8 @@ class AdaptiveController(object):
         del self.hist[:-16]
 
         # which acceleration and delay explain the last few frames best?
-        if self.moving and len(self.hist) >= 12:
-            past = self.hist[-12:-6]
+        past = [p for p in self.hist if p[0] <= t - 0.35]        # by the clock: at few looks a second, six looks
+        if self.moving and len(past) >= 4:                       # ahead was most of a second, with a bounce or two
             for (a, d), old in self.errs.items():
                 px, pv = self._state(past[-5:], a, d)
                 px, _ = self._advance(px, pv, past[-1][0], t, a, d)
@@ -1606,7 +1606,7 @@ class AdaptiveController(object):
             self.turn = now + best[2] * self.DT
         if self.cmds[-1][1] != self.action:
             self.cmds.append((now, self.action))
-            del self.cmds[:-40]
+            del self.cmds[:-400]
         return self.action
 
 
@@ -1662,7 +1662,7 @@ class AdaptiveController(object):
         if best[1] <= 0.0:
             self.action = not self.action
             self.cmds.append((now, self.action))
-            del self.cmds[:-40]
+            del self.cmds[:-400]
         else:
             self.turn = now + best[1]
         return self.action
@@ -2356,6 +2356,7 @@ class Macro(object):
         ctl = AdaptiveController(left, right, c["horizon_seconds"], self.reel_kind() == "flips",
                                  self.tap_limits()[0] if taps else 0.0)
         notes = Notes(left, right, self.note_speed) if self.reel_kind() == "notes" else None
+        looks = [] if self.went is not None or notes else None       # a rod test, or notes: how fast it looks
         edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
         if self.learned:                  # same rod as last reel: start from what we learned
             ctl.remember(self.learned)
@@ -2389,6 +2390,11 @@ class Macro(object):
                     was_held = self.holding
             now = time.time()
             frames += 1
+            if looks is not None:
+                if looks and len(looks[-1]) == 4:
+                    looks[-1] += (t0,)
+                looks.append((t0, getattr(self.scr, "shot_at", now), now, None if rd.bar is None else
+                              ((rd.bar[0] + rd.bar[1]) / 2.0 - left) / (right - left)))
             if self.film is not None:               # what it saw, before anything is guessed
                 self.film.append([t0, getattr(self.scr, "shot_at", now), now, rd.fish, rd.bar, rd.dim, rd.progress,
                                   int(self.holding), None, None, rd.raw, None])
@@ -2418,6 +2424,8 @@ class Macro(object):
                         self.learned = ctl.accel
                     if notes:
                         self.tell_notes(notes, start)
+                    if looks:
+                        self.tell_looks(looks, ctl)
                     recent = [p for tt, p in progress_hist if tt >= last_seen - 0.5]
                     final = max(recent) if recent else 0.0
                     if taps:                        # each tap adds 5%, so the last look can be short of full
@@ -2490,6 +2498,28 @@ class Macro(object):
                 was_held = self.holding
             if ctl.turn is not None and self.holding == want:
                 self.plan_turn(ctl.turn, ctl.again)
+
+    def tell_looks(self, looks, ctl):
+        """For the rod test: how long a look takes, and which push and delay explain the bar best."""
+        mid = lambda v: sorted(v)[len(v) // 2] * 1000 if v else 0
+        full = [q for q in looks if len(q) == 5]
+        fits = []
+        for base in (0, 1):                         # the picture is from before or after the capture
+            pts = [(q[base], q[3], 0) for q in full if q[3] is not None]
+            for a in ctl.ACCELS:
+                for d in (0.05, 0.085, 0.12, 0.16):
+                    miss = []
+                    for i in range(6, len(pts), 2):
+                        past = [p for p in pts[i - 6:i] if p[0] <= pts[i][0] - 0.2]
+                        if len(past) >= 3 and pts[i][0] - past[0][0] < 1.2:
+                            x, v = ctl._state(past, a, d)
+                            miss.append(abs(ctl._advance(x, v, past[-1][0], pts[i][0], a, d)[0] - pts[i][1]))
+                    if len(miss) > 5:
+                        fits.append((mid(miss), a, d, "after" if base else "before"))
+        fits.sort()
+        print("   looks: picture %.0f ms, reading %.0f ms, rest %.0f ms; best fit %s"
+              % (mid([q[1] - q[0] for q in full]), mid([q[2] - q[1] for q in full]), mid([q[4] - q[2] for q in full]),
+                 ", ".join("%.1f/%.2f %s: %.0f" % (f[1], f[2], f[3], f[0]) for f in fits[:4])), flush=True)
 
     def tell_notes(self, notes, start):
         """Pinion's Aria: one line about the notes of this reel."""
