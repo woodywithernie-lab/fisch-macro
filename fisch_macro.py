@@ -627,12 +627,12 @@ ART = {
 }
 
 
-def noise_strip(rgb, w, h, scale, left, track, y, last=None, spots=()):
+def noise_strip(rgb, w, h, scale, left, track, y, last=None, spots={}):
     """
     Noiseform: a box with two arrows is the bar, a dark line with a glowing rim the fish. Three zones can lie
     on the track, each with a white sign: circle (green), triangle (black), square (grey).
     left: screen x of the picture's edge; track: its ends on the screen; y: the row of the reel's middle;
-    last: (left end, width, how far it can have moved since) of the bar, in track widths; spots: where zones are, on the screen.
+    last: (left end, width, how far it can have moved since) of the bar, in track widths; spots: {sign: x} of the zones seen before, on the screen.
     Returns (Reading, [(sign, x), ...] or None): the zones only if all three were seen.
     """
     tw = track[1] - track[0]
@@ -688,26 +688,36 @@ def noise_strip(rgb, w, h, scale, left, track, y, last=None, spots=()):
         q = max(found, key=found.get) if found else None
         if q is not None and found[q] >= 4:
             framed += 1
-    # the zones: a white sign in the middle of each
+    # the zones: a white sign in the middle of each, itself with a small dark mark inside
     signs = []
-    for d in (-1, 1, 3):
+    for d in (-2, -1, 0, 1, 2, 3, 4):
         white = bytes(x & z for x, z in zip(px(d, 0).translate(NOISE_WHITE), px(d, 2).translate(NOISE_WHITE)))
         i = white.find(1)
         while i >= 0:
             j = white.find(0, i)
             j = n if j < 0 else j
-            if 6 * k <= j - i <= 15 * k:
+            while True:                             # step over that mark
+                q = white.find(1, j, int(j + 4 * k) + 1) if j < n else -1
+                if q < 0:
+                    break
+                j = white.find(0, q)
+                j = n if j < 0 else j
+            if 5 * k <= j - i <= 15 * k and white.count(1, i, j) >= 0.5 * (j - i):
                 c = (i + j - 1) / 2.0
                 for s in signs:
-                    if abs(s[0] - c) <= 3 * k:
+                    if abs(s[0] / s[1] - c) <= 3 * k:
+                        s[0] += c
                         s[1] += 1
                         break
                 else:
                     signs.append([c, 1])
             i = white.find(1, j)
-    signs = sorted(s[0] for s in signs if s[1] >= 2)
+    signs = sorted(s[0] / s[1] for s in signs if s[1] >= 3)
     zones = None
-    if len(signs) == 3 and min(signs[1] - signs[0], signs[2] - signs[1]) >= 40 * k:
+    known = [q for q in spots if any(abs((spots[q] - left) * scale - a - c) <= 4 * k for c in signs)]
+    if len(known) >= 2:                             # they don't move, and the fish can hide one
+        zones = sorted(spots.items())
+    elif len(signs) == 3 and min(signs[1] - signs[0], signs[2] - signs[1]) >= 40 * k:
         look = []
         for c in signs:                             # how red and how green each zone is beside its sign
             r = g = m = 0
@@ -740,7 +750,7 @@ def noise_strip(rgb, w, h, scale, left, track, y, last=None, spots=()):
                         rim_edge[i] = rim_edge.get(i, 0) + 1
             i = dark.find(1, i + 1)
     peaks = []
-    hidden = [(q[1] - left) * scale - a for q in zones] if zones else [(q - left) * scale - a for q in spots]
+    hidden = [(q[1] - left) * scale - a for q in zones] if zones else [(q - left) * scale - a for q in spots.values()]
     for i in sorted(edge):
         s = sum(edge.get(q, 0) for q in (i - 1, i, i + 1)) / float(len(lines))
         if any(abs(i - q) <= 26 * k for q in hidden):
@@ -866,7 +876,7 @@ def noise_sign(rgb, w, h, scale, mx, my, tw):
 
 NOISE_DARK = bytes(1 if v <= 128 else 0 for v in range(256))
 NOISE_BLACK = bytes(1 if v <= 62 else 0 for v in range(256))
-NOISE_WHITE = bytes(1 if v >= 180 else 0 for v in range(256))
+NOISE_WHITE = bytes(1 if v >= 150 else 0 for v in range(256))
 NOISE_LINE = bytes(1 if v >= 125 else 0 for v in range(256))
 
 
@@ -3489,7 +3499,7 @@ class Macro(object):
                 row = at
         t = min(now, self.scr.shot_at) if self.scr.streamed else now
         last = None if z["wide"] is None else (z["last"], z["wide"], 0.07 + 1.3 * max(0.0, t - z["at"]))
-        rd, zones = noise_strip(shot.rgb, w, h, scale, x0, (left, right), row, last, (z["zones"] or {}).values())
+        rd, zones = noise_strip(shot.rgb, w, h, scale, x0, (left, right), row, last, z["zones"] or {})
         if not rd.ends:                             # the track is gone: so is the reel
             return Reading(None, None, None)
         if rd.bar is not None:
@@ -3497,7 +3507,7 @@ class Macro(object):
             if len(z["first"]) < 5:
                 z["first"].append(wide)
                 z["wide"] = sorted(z["first"])[len(z["first"]) // 2]
-            z["small"] = z["small"] + 1 if abs(wide - 0.72 * z["wide"]) < 0.02 else 0
+            z["small"] = z["small"] + 1 if z["zones"] is None and abs(wide - 0.72 * z["wide"]) < 0.02 else 0     # only after the zones
             if z["small"] >= 4:
                 z["wide"], z["small"] = 0.72 * z["wide"], 0
             z["last"], z["at"] = (rd.bar[0] - left) / tw, t

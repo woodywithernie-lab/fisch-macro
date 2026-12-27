@@ -1,5 +1,5 @@
 {
- "version": 55,
+ "version": 56,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Noiseform: goes to the right zone every time; camera angle can be chosen; Merlin's buffs and stuck casts fixed"
+ "notes": "Noiseform: sees every zone now; the chosen camera angle holds, also where you stand"
 }

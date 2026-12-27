@@ -1259,8 +1259,8 @@ class Traveler(fm.Macro):
 
     # How steeply the camera looks down while fishing: mouse points up from straight down, see tilt().
     # Looking up (420) it shows the sky, and the compass can't be read against that.
-    VIEWS = {"steep": 100, "down": 180, "flat": 240, "level": 310, "own": None}
-    WALKING = 260                                   # the slope the game itself starts with, about
+    VIEWS = {"steep": 60, "down": 100, "flat": 170, "level": 220, "own": None}
+    WALKING = 200                                   # the slope the game itself starts with, about
     VIEW = (0.6, VIEWS["down"])                     # zooming out, in seconds; then the slope
 
     def chosen_view(self):
@@ -1280,7 +1280,7 @@ class Traveler(fm.Macro):
 
     def tilt(self, up):
         """Look straight down (as far as the game goes), then this many mouse points up again: about
-        a quarter of a degree each. Moving the mouse with the right button held turns the camera."""
+        a third of a degree each (seen in the game: 100 looks 45 degrees down, 260 a little up). Moving the mouse with the right button held turns the camera."""
         if not self.gate():
             return
         x, y, w, h = self.win
