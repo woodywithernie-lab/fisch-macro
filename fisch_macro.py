@@ -905,6 +905,7 @@ class Notes(object):
         self.speed = speed or self.SPEED
         self.live, self.done = [], []               # [x, [(time, height), ...]] ; [x, when, on the bar, speed]
         self.reds, self.red = [], False
+        self.still = []                             # where something was seen that doesn't fall: letters, lights
 
     def fall(self, n):
         """Its own speed once it was seen long enough."""
@@ -927,8 +928,9 @@ class Notes(object):
         return n[1][-1][0] + n[1][-1][1] / v
 
     def look(self, t, seen, bar, red):
-        """Returns [(x, when it lands), ...], both the way the controller wants them."""
-        for x, up in sorted(seen, key=lambda q: q[1]):
+        """seen: None if this picture didn't show the notes. Returns [(x, when it lands), ...], both the
+        way the controller wants them."""
+        for x, up in sorted(seen or [], key=lambda q: q[1]):
             x = (x - self.left) / self.span
             for n in self.live:
                 lt, ly = n[1][-1]
@@ -944,7 +946,8 @@ class Notes(object):
         for n in self.live:
             lt, ly = n[1][-1]
             due, v = self.lands(n), self.fall(n)
-            if not v:                               # doesn't fall: something on the screen
+            if not v or (t - lt > 0.5 and not self.falls(n)):       # doesn't fall: something on the screen
+                self.still = (self.still + [n[0]])[-40:]
                 continue
             if t - lt > 0.5 and ly - v * (t - lt) > 0.15:       # gone long before it could land
                 continue
@@ -960,7 +963,8 @@ class Notes(object):
             keep.append(n)
         self.live = keep
         # Only what has been seen falling: letters and lights stay where they are.
-        return sorted(((n[0], self.lands(n)) for n in keep if self.falls(n)), key=lambda q: q[1])
+        return sorted(((n[0], self.lands(n)) for n in keep if self.falls(n)
+                       or (len(n[1]) == 1 and n[1][0][1] > 0.5 and not any(abs(q - n[0]) < 0.05 for q in self.still))), key=lambda q: q[1])
 
 
 def locate_reel(rgb, w, h, scale, bright=236):
@@ -1289,6 +1293,7 @@ class AdaptiveController(object):
         self.half = 0.1
         self.action = False
         self.speeds = None                # bar and fish now, for the recording only
+        self.track = None                 # (time, place, speed) at the last look, see update()
         self.turn = self.again = None     # when the plan wants the button the other way round, and back
 
     # what the rest of the program reports and remembers between reels
@@ -1508,7 +1513,9 @@ class AdaptiveController(object):
             if abs(x - self.first) < 0.012:
                 # Alternate, so that it doesn't shoot off to one side when it's let go.
                 self.hist = [(t, x, f)]
-                if abs(f - x) > 0.03:
+                if aims and abs(aims[0][0] - x) > 0.6 * self.half:
+                    self.action = aims[0][0] > x    # the first note is on its way: no time to lose
+                elif abs(f - x) > 0.03:
                     self.action = f > x
                 else:
                     self.action = not self.action
@@ -1545,6 +1552,15 @@ class AdaptiveController(object):
             push = 0.4 if self.push is None else self.push
             acc, dly = math.copysign(min(2.0, max(0.3, abs(push))), push), 0.08
         x0, v0 = self._state(self.hist[-6:], acc, dly) if self.moving else (x, 0.0)
+        if not (self.flips or self.gap):
+            if self.moving and self.track is not None and 0 < t - self.track[0] < 0.3:
+                # Bouncing off an end between two looks fools the fit above: it sees one smooth curve.
+                # So carry the last state on, bounce and all, and go by that if it lands where the bar is.
+                tx, tv = self._advance(self.track[1], self.track[2], self.track[0], t, acc, dly)
+                tv += 0.4 * (x - tx) / max(0.05, t - self.track[0])
+                if abs(x - tx) < 0.04 and abs(tv - v0) > 0.25:
+                    x0, v0 = x, tv
+            self.track = (t, x0, v0) if self.moving else None
         x0, v0 = self._advance(x0, v0, t, now + dly, acc, dly)
 
         # where is the fish heading?
@@ -1888,6 +1904,7 @@ class Macro(object):
         self.reeling, self.bar_known, self.ink_off = False, None, None      # see read_ink()
         self.tap_run = 0                            # see learn_taps()
         self.aria_fish = self.note_speed = None     # see read_aria()
+        self.aria_tall, self.aria_gap = 0.0, 0.0    # when it last took the tall picture, when the next is due
 
     # --- input
     def come_back(self):
@@ -2166,12 +2183,18 @@ class Macro(object):
             x, top, w, h = self.win
             left, right, y = x + 0.299 * w, x + 0.701 * w, top + 0.85 * h
         tw = right - left
-        tall = 1.2 if self.reeling else 0.13        # the notes only matter once it runs
+        # The tall picture with the notes takes twice as long, and they fall evenly: once one is known, every 0.18 s is enough.
+        notes = self.reeling and time.time() - self.aria_tall >= self.aria_gap
+        if notes:
+            self.aria_tall = time.time()
+        tall = 1.2 if notes else 0.13
         x0, y0 = left - 0.02 * tw, y - tall * tw
         shot, scale = self.scr.grab(x0, y0, 1.04 * tw, (tall + 0.09) * tw)
         self.strip = shot
         rd = aria_strip(shot.rgb, shot.size.width, shot.size.height, scale, round(x0),
                         (y - round(y0)) * scale, tw, self.aria_fish if self.reeling else None)
+        if not notes:
+            rd.notes = None
         if rd.fish is not None:
             self.aria_fish = rd.fish
         if not self.reeling and rd.bar is not None and rd.fish is not None and not self.geom:
@@ -2456,6 +2479,7 @@ class Macro(object):
                                    c["lookahead_seconds"], c["deadzone_px"])
             else:
                 aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else None
+                self.aria_gap = 0.18 if aims else 0.09
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time(), aims=aims)
             self.hold(want)
             if self.film:
