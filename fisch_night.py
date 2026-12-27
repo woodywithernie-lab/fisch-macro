@@ -279,6 +279,7 @@ class Night(ft.Traveler):
     last_chance = False                             # the second try: what is skipped now is not tried again
     warned = ()                                     # spots it has said are hard to get to
     lost_ways = 0                                   # trips in a row that didn't get to the deck
+    new_game = False                                # the game was just opened anew: that didn't help
     routes = {}                                     # (rod, quest) -> the saved spot you made for it
     routed = False                                  # at such a spot now
     stranded = False                                # and it couldn't get there
@@ -308,11 +309,12 @@ class Night(ft.Traveler):
         self.on_deck = ok
         if ok or self.interrupted():
             self.lost_ways = 0 if ok else self.lost_ways
+            self.new_game = self.new_game and not ok
             return ok
         self.lost_ways += 1
-        most = 1 if self.soft or self.spot else 2       # to_spot() has already tried more than once
-        note("   didn't get %s (%d of %d)" % ("to " + self.spot["name"] if self.spot else "from Merlin to the deck",
-                                              self.lost_ways, most))
+        most = 1 if self.soft or self.spot else 2       # they have already tried several times
+        note("   didn't get %s (%d of %d)%s" % ("to " + self.spot["name"] if self.spot else "from Merlin to the deck",
+                                                self.lost_ways, most, ": " + self.why if self.why else ""))
         if self.spot and self.lost_ways >= most:
             name, self.lost_ways = self.spot["name"], 0
             if self.routed:                         # that quest can't be done anywhere else
@@ -322,6 +324,10 @@ class Night(ft.Traveler):
             problem({"rod": "Route", "quest": name}, "couldn't get there, fished at the harbour instead")
             self.spot = None
             return self.home()
+        if self.lost_ways >= most and not self.new_game:
+            note("   opening the game anew, that puts it back at the start")
+            self.give_up(">> Rejoin needed.")
+            return False
         if self.lost_ways >= most:
             self.release_all()
             self.keys.stop.set()
@@ -1984,6 +1990,7 @@ def main(argv):
                 n.give_up(">> Rejoin needed.")
             return
         note("   back in the game")
+        n.new_game = True
     if not fm.standard_window() or not n.refresh_window():
         print("Error: no Roblox window of the right size")
         return

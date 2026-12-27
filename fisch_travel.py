@@ -38,6 +38,7 @@ SWIM_BELOW = 126                           # height of the sea, roughly
 RAILING = (-913.5, -1100.5)                # where it stands to fish
 HOME_FACING = 168                          # looks over the railing at the water
 HOME_TRAIL = [(-955, -1040), (-938, -1078), (-918, -1117)]     # Merlin -> harbour deck (seen)
+FOOT = (-936, -1080)                       # the foot of the deck: only from here it can jump up (seen)
 BUFFS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "buffs.json")
 BUFF_HOURS = fm.BUFF_HOURS                  # when to buy again; they last 8 hours
 TOP_UP_HOURS = 1.0                          # at Merlin anyway: fill up whatever is older than this
@@ -296,6 +297,15 @@ def route(start, goal, bumps):
         out.append((lo[0] + cells[j][0] * STEP, lo[1] + cells[j][1] * STEP))
         i = j
     return out[:-1] + [tuple(goal)]
+
+
+def around(start, goal):
+    """Corner points to another side of the place the boat is right in front of: a quarter of the
+    way around it. Always the same way around, so that the next try is a new side again."""
+    far = max(330.0, min(460.0, math.hypot(start[0] - goal[0], start[1] - goal[1]) + 70))
+    at = math.atan2(start[1] - goal[1], start[0] - goal[0])
+    return [(goal[0] + far * math.cos(at + a), goal[1] + far * math.sin(at + a))
+            for a in (0.0, math.pi / 6, math.pi / 3, math.pi / 2)] + [tuple(goal)]
 
 
 def time_left(text):
@@ -680,11 +690,15 @@ class Traveler(fm.Macro):
     dots_at = None                                  # where in the picture
     heights = (110, 235)                            # readings outside these heights are misread
     sea = SWIM_BELOW                                # below this it is swimming
+    far, far_at = None, 0.0
+    dots_missed = 0                                 # looks in a row in which the dots couldn't be read
     slip = None                                     # the point where the last recorded walk went wrong
+    why = ""                                        # why the last trip failed, in plain words
     def __init__(self, cfg):
         fm.Macro.__init__(self, cfg)
         self.down = set()
         self.far = None                             # a far-off GPS reading, waiting to be confirmed
+        self.far_at = 0.0                           # and when it was seen
         self.slots = {}                             # hotbar slot -> item last seen there
         self.known_slots = {}
         self.unreadable = set()                     # items in the hotbar whose names can't be read
@@ -1029,6 +1043,29 @@ class Traveler(fm.Macro):
                 return False
         return False
 
+    def turn_to(self, way):
+        """face(), checked: True only if it really looks that way, more or less. Never take a step
+        without it: next to the water, one step the wrong way is a swim."""
+        if self.face(way):
+            return True
+        have = None if self.interrupted() else self.heading()
+        return have is not None and abs(turn_error(way, have)) < 20
+
+    def lost_direction(self, turned, way):
+        """Counts the tries in a row that didn't turn it the right way. After four, `why` says so."""
+        if turned:
+            self.askew = 0
+            return False
+        self.askew += 1
+        if self.askew < 4:
+            time.sleep(0.4)
+            return False
+        self.why = "it couldn't turn the right way"
+        print("   couldn't turn to %d degrees (looking %s), not walking on" % (way, self.heading()), flush=True)
+        self.askew = 0
+        return True
+    askew = 0
+
     def free_keys(self):
         """The keys do nothing: Roblox's UI navigation is on and moves its highlight instead.
         Opening and closing the game's menu ends that. False if it was interrupted."""
@@ -1047,20 +1084,27 @@ class Traveler(fm.Macro):
         agree, or what fits all looks best. `box` is (x from, x to, z from, z to), where it can be
         at all; anything else is misread."""
         pos = self.dots_gps(last, low, high, box)
-        if pos or self.dots_ok:                     # what it can't read, the text reader can't either
+        if pos:
+            self.dots_missed = 0
             return pos
+        self.dots_missed += 1
+        if self.dots_ok and self.dots_missed % 4:   # mostly the text reader can't read it then either
+            return None
         texts, sure = [], []
         if last and not box:
             box = (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
         for area, zoom in GPS_SOFT:
             texts.append(" ".join(t for t, _, _ in self.read(area, zoom)))
             pos = parse_gps(texts[-1])
-            if pos and (not box or (box[0] <= pos[0] <= box[1] and box[2] <= pos[2] <= box[3])):
+            if pos and low <= pos[1] <= high and (
+                    not box or (box[0] <= pos[0] <= box[1] and box[2] <= pos[2] <= box[3])):
                 for other in sure:
                     if math.hypot(pos[0] - other[0], pos[2] - other[2]) < 3:
                         return pos
                 sure.append(pos)
         self.unread = " // ".join(texts)
+        if self.dots_ok:                            # a guess is worse than another look at the dots
+            return None
         return best_position(texts, last, box, low, high) if last else None
 
     def dots_gps(self, last, low, high, box=None):
@@ -1081,9 +1125,24 @@ class Traveler(fm.Macro):
             return None
         if last and not box:
             box = (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
-        inside = not box or (box[0] <= pos[0] <= box[1] and box[2] <= pos[2] <= box[3])
+        def fits_in(p):
+            return not box or (box[0] <= p[0] <= box[1] and box[2] <= p[2] <= box[3])
+        if last and not fits_in(pos):               # a minus is only a faint dash: -937 can look like 937
+            west, north = -abs(pos[0]), -abs(pos[2])
+            other = next((p for p in ((west, pos[1], pos[2]), (pos[0], pos[1], north), (west, pos[1], north))
+                          if fits_in(p)), None)
+            if other:
+                pos = other
+        inside = fits_in(pos)
         if not (inside and last) and (fits < 0.8 or lead < 0.03):
             return None                             # somewhere unexpected: only if it's very clear
+        if last and not inside:                     # and only if two looks in a row say so
+            was, self.far = self.far if time.time() - self.far_at < 5 else None, pos
+            self.far_at = time.time()
+            if not was or math.hypot(pos[0] - was[0], pos[2] - was[2]) > 45:
+                return None
+        else:
+            self.far = None
         if fits > 0.8 and not self.dots_ok:
             print("   reading the GPS dot by dot", flush=True)
         self.dots_ok, self.dots_at = self.dots_ok or fits > 0.8, at
@@ -1123,16 +1182,18 @@ class Traveler(fm.Macro):
         """Walk, jump and swim along [(x, z), ...] by GPS. Returns the positions it passed;
         self.walked says whether it got to the last point. `start`: where it stands now, if known.
         `dry`: the way is on land only, so stop when it swims for a few steps."""
-        swims = 0
+        self.askew = 0
         trail, self.walked, last, blind, stuck, side = [], False, start, 0, 0, "a"
         if not self.gps() and not self.take("gps"):
+            self.why = "it couldn't take the GPS out"
             return trail
         end = time.time() + limit * (1.5 if self.soft else 1)     # reading takes longer on an older Mac
         way, took = 0, 0.0                          # the last stretch it walked
         for n, (tx, tz) in enumerate(points):
-            final = n == len(points) - 1
+            final, swims = n == len(points) - 1, 0
             while True:
                 if self.interrupted() == "stop" or time.time() > end:
+                    self.why = "something was in the way" if stuck else "the walk took too long"
                     return trail
                 if self.soft and start and not trail:
                     pos = start                     # just teleported: no need to read it
@@ -1144,6 +1205,7 @@ class Traveler(fm.Macro):
                     blind += 1                      # look elsewhere, but never walk without it
                     if blind > (24 if self.soft else 12):
                         print("   can't read the GPS: %s" % self.unread[:200], flush=True)
+                        self.why = "the GPS couldn't be read"
                         return trail
                     if last is None or last[1] < self.sea + 3:
                         self.press("space", 0.4)    # up for air, in case it is in the water
@@ -1162,11 +1224,17 @@ class Traveler(fm.Macro):
                 if dist < ((8 if self.blurry else near) if final else 14):
                     break
                 swims = swims + 1 if pos[1] < self.sea else 0
-                if dry and swims >= 6:              # it can't climb out next to the deck
+                if dry and swims >= (6 if final else 12):              # it can't climb out next to the deck
                     print("   fell into the water, going back", flush=True)
+                    self.why = "it fell into the water"
                     return trail
-                way = bearing(tx - pos[0], tz - pos[2])
-                self.face(way)
+                way, took = bearing(tx - pos[0], tz - pos[2]), 0.0
+                turned = self.turn_to(way)
+                if self.lost_direction(turned, way):
+                    return trail
+                if not turned:
+                    stuck = 0                       # it stands still on purpose
+                    continue
                 if pos[1] < self.sea:               # swim up first, or it dives under the deck
                     self.press("space", 1.0)
                 if stuck >= 2:                      # around it, left and right in turn
@@ -1225,7 +1293,7 @@ class Traveler(fm.Macro):
         low, high = min(p[1] for p in pts) - 40, max(p[1] for p in pts) + 40
         end = time.time() + (60 + trail_length(trail) / 8.0 + 4 * n) * (1.6 if self.soft else 1)
         i, last, way, took = 1 if n > 1 else 0, None, 0, 0.0
-        blind = stuck = off = back = 0
+        blind = stuck = off = back = self.askew = 0
         side, self.slip, fresh = "a", 0, True
         coming = False                              # on its way to the recorded way, not yet along it
         while self.interrupted() != "stop" and time.time() < end:
@@ -1235,6 +1303,7 @@ class Traveler(fm.Macro):
                 blind += 1
                 if blind > (24 if self.soft else 12):
                     print("   can't read the GPS: %s" % self.unread[:200], flush=True)
+                    self.why = "the GPS couldn't be read"
                     return False
                 if not any(self.rod_held(k) for k in self.slots) and blind % 4 == 3:
                     self.take("gps")
@@ -1269,6 +1338,8 @@ class Traveler(fm.Macro):
                 print("   off the recorded way at point %d (%s)" % (i, "fell" if fell else "%d studs aside" % aside), flush=True)
                 wet = pos[1] < self.sea < min(here[1], to[1])       # there is no way up from the water
                 if wet or not reach or back > 4:
+                    self.why = ("it fell into the water" if wet else "it missed a jump or fell off the way" if fell
+                                else "it got off the recorded way")
                     return False
                 i, stuck, coming = min(reach, key=lambda k: math.dist(pts[k], pos[:3])), 0, True
                 here, to = pos[:3], pts[i]
@@ -1278,9 +1349,15 @@ class Traveler(fm.Macro):
             if stuck >= 9:
                 self.slip = max(0, i - 1)
                 print("   can't get past point %d" % i, flush=True)
+                self.why = "something was in the way"
                 return False
             way = bearing(to[0] - pos[0], to[2] - pos[2])
-            self.face(way)
+            turned = self.turn_to(way)
+            if self.lost_direction(turned, way):
+                return False
+            if not turned:
+                took = 0.0
+                continue
             leap = i - 1 in jumps and not coming and self.at_point(pos, here, 7)
             jump = leap or stuck or (to[1] - pos[1] > 2.5 and dist < 14)
             if stuck >= 3:                          # around it, left and right in turn
@@ -1290,6 +1367,7 @@ class Traveler(fm.Macro):
             took = max(0.06, min(0.9, min(dist, 20) / 28.0 if leap else dist / 38.0))
             self.together(("w", "space") if jump else ("w",), took)
             time.sleep(0.6 if jump else 0.3)        # land first
+        self.why = "the walk took too long"
         return False
 
     @staticmethod
@@ -1424,11 +1502,11 @@ class Traveler(fm.Macro):
         cast lands on the planks; walking on without the GPS can end in the sea.
         self.astray says whether the GPS clearly showed another place (not just unreadable)."""
         good, here, self.here = False, self.here, None
-        self.astray = False
+        self.astray, self.askew = False, 0
         if self.hold_slot("gps") or self.take("gps"):
             last, unread, far = (here if self.soft and here else (x, y, z)), 0, 0
             way, took, was, still = 0, 0.0, None, 0
-            for _ in range(24 if self.dots_ok else 16):
+            for _ in range(44 if self.dots_ok else 16):
                 if self.interrupted() == "stop":
                     return False
                 time.sleep(0.25)
@@ -1436,7 +1514,7 @@ class Traveler(fm.Macro):
                 pos = self.near_gps(last, low, high, box)
                 if pos is None:
                     unread += 1
-                    if unread > (8 if self.soft else 4):
+                    if unread > (20 if self.dots_ok else 8 if self.soft else 4):
                         break
                     self.press("right", 0.12)
                     continue
@@ -1459,10 +1537,18 @@ class Traveler(fm.Macro):
                 if still >= 2:                      # a crate or a chair in the way: around it, no jumping
                     self.press("a" if still % 2 else "d", 0.25)
                 way, took = bearing(dx, dz), max(0.04, min(0.4, (dist - 0.5) / 27.0))
-                self.face(way)
-                self.press("w", took)
-        self.face(facing)
-        self.press("w", 0.05)                       # the character only turns when it steps
+                turned = self.turn_to(way)
+                if self.lost_direction(turned, way):
+                    self.astray = True              # not to be taken for "nearly there"
+                    break
+                if turned:
+                    self.press("w", took)
+                else:
+                    took, was = 0.0, None
+        if self.turn_to(facing) or self.turn_to(facing):
+            self.press("w", 0.05)                   # the character only turns when it steps
+        elif self.interrupted() != "stop":
+            good, self.astray, self.why = False, True, "it couldn't turn the right way"
         self.hold_rod()
         return good
 
@@ -1540,24 +1626,35 @@ class Traveler(fm.Macro):
     def home(self):
         """To Merlin with the Mystic Mirror (refilling the boosts when due), then down to the
         harbour deck, facing the water, rod in hand."""
-        for again in range(3):
+        tries, self.why = 6, ""
+        for again in range(tries):
             if again:
                 self.press("space", 1.5)            # the mirror doesn't work under water
+            if again == 3 and not self.free_keys():     # something is odd: start clean
+                break
             if not self.mystic():
+                self.why = "the Mystic Mirror didn't work"
                 continue
             if self.buffs_due():
                 self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due():
                 print("   boosts bought: %s" % (", ".join(self.merlin()) or "none"), flush=True)
             self.set_zoom()
-            trail = self.walk(HOME_TRAIL, start=MERLIN, dry=True)
+            # After a fall it looks where it really stands instead of taking it for granted.
+            trail = self.walk(HOME_TRAIL, start=None if again and self.dots_ok else MERLIN, dry=True)
+            if not self.walked and trail and self.dots_ok and trail[-1][1] < SWIM_BELOW \
+                    and math.hypot(trail[-1][0] - FOOT[0], trail[-1][2] - FOOT[1]) < 90 and self.interrupted() != "stop":
+                print("   next to the deck, going back to where it can climb up", flush=True)
+                trail = self.walk([FOOT, HOME_TRAIL[-1]], near=6, limit=60, dry=True)
             if self.walked:
-                if trail and trail[-1][1] < SWIM_BELOW - (4 if self.soft else 0) and again < 2 and self.interrupted() != "stop":
+                if trail and trail[-1][1] < SWIM_BELOW - (4 if self.soft else 0) and again < tries - 1 and self.interrupted() != "stop":
                     print("   landed in the water next to the deck, going again", flush=True)
+                    self.why = "it fell into the water"
                     continue
                 ok = self.to_railing()
                 if not ok and self.astray and self.interrupted() != "stop":
-                    if again < 2:
+                    self.why = self.why or "it ended up somewhere else than the deck"
+                    if again < tries - 1:
                         print("   not on the deck, going again", flush=True)
                         continue
                 elif not ok and self.soft:          # the last steps can't be measured there, but
@@ -1667,6 +1764,16 @@ class Traveler(fm.Macro):
             with open(BUMPS_PATH, "w") as f:
                 json.dump(bumps + [(round(x), round(z))], f)
 
+    def forget_bump(self, bumps, a, b):
+        """The boat just went from a to b: whatever it bumped into there before isn't there any more."""
+        gone = [p for p in bumps if off_line(p[:2], (a[0], a[2]), (b[0], b[2]))[0] < 18]
+        if gone:
+            bumps[:] = [p for p in bumps if p not in gone]
+            left = [p for p in load_bumps() if all(math.hypot(p[0] - g[0], p[1] - g[1]) > 2 for g in gone)]
+            with open(BUMPS_PATH, "w") as f:
+                json.dump(left, f)
+            print("   the way is free again at %s" % ", ".join("%d, %d" % g[:2] for g in gone), flush=True)
+
     def signs(self):
         """[(place, x, metres or None)]: the island names the game shows out at sea. They stand in
         the direction of the island; the one ahead also says how far it is."""
@@ -1737,6 +1844,7 @@ class Traveler(fm.Macro):
         pos = next((p for p in (self.gps() for _ in range(6)) if p), None)
         if not pos:
             print("   I can't read the GPS.", flush=True)
+            self.why = "the GPS couldn't be read"
             return None
         bumps = load_bumps()
 
@@ -1749,6 +1857,8 @@ class Traveler(fm.Macro):
         way = plan(pos)
         speed = 0.0
         rate, misses, stuck, slow = 84.0, 0, 0, False     # rate: degrees per second of A or D
+        cut = 200                                   # this close to a corner it heads for the next one
+        shores = 0                                  # how often the shore of the place itself stopped it
         self.point(way[0], pos, rate)
         pos_t = ref_t = time.time()
         ref = pos
@@ -1757,7 +1867,7 @@ class Traveler(fm.Macro):
                 if math.hypot(tx - pos[0], tz - pos[2]) < near:
                     self.arrived = True
                     break
-                while len(way) > 1 and math.hypot(way[0][0] - pos[0], way[0][1] - pos[2]) < 200:
+                while len(way) > 1 and math.hypot(way[0][0] - pos[0], way[0][1] - pos[2]) < cut:
                     way.pop(0)
                 gx, gz = way[0]
                 self.key("w", not slow)
@@ -1773,8 +1883,11 @@ class Traveler(fm.Macro):
                               % (pos[0], pos[2], self.gps(), getattr(self, "unread", "")), flush=True)
                     if misses > 25:
                         print("   I lost the GPS.", flush=True)
+                        self.why = "the GPS couldn't be read"
                         break
                     continue
+                if 4 < math.hypot(new[0] - pos[0], new[2] - pos[2]) < 260 and bumps:
+                    self.forget_bump(bumps, pos, new)
                 misses, pos, pos_t = 0, new, now
                 dx, dz = pos[0] - ref[0], pos[2] - ref[2]
                 moved, dt = math.hypot(dx, dz), now - ref_t
@@ -1794,13 +1907,27 @@ class Traveler(fm.Macro):
                             pos, pos_t = new, time.time()
                     ref, ref_t = pos, pos_t
                 elif dt > 3 and not slow:
-                    if dist < 400:                  # shore or rocks right by the place: close enough
-                        self.arrived = True
-                        break
+                    if dist < 400:                  # shore or rocks right by the place
+                        shores += 1
+                        if dist < 170 or shores > 3:        # close enough, or as close as it gets
+                            self.arrived = True
+                            break
+                        print("   the shore stops the boat %d studs away, trying another side" % dist, flush=True)
+                        self.key("w", False)
+                        self.press("s", 2.5)
+                        time.sleep(0.5)
+                        pos = self.gps() or pos
+                        way, cut = around((pos[0], pos[2]), (tx, tz)), 70
+                        self.point(way[0], pos, rate)
+                        pos = self.gps() or pos
+                        ref, pos_t = pos, time.time()
+                        ref_t = pos_t
+                        continue
                     # Something is in the way: remember it, back out and plan around it.
                     stuck += 1
                     if stuck > 15:
                         print("   I can't get past this.", flush=True)
+                        self.why = "the boat couldn't get past something"
                         break
                     self.key("w", False)
                     look = self.heading()
@@ -1814,7 +1941,7 @@ class Traveler(fm.Macro):
                     self.press("s", 2.0 + 0.5 * (stuck % 3))
                     time.sleep(0.5)
                     pos = self.gps() or pos
-                    way = plan(pos)
+                    way, cut = plan(pos), 200
                     self.point(way[0], pos, rate)
                     pos = self.gps() or pos
                     ref, pos_t = pos, time.time()
