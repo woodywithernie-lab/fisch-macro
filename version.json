@@ -1,5 +1,5 @@
 {
- "version": 50,
+ "version": 51,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Learns the push of the bar by the clock; rod tests write down how fast they look"
+ "notes": "Sees the reel through a live picture instead of single screenshots: about three times as many looks"
 }

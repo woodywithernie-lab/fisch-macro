@@ -26,7 +26,9 @@ On a MacBook the F-keys need the fn key held, unless you turn on
 System Settings > Keyboard > "Use F1, F2, etc. keys as standard function keys".
 """
 
+import collections
 import csv
+import ctypes
 import faulthandler
 import json
 import math
@@ -41,6 +43,7 @@ import time
 try:
     import mss
     import mss.tools
+    import objc
     import Quartz  # comes with pynput
     from pynput import keyboard, mouse
     _IMPORT_ERROR = None
@@ -1270,7 +1273,7 @@ class AdaptiveController(object):
     and DELAYS, so rods that behave differently need no tuning.
     """
     ACCELS = (0.8, 1.0, 1.25, 1.6, 2.0, 2.5, 3.2, 4.0)
-    DELAYS = (0.05, 0.085, 0.12)
+    DELAYS = (0.05, 0.085, 0.12, 0.16, 0.2, 0.25)
     BOUNCE = 0.6
     DT = 0.02
 
@@ -1305,8 +1308,10 @@ class AdaptiveController(object):
     def a_rel(self):
         return -self.accel * self.span
 
-    def remember(self, accel):
+    def remember(self, accel, delay=None):
         self.accel = min(self.ACCELS, key=lambda a: abs(a - accel))
+        if delay is not None:
+            self.delay = delay
         for key in self.errs:
             self.errs[key] = 0.0 if key == (self.accel, self.delay) else 2e-5
 
@@ -1327,10 +1332,11 @@ class AdaptiveController(object):
             return
         self.stuck = None
         use = []
-        for p in reversed(self.hist[-9:]):
-            if not lo < p[1] < hi or t - p[0] > 1.4:
+        for p in reversed(self.hist):
+            if not lo < p[1] < hi or t - p[0] > 1.4 or len(use) == 9:
                 break
-            use.insert(0, p)
+            if not use or use[0][0] - p[0] > 0.05:      # the live view brings more looks: spread them out
+                use.insert(0, p)
         if len(use) < 6:
             return
         # x = x0 + v t + push * s(t), where s is the path of a unit push under the given commands
@@ -1532,16 +1538,18 @@ class AdaptiveController(object):
         if self.hist and t - self.hist[-1][0] > 0.25:
             self.hist, self.v_start = [], 0.0
         self.hist.append((t, x, f))
-        del self.hist[:-16]
+        del self.hist[:-40]
 
         # which acceleration and delay explain the last few frames best?
         past = [p for p in self.hist if p[0] <= t - 0.35]        # by the clock: at few looks a second, six looks
         if self.moving and len(past) >= 4:                       # ahead was most of a second, with a bounce or two
-            for (a, d), old in self.errs.items():
+            self.samples += 1
+            for i, ((a, d), old) in enumerate(self.errs.items()):
+                if (i + self.samples) % 3:          # a third of them each time: there are 48, and the Air is slow
+                    continue
                 px, pv = self._state(past[-5:], a, d)
                 px, _ = self._advance(px, pv, past[-1][0], t, a, d)
-                self.errs[(a, d)] = 0.97 * old + min(0.01, (px - x) ** 2)
-            self.samples += 1
+                self.errs[(a, d)] = 0.93 * old + min(0.01, (px - x) ** 2)
             best = min(self.errs, key=self.errs.get)
             if self.errs[best] < 0.85 * self.errs[(self.accel, self.delay)]:
                 self.accel, self.delay = best
@@ -1709,16 +1717,157 @@ class Hotkeys(object):
         self.paused = False
 
 
+class Picture(object):
+    """A piece of a streamed picture, with the parts of an mss screenshot that are used here."""
+    Size = collections.namedtuple("Size", "width height")
+
+    def __init__(self, bgra, width, height):
+        self.bgra, self.size, self._rgb = bgra, Picture.Size(width, height), None
+
+    @property
+    def rgb(self):
+        if self._rgb is None:
+            rgb = bytearray(3 * self.size.width * self.size.height)
+            rgb[0::3], rgb[1::3], rgb[2::3] = self.bgra[2::4], self.bgra[1::4], self.bgra[0::4]
+            self._rgb = bytes(rgb)
+        return self._rgb
+
+
+class Stream(object):
+    """
+    A live view of one part of the screen, for the reel. A single screenshot takes 0.05 to 0.1 seconds,
+    this brings 30 pictures a second, each with the time it was shown.
+    """
+    lib = clock = None
+
+    def __init__(self, left, top, width, height, scale):
+        self.box = (left, top, width, height)
+        self.scale = scale
+        self.size = (int(round(width * scale)), int(round(height * scale)))
+        self.last = None                            # (number, bytes, bytes in a row, when it was shown)
+        self.fresh = threading.Event()
+        self.over = False
+        self.thread = threading.Thread(target=self._run)
+        self.thread.daemon = True
+        self.thread.start()
+
+    @classmethod
+    def load(cls):
+        lib = ctypes.CDLL("/System/Library/Frameworks/IOSurface.framework/IOSurface")
+        for name, back in (("IOSurfaceLock", ctypes.c_int), ("IOSurfaceUnlock", ctypes.c_int),
+                           ("IOSurfaceGetBaseAddress", ctypes.c_void_p), ("IOSurfaceGetBytesPerRow", ctypes.c_size_t),
+                           ("IOSurfaceGetHeight", ctypes.c_size_t)):
+            f = getattr(lib, name)
+            f.restype = back
+            f.argtypes = [ctypes.c_void_p] + ([ctypes.c_uint32, ctypes.c_void_p] if "ock" in name else [])
+        c = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        c.mach_absolute_time.restype = ctypes.c_uint64
+        base = (ctypes.c_uint32 * 2)()
+        c.mach_timebase_info(ctypes.byref(base))
+        cls.clock = staticmethod(lambda when: (c.mach_absolute_time() - when) * base[0] / base[1] / 1e9)
+        cls.lib = lib
+
+    def _frame(self, status, when, surface, update):
+        if surface is None or self.over:
+            return
+        try:
+            shown = time.time() - max(0.0, self.clock(when))
+            p = objc.pyobjc_id(surface)
+            self.lib.IOSurfaceLock(p, 1, None)
+            try:
+                row = self.lib.IOSurfaceGetBytesPerRow(p)
+                data = ctypes.string_at(self.lib.IOSurfaceGetBaseAddress(p), row * self.size[1])
+            finally:
+                self.lib.IOSurfaceUnlock(p, 1, None)
+            self.last = ((self.last[0] if self.last else 0) + 1, data, row, shown)
+            self.fresh.set()
+        except Exception:
+            self.over = True
+
+    def _run(self):
+        try:
+            if Stream.lib is None:
+                Stream.load()
+            q, (x, y, w, h) = Quartz, self.box
+            hit = q.CGGetDisplaysWithPoint(q.CGPointMake(x + w / 2.0, y + h / 2.0), 1, None, None)[1]
+            screen = hit[0] if hit else q.CGMainDisplayID()
+            at = q.CGDisplayBounds(screen).origin
+            with objc.autorelease_pool():
+                view = q.CGDisplayStreamCreate(screen, self.size[0], self.size[1], 0x42475241, {
+                    q.kCGDisplayStreamSourceRect:
+                        q.CGRectCreateDictionaryRepresentation(q.CGRectMake(x - at.x, y - at.y, w, h)),
+                    q.kCGDisplayStreamMinimumFrameTime: 1.0 / 40, q.kCGDisplayStreamShowCursor: False}, self._frame)
+                q.CFRunLoopAddSource(q.CFRunLoopGetCurrent(), q.CGDisplayStreamGetRunLoopSource(view),
+                                     q.kCFRunLoopDefaultMode)
+                if q.CGDisplayStreamStart(view):
+                    self.over = True
+            until = time.time() + 300               # no reel takes that long
+            while not self.over and time.time() < until:
+                with objc.autorelease_pool():
+                    q.CFRunLoopRunInMode(q.kCFRunLoopDefaultMode, 0.1, False)
+            self.over = True
+            with objc.autorelease_pool():
+                q.CGDisplayStreamStop(view)
+                q.CFRunLoopRunInMode(q.kCFRunLoopDefaultMode, 0.05, False)
+        except Exception:
+            self.over = True
+
+    def cut(self, r, after):
+        """This region of a picture newer than number `after`, or None: (number, Picture, when shown)."""
+        x, y, w, h = self.box
+        if r["left"] < x or r["top"] < y or r["left"] + r["width"] > x + w or r["top"] + r["height"] > y + h:
+            return None
+        end = time.time() + 0.07
+        while self.last is None or self.last[0] <= after:
+            self.fresh.clear()
+            if self.over or (self.last is not None and self.last[0] > after):
+                break
+            if time.time() >= end or (self.last is None):
+                return None                         # not running yet, or nothing moves
+            self.fresh.wait(0.02)
+        if self.over or self.last is None or self.last[0] <= after:
+            return None
+        n, data, row, shown = self.last
+        k = self.scale
+        a, b, cols, rows = [int(round(v * k)) for v in (r["left"] - x, r["top"] - y, r["width"], r["height"])]
+        cols, rows = min(cols, self.size[0] - a), min(rows, self.size[1] - b)
+        return n, Picture(b"".join([data[row * (b + j) + 4 * a:row * (b + j) + 4 * (a + cols)] for j in range(rows)]),
+                          cols, rows), shown
+
+
 class Screen(object):
+    stream, used, streamed = None, 0, False
+
     def __init__(self):
         # mss >= 10 renamed the class; older versions (Python 3.8) only have mss.mss
         self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+        self.scale = 1.0
+
+    def follow(self, left, top, width, height):
+        """From now on take this part of the screen from a live stream, until unfollow()."""
+        self.unfollow()
+        if objc is None or not hasattr(Quartz, "CGDisplayStreamCreate"):
+            return
+        x, y = int(math.floor(left)), int(math.floor(top))
+        self.used = 0
+        self.stream = Stream(x, y, int(math.ceil(left + width)) - x, int(math.ceil(top + height)) - y, self.scale)
+
+    def unfollow(self):
+        if self.stream is not None:
+            self.stream.over = True
+            self.stream = None
 
     def grab(self, left, top, width, height):
         region = {"left": int(round(left)), "top": int(round(top)),
                   "width": max(1, int(round(width))), "height": max(1, int(round(height)))}
+        got = self.stream.cut(region, self.used) if self.stream is not None else None
+        self.streamed = got is not None
+        if got:
+            self.used, shot, self.shot_at = got
+            return shot, self.scale
         shot = self.sct.grab(region)
         self.shot_at = time.time()                  # the picture is from just before this
+        self.scale = shot.size.width / float(region["width"])
         return shot, shot.size.width / float(region["width"])  # scale > 1 on Retina
 
 
@@ -2359,7 +2508,10 @@ class Macro(object):
         looks = [] if self.went is not None or notes else None       # a rod test, or notes: how fast it looks
         edges, was_held = [], self.holding          # Requiem: [time, on the fish, progress it gave]
         if self.learned:                  # same rod as last reel: start from what we learned
-            ctl.remember(self.learned)
+            ctl.remember(self.learned, self.learned_delay)
+        y, tw = self.geom[2], right - left
+        up = 1.24 if notes else 0.2                 # the notes fall from high above
+        self.scr.follow(left - 0.05 * tw, y - up * tw, 1.1 * tw, (up + 0.17) * tw)
         start = last_seen = time.time()
         self.trace = [] if c.get("_trace") else None
         self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") or c.get("_film") else (None, None)
@@ -2390,11 +2542,12 @@ class Macro(object):
                     was_held = self.holding
             now = time.time()
             frames += 1
+            begun = t0
+            if self.scr.streamed:
+                t0 = min(now, self.scr.shot_at)     # when the picture was really shown
             if looks is not None:
-                if looks and len(looks[-1]) == 4:
-                    looks[-1] += (t0,)
-                looks.append((t0, getattr(self.scr, "shot_at", now), now, None if rd.bar is None else
-                              ((rd.bar[0] + rd.bar[1]) / 2.0 - left) / (right - left)))
+                looks.append((t0, self.scr.streamed, now, None if rd.bar is None else
+                              ((rd.bar[0] + rd.bar[1]) / 2.0 - left) / (right - left), begun))
             if self.film is not None:               # what it saw, before anything is guessed
                 self.film.append([t0, getattr(self.scr, "shot_at", now), now, rd.fish, rd.bar, rd.dim, rd.progress,
                                   int(self.holding), None, None, rd.raw, None])
@@ -2421,7 +2574,7 @@ class Macro(object):
                     if unsure and gone <= c["reel_unsure_seconds"]:
                         continue
                     if ctl.samples >= 20:
-                        self.learned = ctl.accel
+                        self.learned, self.learned_delay = ctl.accel, ctl.delay
                     if notes:
                         self.tell_notes(notes, start)
                     if looks:
@@ -2502,24 +2655,23 @@ class Macro(object):
     def tell_looks(self, looks, ctl):
         """For the rod test: how long a look takes, and which push and delay explain the bar best."""
         mid = lambda v: sorted(v)[len(v) // 2] * 1000 if v else 0
-        full = [q for q in looks if len(q) == 5]
-        fits = []
-        for base in (0, 1):                         # the picture is from before or after the capture
-            pts = [(q[base], q[3], 0) for q in full if q[3] is not None]
-            for a in ctl.ACCELS:
-                for d in (0.05, 0.085, 0.12, 0.16):
-                    miss = []
-                    for i in range(6, len(pts), 2):
-                        past = [p for p in pts[i - 6:i] if p[0] <= pts[i][0] - 0.2]
-                        if len(past) >= 3 and pts[i][0] - past[0][0] < 1.2:
-                            x, v = ctl._state(past, a, d)
-                            miss.append(abs(ctl._advance(x, v, past[-1][0], pts[i][0], a, d)[0] - pts[i][1]))
-                    if len(miss) > 5:
-                        fits.append((mid(miss), a, d, "after" if base else "before"))
+        fits, pts = [], [(q[0], q[3], 0) for q in looks if q[3] is not None]
+        for a in ctl.ACCELS:
+            for d in ctl.DELAYS:
+                miss = []
+                for i in range(12, len(pts), max(1, len(pts) // 40)):
+                    past = [p for p in pts[max(0, i - 24):i] if p[0] <= pts[i][0] - 0.2][-6:]
+                    if len(past) >= 3 and pts[i][0] - past[0][0] < 1.2:
+                        x, v = ctl._state(past, a, d)
+                        miss.append(abs(ctl._advance(x, v, past[-1][0], pts[i][0], a, d)[0] - pts[i][1]))
+                if len(miss) > 5:
+                    fits.append((mid(miss), a, d))
         fits.sort()
-        print("   looks: picture %.0f ms, reading %.0f ms, rest %.0f ms; best fit %s"
-              % (mid([q[1] - q[0] for q in full]), mid([q[2] - q[1] for q in full]), mid([q[4] - q[2] for q in full]),
-                 ", ".join("%.1f/%.2f %s: %.0f" % (f[1], f[2], f[3], f[0]) for f in fits[:4])), flush=True)
+        print("   looks: %.0f a second, %d%% live; a look takes %.0f ms, the picture is %.0f ms old then, thinking %.0f ms; best fit %s"
+              % (len(looks) / max(0.1, looks[-1][2] - looks[0][2]), 100 * sum(1 for q in looks if q[1]) / len(looks),
+                 mid([q[2] - q[4] for q in looks]), mid([q[2] - q[0] for q in looks]),
+                 mid([b[4] - a[2] for a, b in zip(looks, looks[1:])]),
+                 ", ".join("%.1f/%.2f: %.0f" % (f[1], f[2], f[0]) for f in fits[:4])), flush=True)
 
     def tell_notes(self, notes, start):
         """Pinion's Aria: one line about the notes of this reel."""
@@ -2547,6 +2699,7 @@ class Macro(object):
             pass
 
     # --- menu actions
+    learned_delay = None                            # how long the game takes to react to the button, from the last reel
     went = None                                     # the rod test: [(result, seconds, share inside), ...]
 
     def run(self, countdown=5):
@@ -2666,7 +2819,10 @@ class Macro(object):
             self.bites.append(time.time() - self.cast_time)
             print("   bite after %.1fs (shook %d times)" % (time.time() - self.cast_time, self.shakes),
                   flush=True)
-            r, stats = self.reel()
+            try:
+                r, stats = self.reel()
+            finally:
+                self.scr.unfollow()
             if r == "caught" and self.geom:
                 x, y, w, h = self.win
                 spot = [self.geom[0] - x, self.geom[1] - x, self.geom[2] - y, w, h]
