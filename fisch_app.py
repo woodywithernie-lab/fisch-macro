@@ -233,6 +233,8 @@ class Status(object):
             self.tally = s[7:]
         elif s.startswith(("sold: ", "not sold: ")):
             self.doing = s[:1].upper() + s[1:90]
+        elif s.startswith("rod test: "):
+            self.doing = s[10:]
         elif s.startswith("test trip: "):
             self.doing = "Test trip" + s[9:]
         elif s.startswith("going to "):
@@ -1442,13 +1444,15 @@ class App(F.NSObject):
         self.k_bait = combo(baits, 340, 137, 170, "Bait", "as it is")
         self.k_sky = popup([t for _, t in SKIES], 580, 137, 136, "Weather to keep")
         self.k_gap = field("", 580, 103, 50, "Shortest time between press and release", "400")
-        self.k_note = label("", 14, 60, 700, 32, 12, tint=soft, wrap=True)
+        self.k_note = label("", 14, 60, 446, 32, 12, tint=soft, wrap=True)
         for x in (box, label("Rod", 14, 174, 50, 18, 12.5), self.k_rod, label("Reel", 294, 174, 44, 18, 12.5), self.k_reel,
                   label("Enchant", 14, 142, 52, 18, 12.5), self.k_enchant, label("Bait", 294, 142, 44, 18, 12.5), self.k_bait,
                   label("Weather", 520, 142, 58, 18, 12.5), self.k_sky,
                   label("Timed taps (Requiem): at least", 384, 107, 194, 18, 12.5), self.k_gap, label("ms apart", 636, 107, 70, 18, 12.5),
                   button("Save rod", 10, 102, 110, 26, self, "rodSave:"),
-                  button("Back to normal", 120, 102, 140, 26, self, "rodReset:"), self.k_note,
+                  button("Back to normal", 114, 102, 130, 26, self, "rodReset:"), self.k_note,
+                  button("Test this rod", 470, 60, 120, 26, self, "rodTest:"),
+                  button("Test all rods", 594, 60, 122, 26, self, "rodTestAll:"),
                   label("Most rods need nothing here. Money and Fish use the enchant, bait and weather unless the setup says "
                         "otherwise. Quests keep their own enchant and weather. Landed: how many of its last 100 fish it got. "
                         "Below 85% a rod needs a look.", 14, 8, 700, 48, 12, tint=soft, wrap=True)):
@@ -1461,7 +1465,8 @@ class App(F.NSObject):
     def show_rods(self):
         self.landed = recent_landing()
         mine = read_json(RODS, {})
-        names = {q["rod"] for q in self.quests} | set(mine) | set(fm.KNOWN_RODS) | set(self.landed)
+        names = {q["rod"] for q in self.quests} | set(mine) | set(fm.KNOWN_RODS) | set(self.landed) \
+            | {r for r, _ in fm.TEST_RODS} | set(fm.BY_HAND)
         self.rod_names = sorted(n for n in names if n)
         rows = []
         for n in self.rod_names:
@@ -1512,6 +1517,24 @@ class App(F.NSObject):
         write_json(RODS, {k: v for k, v in mine.items() if v})
         self.show_rods()
         self.k_note.setStringValue_("Saved %s. It counts from the next Start." % same)
+
+    def rodTest_(self, _):
+        """Put the picked rod on, catch 10 fish and say how it went."""
+        name = str(self.k_rod.stringValue()).strip()
+        if not name:
+            return self.k_note.setStringValue_("Pick a rod first.")
+        self.start_rod_test(name, "Trying %s: 10 fish." % name)
+
+    def rodTestAll_(self, _):
+        self.start_rod_test("*", "Trying every rod, 5 or 10 fish each. It goes on where it left off. The Log says how each one did.")
+
+    @objc.python_method
+    def start_rod_test(self, name, text):
+        if self.runner.running() or self.recover or self.placing or self.tracing:
+            return self.k_note.setStringValue_("Stop the macro first.")
+        self.trip = "rods:" + name
+        self.do("start")
+        self.k_note.setStringValue_(text if self.runner.running() else self.message)
 
     def rodReset_(self, _):
         name, mine = str(self.k_rod.stringValue()).strip(), read_json(RODS, {})
@@ -1864,9 +1887,10 @@ class App(F.NSObject):
             self.status.caught = self.status.lost = 0
             self.status.doing = "Going to the water"
             self.place_panel()
-            r.start(command=self.trip_command + [trip] if trip else None)
+            rods = trip.startswith("rods:")
+            r.start(command=self.trip_command[:-1] + ["try", trip[5:]] if rods else self.trip_command + [trip] if trip else None)
             self.testing = bool(trip)
-            self.say("Test trip started" if trip else "Macro started")
+            self.say("Rod test started" if rods else "Test trip started" if trip else "Macro started")
         elif what == "pause":
             if not r.running():
                 return self.say("Not running")
@@ -1984,7 +2008,7 @@ class App(F.NSObject):
         """Stop the runner, join the private server again, and go on with the same quest."""
         self.gone, self.status.rejoin = 0, False
         if self.testing:                            # opened again, it would start on the quests
-            self.why_ended = "Error: %s, so the test trip ended" % (why[:1].lower() + why[1:] if why[:5] != "Fisch" else why)
+            self.why_ended = "Error: %s, so the test ended" % (why[:1].lower() + why[1:] if why[:5] != "Fisch" else why)
             if self.runner.running():
                 return self.runner.stop()
             self.status.doing = self.why_ended

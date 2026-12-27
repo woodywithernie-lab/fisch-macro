@@ -1,5 +1,5 @@
 {
- "version": 37,
+ "version": 38,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Finding the way: it never takes a step before it looks the right way, reads the GPS better, climbs out of the water next to the deck, sails around an island to another side, and opens the game anew once before it gives up."
+ "notes": "Finds out faster that it isn't on the deck, no longer loses its way on the hill near Merlin, and can test one rod or all rods (Rods tab)"
 }

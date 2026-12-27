@@ -1026,6 +1026,18 @@ KNOWN_RODS = {                                      # "pink": see pink_strip(), 
     "Requiem": {"reel": "glass", "notes": "Every press and release on the fish adds 5%, but quick ones snap the reel. "
                                           "The macro finds out how fast it can go."},
 }
+# The rod test (Rods tab) goes through these: how many fish each. Rods with a reel of their own first.
+TEST_RODS = [(n, 10) for n in (
+    "Evil Pitchfork", "Dreambreaker", "Duskwire", "Ruinous Oath", "Onirifalx", "Fabulous Rod", "Requiem", "Castbound",
+    "Masterline Rod", "Olympian Godbreaker", "Blade Of Glorp", "Random Rod", "Black Fairy", "Halibut Harpoon", "Lullaby",
+    "Lemonade Serenade")] + [(n, 5) for n in (
+    "Seraphic Rod", "Rod Of The Depths", "Elder Mossripper", "Ethereal Prism Rod", "Rod Of The Zenith", "Nico's Yarncaster",
+    "Heaven's Rod", "Wind Elemental", "Poseidon Rod", "Spiritbinder", "Rod Of The Forgotten Fang", "Destiny Rod",
+    "Abyssal Specter Rod", "Mythical Rod", "Celestial Rod", "Aurora Rod", "Plaguereaver", "Midas Rod", "No-Life Rod",
+    "Kings Rod", "Summit Rod", "Trident Rod", "Sunken Rod", "Tempest Rod", "Depthseeker Rod", "Rod Of The Exalted One",
+    "Zeus Rod", "Wisdom Rod", "Steady Rod", "Flimsy Rod", "The Boom Ball", "Bat Whisperer Rod", "Bellona's Waraxe",
+    "Cerulean Fang Rod", "Nates Blade", "Soulreaper")]
+BY_HAND = ["Pinion's Aria", "Remembrance", "Noiseform", "Tryhard Rod", "Magnet Rod"]    # only on their own
 RODS_PATH = os.path.join(HERE, "rods.json")         # what you set yourself: {"rod": {"reel": ..., "bait": ...}}
 TAP_GAP, TAP_LEAST = 400, 0.30                      # Requiem: first interval between press and release in ms, and
 TAP_NEAR, TAP_OFF = 30.0, 0.3                       # how much the plan minds being away from the fish
@@ -1894,6 +1906,7 @@ class Macro(object):
         top = y - ro - 1
         hgt = po + ro + 4
         shot, scale = self.scr.grab(left, top, tw, hgt)
+        self.strip = shot
         rows = [int(round((y - ro - top) * scale)), int(round((y - top) * scale)),
                 int(round((y + ro - top) * scale))]
         prog = int(round((y + po - top) * scale))
@@ -2038,7 +2051,7 @@ class Macro(object):
             ctl.remember(self.learned)
         start = last_seen = time.time()
         self.trace = [] if c.get("_trace") else None
-        self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") else (None, None)
+        self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") or c.get("_film") else (None, None)
         self.film_from, self.film_pics, self.film_held = start, [None] * 4, int(self.holding)
         self.film_odd, self.film_learned = 0, self.learned
         frames = inside = tracked = 0
@@ -2182,6 +2195,8 @@ class Macro(object):
             pass
 
     # --- menu actions
+    went = None                                     # the rod test: [(result, seconds, share inside), ...]
+
     def run(self, countdown=5):
         c, k = self.cfg, self.keys
         self.style = None                           # look of this rod's reel: "white" or "red"
@@ -2316,6 +2331,8 @@ class Macro(object):
                 self.caught += 1
             else:
                 self.lost += 1
+            if self.went is not None:
+                self.went.append((r, stats["seconds"], stats["inside"]))
             if self.reel_kind() == "glass":
                 self.learn_taps(r, stats)
             if self.reel_kind() == "ink":           # why it wasn't perfect, to make it better
@@ -2341,6 +2358,8 @@ class Macro(object):
                 say(c, ("Caught %d." % self.caught) if r == "caught" else "Lost one.")
             if goal and self.caught >= goal:
                 say(c, "Goal reached: %d catches." % self.caught)
+                break
+            if c.get("_most") and self.caught + self.lost >= c["_most"]:
                 break
             if goal and not self.caught and self.lost >= 15:       # no use going on like this
                 say(c, "Lost %d in a row without a catch. Stopping this round." % self.lost)

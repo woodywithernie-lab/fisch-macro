@@ -433,7 +433,7 @@ def numbers(text):
     return out
 
 
-def best_position(texts, last, box=None, low=110, high=235):
+def best_position(texts, last, box=None, low=110, high=265):
     """(x, y, z) that fits several unsure readings of the GPS line best, near `last`. A single
     reading of small print has wrong digits, but not the same ones each time. None if unsure."""
     box = box or (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
@@ -688,7 +688,7 @@ class Traveler(fm.Macro):
     soft = False                                    # an ordinary screen, half as sharp as Retina
     dots_ok = False                                 # the GPS could be read dot by dot there (read_dots)
     dots_at = None                                  # where in the picture
-    heights = (110, 235)                            # readings outside these heights are misread
+    heights = (110, 265)                            # readings outside these heights are misread
     sea = SWIM_BELOW                                # below this it is swimming
     far, far_at = None, 0.0
     dots_missed = 0                                 # looks in a row in which the dots couldn't be read
@@ -1079,7 +1079,7 @@ class Traveler(fm.Macro):
             time.sleep(1.0)
         return not self.interrupted()
 
-    def soft_gps(self, last, low=110, high=235, box=None):
+    def soft_gps(self, last, low=110, high=265, box=None):
         """GPS on an ordinary screen: dot by dot, or else two looks of the Mac's text reader that
         agree, or what fits all looks best. `box` is (x from, x to, z from, z to), where it can be
         at all; anything else is misread."""
@@ -1153,7 +1153,7 @@ class Traveler(fm.Macro):
         """The GPS can only be read roughly here."""
         return self.soft and not self.dots_ok
 
-    def near_gps(self, last, low=110, high=235, box=None):
+    def near_gps(self, last, low=110, high=265, box=None):
         """GPS, but a sudden far jump (a misread digit) only counts when it is read twice."""
         if self.soft:
             return self.soft_gps(last, low, high, box)

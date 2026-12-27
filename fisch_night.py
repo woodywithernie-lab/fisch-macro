@@ -184,6 +184,7 @@ DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quests_done.jso
 PLAN = os.path.join(HERE, "lineup.json")            # the app's line-up: what to do, one after the other
 PLAN_AT = os.path.join(HERE, "lineup_at.json")      # how far it is, in case the game has to be opened anew
 SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
+ROD_TEST = os.path.join(HERE, "rod_test.json")     # how each rod did in the rod test
 CASH = (0.84, 0.93, 0.16, 0.06)                     # your C$, bottom right
 NOTHING = "price:>=999999999999"                    # a filter that must leave nothing over
 RARITIES = ("trash", "common", "uncommon", "unusual", "rare", "legendary", "mythical", "exotic", "secret", "relic",
@@ -1178,8 +1179,30 @@ class Night(ft.Traveler):
         if self.stay:
             return self.hold_rod()
         self.set_zoom()
+        if self.soft and not self.on_deck and not self.spot and self.elsewhere():
+            note("   not at the deck, going there with the Mystic Mirror")
+            return self.home()
         self.on_deck = self.checked = self.at_spot() if self.spot else self.to_railing()
         return self.on_deck or self.home()
+
+    def elsewhere(self):
+        """Is it plainly not on the deck? Reading the numbers takes long on an older Mac, and at the
+        railing it only believes numbers that fit there. So first a look without any expectations."""
+        if not (self.hold_slot("gps") or self.take("gps")):
+            return False
+        was = None
+        for _ in range(4):
+            if self.interrupted() == "stop":
+                return False
+            pos = self.soft_gps(None, -3000, 4000)
+            if pos and was and math.dist(pos[:3], was[:3]) < 8:
+                return math.hypot(abs(pos[0]) + ft.RAILING[0], abs(pos[2]) + ft.RAILING[1]) > 80 \
+                    or abs(pos[1] - 131) > 40        # without the signs: a minus is easily missed
+            was = pos or was
+            if not pos:
+                self.press("right", 0.12)
+                time.sleep(0.3)
+        return False
 
     # --- saved spots
     def at_spot(self):
@@ -1232,7 +1255,7 @@ class Night(ft.Traveler):
         first = trail[0] if trail else (s["x"], s["y"], s["z"])
         self.leave_seat()
         self.set_zoom()
-        self.heights, self.sea = (min(110, min(ys) - 60), max(235, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
+        self.heights, self.sea = (min(110, min(ys) - 60), max(265, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
         try:
             self.walk([(first[0], first[2])])
             if not self.walked:
@@ -1817,6 +1840,16 @@ def read_json(path, otherwise):
         return otherwise
 
 
+def write_json(path, data):
+    """Through a second file, so a crash can't leave half a file."""
+    try:
+        with open(path + ".new", "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(path + ".new", path)
+    except OSError as e:
+        note("   couldn't write %s: %s" % (os.path.basename(path), e))
+
+
 def load_plan(chosen):
     """[{"do": "quests" / "money" / "fish", "setup": {...}, "spot": {...}, "until": {...}}, ...] from
     the app's settings. A setup or spot that is gone counts as none."""
@@ -1893,6 +1926,62 @@ def test_trip(n, name):
                                                         else "nothing bit there"))
 
 
+def try_rods(n, which):
+    """The rod test: put on one rod, or each in turn, catch a few fish and write down how it went."""
+    names = [(r, k) for r, k in fm.TEST_RODS if which == "*"] or [(which, 10)]
+    done = read_json(ROD_TEST, {})
+    done = done if isinstance(done, dict) else {}
+    if which == "*":
+        left = [(r, k) for r, k in names if r not in done]
+        names = left or names                       # all of them done: from the top
+    known = {q["rod"]: q["find"] for q in load_queue(None) if q.get("find")}
+    n.began = time.time()
+    n.cfg["_film"] = which != "*"                   # one rod on its own: record its reels as well
+    for i, (rod, fish) in enumerate(names):
+        if n.interrupted() == "stop" or n.halted:
+            break
+        words = re.findall(r"[a-z0-9' ]+", rod.lower())
+        full = max((w.strip() for w in words), key=len, default="")
+        q = {"rod": rod, "quest": "Rod test", "find": known.get(rod, full)}
+        note("== %s: Rod test" % rod)
+        if len(names) > 1:
+            note("   rod %d of %d" % (i + 1, len(names)))
+        card = n.equip(q)
+        short = re.sub(r"^rod | rod$", "", full)
+        if card is None and n.interrupted() != "stop" and short != q["find"]:
+            card = n.equip(dict(q, find=short))
+        if card is None:
+            if n.interrupted() == "stop":
+                break
+            done[rod] = {"result": "not in the bag"}
+            write_json(ROD_TEST, done)
+            continue
+        if n.buffs_due():
+            n.check_buffs()
+        if n.buffs_due():
+            n.home()
+        n.learned, n.bites, n.wait, n.went = None, [], float(n.cfg["after_catch_wait_seconds"]), []
+        n.surge_tries, n.no_charge, n.dry = 0, False, 0
+        n.cfg["_most"] = fish
+        n.fish(q, fish)
+        n.cfg["_most"], went, n.went = 0, n.went, None
+        got = [w for w in went if w[0] == "caught"]
+        if not went:
+            say, bites = "nothing bit", []
+        else:
+            say = "%d of %d caught, %.1f s a reel, fish %d%% of the time in the bar" % (
+                len(got), len(went), sum(w[1] for w in went) / len(went), 100 * sum(w[2] for w in went) / len(went))
+            if n.bites:
+                say += ", bite after %.1f s" % (sum(n.bites) / len(n.bites))
+        note("   rod test: %s: %s" % (rod, say))
+        if n.interrupted() == "stop" and len(went) < fish:
+            break                                   # half a test doesn't count
+        done[rod] = {"result": say, "caught": len(got), "of": len(went), "time": time.strftime("%Y-%m-%d %H:%M")}
+        write_json(ROD_TEST, done)
+        n.release_all()
+    note("   rod test over: %d rods tried so far" % len([1 for d in done.values() if d.get("of")]))
+
+
 def say_step(step):
     u = step.get("until") or {}
     what = {"quests": "quests", "money": "making money", "fish": "just fishing"}[step["do"]]
@@ -1938,7 +2027,7 @@ def run_plan(n, plan, only=None, going_on=False):
 
 def main(argv):
     what = argv[1] if len(argv) > 1 else ""
-    if what == "trip" and len(argv) < 3:
+    if what in ("trip", "try") and len(argv) < 3:
         print(__doc__)
         return
     quests = load_queue(argv[2] if len(argv) > 2 else None) if what in ("list", "check", "rods", "run", "hotbar") else []
@@ -1956,7 +2045,7 @@ def main(argv):
     if what == "run" and all(s["do"] == "quests" for s in plan) and not quests:
         note("Error: %s" % ("no quests left to do" if plan else "the line-up is empty"))
         return
-    if not quests and not plan and what not in ("here", "trace", "trip"):
+    if not quests and not plan and what not in ("here", "trace", "trip", "try"):
         print(__doc__)
         return
     missing = fm.missing_permissions()
@@ -2020,6 +2109,15 @@ def main(argv):
             n.stay = False
             n.set_hotbar()
             test_trip(n, argv[2])
+            return
+        if what == "try":
+            n.stay = bool(isinstance(chosen, dict) and chosen.get("stay"))
+            n.set_hotbar()
+            n.check_buffs()
+            if not n.to_water() and n.interrupted() != "stop" and not n.halted:
+                note("   couldn't get to the fishing spot, trying from here")
+            if not n.halted:
+                try_rods(n, argv[2])
             return
         if what in ("run", "hotbar"):
             n.set_hotbar(quests[0].get("find", quests[0]["rod"]) if first["do"] == "quests" and quests else None)
