@@ -1250,18 +1250,29 @@ class Traveler(fm.Macro):
         time.sleep(0.3)
 
     def face(self, want):
-        """Turn the camera to a heading with the arrow keys."""
+        """Turn the camera to a heading with the arrow keys. While walking always back to first person:
+        from further away the glow of some rods is right behind the compass."""
+        if self.walking and self.view:
+            self.look_from(0)
+        ok = self.face_(want)
+        if self.walking and self.view and not self.interrupted():
+            self.look_from(0)                       # the GPS is best read there too
+        return ok
+
+    def face_(self, want):
         rate = 120.0                                # degrees per second, corrected as it turns
-        dead = unread = 0
+        dead = blind = 0
         for _ in range(24 if self.compass_at is not None else 12):
             have = self.heading()
             if have is None:
-                unread += 1
-                if self.walking and unread % 4 == 0 and not self.interrupted():
+                blind += 1
+                if self.walking and blind >= (3 if self.view else 8) and not self.interrupted():
                     self.look_from(self.view + 1)
-                self.press("right", 0.1)
+                    blind = 0
+                self.press("right", 0.1 if blind % 4 else 0.3)      # another background, maybe a better one
                 time.sleep(0.2)
                 continue
+            blind = 0
             err = turn_error(want, have)
             if abs(err) < 8:
                 if not self.soft:
@@ -1301,6 +1312,7 @@ class Traveler(fm.Macro):
             self.askew = 0
             return False
         self.askew += 1
+        print("   not turned to %d degrees (looking %s)" % (way, self.heading()), flush=True)
         if self.askew < 4:
             time.sleep(0.4)
             return False
