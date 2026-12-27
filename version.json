@@ -1,5 +1,5 @@
 {
- "version": 44,
+ "version": 45,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Pinion's Aria: catches the falling notes. Copes when the bag shows small tiles. Compass: says why it can't be read."
+ "notes": "Turning copes when something hides the compass, like Merlin's hat."
 }

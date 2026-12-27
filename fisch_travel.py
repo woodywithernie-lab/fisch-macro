@@ -1278,12 +1278,39 @@ class Traveler(fm.Macro):
             self.look_from(0)                       # the GPS is best read there too
         return ok
 
+    def weak_heading(self):
+        """The likeliest heading in the last picture, however unsure. Only to back up a guess."""
+        rows = self.compass_rows
+        if self.compass_why or not rows:
+            return None
+        got = [read_compass(rows, 110, (y,), -9e9, -9e9) for y in COMPASS_ROWS]
+        got = [g for g in got if g]
+        return max(got, key=lambda g: g[1])[0] if got else None
+
     def face_(self, want):
         rate = 120.0                                # degrees per second, corrected as it turns
         dead = blind = 0
+        guess, since = None, 0.0                    # where it should look now; degrees turned since it was sure
         for _ in range(24 if self.compass_at is not None else 12):
             have = self.heading()
+            if have is None and guess is not None and since < 80:
+                # Something is behind the compass, like Merlin's hat: go on from the last sure reading.
+                weak = self.weak_heading()
+                if weak is not None and abs(turn_error(weak, guess)) < 12:
+                    guess = weak
+                err = turn_error(want, guess)
+                if abs(err) < 8:
+                    print("   can't read the compass here, by the turning it should be %d degrees" % guess, flush=True)
+                    return True
+                self.press("right" if err > 0 else "left", max(0.02, min(abs(err) / rate, 0.6)))
+                turned = min(abs(err), 0.6 * rate)
+                guess, since = (guess + (turned if err > 0 else -turned)) % 360, since + turned
+                time.sleep(0.3)
+                if self.interrupted():
+                    return False
+                continue
             if have is None:
+                guess = None
                 blind += 1
                 if self.walking and blind >= (3 if self.view else 8) and not self.interrupted():
                     self.look_from(self.view + 1)
@@ -1303,6 +1330,8 @@ class Traveler(fm.Macro):
                 err = turn_error(want, have)
             hold = max(0.02, min(abs(err) / rate, 1.5))
             self.press("right" if err > 0 else "left", hold)
+            since = hold * rate
+            guess = (have + (since if err > 0 else -since)) % 360
             time.sleep(0.3)
             now = self.heading()
             if now is not None and hold >= 0.08:
