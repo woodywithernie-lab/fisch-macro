@@ -857,7 +857,7 @@ def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
             while i >= 0:
                 v = row[i]
                 if (v - row[max(0, i - d)] >= 38 and v - row[min(w - 1, i + d)] >= 38
-                        and rgb[a + 3 * i] >= 0.86 * v and rgb[a + 3 * i + 2] >= 1.02 * v):
+                        and 0.86 * v <= rgb[a + 3 * i] <= 1.25 * v and rgb[a + 3 * i + 2] >= 1.02 * v):
                     many += 1
                     if many > 6000:
                         return []
@@ -913,8 +913,14 @@ class Notes(object):
             m = float(len(p))
             mt, my = sum(q[0] for q in p) / m, sum(q[1] for q in p) / m
             v = -sum((q[0] - mt) * (q[1] - my) for q in p) / sum((q[0] - mt) ** 2 for q in p)
-            return v if 0.2 <= v <= 3.0 else (0.0 if v < 0.05 else self.speed)
+            return v if 0.4 <= v <= 1.6 else 0.0       # letters sway along with the camera: no notes
         return self.speed
+
+    @staticmethod
+    def falls(n):
+        """True once it has been seen falling about as fast as notes do."""
+        (t0, y0), (t1, y1) = n[1][0], n[1][-1]
+        return t1 > t0 and 0.4 <= (y0 - y1) / (t1 - t0) <= 1.6
 
     def lands(self, n):
         v = self.fall(n) or self.speed
@@ -943,15 +949,18 @@ class Notes(object):
             if t - lt > 0.5 and ly - v * (t - lt) > 0.15:       # gone long before it could land
                 continue
             if t >= due:
+                if not self.falls(n):
+                    continue
                 on = bar is not None and (bar[0] - self.left) / self.span <= n[0] <= (bar[1] - self.left) / self.span
-                self.done.append([n[0], due, on, v, len(n[1])])
+                self.done.append([n[0], due, on, v, len(n[1]), n[1][0][1],
+                                  ((bar[0] + bar[1]) / 2.0 - self.left) / self.span if bar else -1.0])
                 if len(n[1]) >= 3:
                     self.speed = 0.5 * self.speed + 0.5 * v
                 continue
             keep.append(n)
         self.live = keep
         # Only what has been seen falling: letters and lights stay where they are.
-        return sorted(((n[0], self.lands(n)) for n in keep if n[1][0][1] - n[1][-1][1] > 0.04), key=lambda q: q[1])
+        return sorted(((n[0], self.lands(n)) for n in keep if self.falls(n)), key=lambda q: q[1])
 
 
 def locate_reel(rgb, w, h, scale, bright=236):
@@ -2464,7 +2473,8 @@ class Macro(object):
         print("   notes: %d of %d under the bar, red %d times%s; falling %.2f/s; %s"
               % (sum(1 for n in notes.done if n[2]), len(notes.done), len(notes.reds),
                  " (at %s s)" % ", ".join("%.1f" % (r - start) for r in notes.reds) if notes.reds else "",
-                 notes.speed, " ".join("%.1f%s" % (n[1] - start, "" if n[2] else "x") for n in notes.done)), flush=True)
+                 notes.speed, " ".join("%.1f%s" % (n[1] - start, "" if n[2] else "x(%.2f from %.1f high, %d looks, bar %.2f)" % (n[0], n[5], n[4], n[6]))
+                                        for n in notes.done)), flush=True)
 
     # --- logging
     def log_catch(self, result, stats):

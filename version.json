@@ -1,5 +1,5 @@
 {
- "version": 47,
+ "version": 48,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Pinion's Aria: sees faint notes too"
+ "notes": "Pinion's Aria: letters no longer count as notes"
 }
