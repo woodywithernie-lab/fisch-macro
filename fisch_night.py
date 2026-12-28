@@ -1377,7 +1377,7 @@ class Night(ft.Traveler):
             if again:
                 note("   trying the way to %s again, from the start" % s["name"])
                 self.press("space", 1.5)            # the mirror doesn't work under water
-                if steps[0] not in ("deck", "mirror"):
+                if steps[0] not in ("deck", "mirror", "cove"):
                     steps = ["deck"] + steps
             else:
                 note("   going to %s: %s" % (s["name"], ", then ".join(steps)))

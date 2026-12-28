@@ -1753,6 +1753,8 @@ class Traveler(fm.Macro):
         blind = stuck = off = back = self.askew = 0
         side, self.slip, fresh = "a", 0, True
         coming = False                              # on its way to the recorded way, not yet along it
+        level, dives, deep, climbs = None, 0, None, 0   # while swimming: the height you swam at
+        water = None                                # the point it swam to, and that height
         while self.interrupted() != "stop" and time.time() < end:
             box = self.can_reach(last, way, took, min(40, 8 + 4 * blind)) if self.soft and last else None
             pos = self.near_gps(last, low, high, box)
@@ -1778,7 +1780,7 @@ class Traveler(fm.Macro):
                 i = max(i, near) if math.dist(pos[:3], pts[near]) < 12 else 0
                 coming = True
             while i < n - 1 and self.at_point(pos, pts[i], 2.5 if i in jumps else 5):
-                i, stuck, went, coming = i + 1, 0, 99, False
+                i, stuck, went, coming, dives = i + 1, 0, 99, False, 0
             here, to = pos[:3] if coming else pts[max(0, i - 1)], pts[i]
             dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
             if i == n - 1 and self.at_point(pos, to, 8 if self.blurry else 4):
@@ -1786,6 +1788,34 @@ class Traveler(fm.Macro):
                 return True
             aside, _ = off_line((pos[0], pos[2]), (here[0], here[2]), (to[0], to[2]))
             fell = pos[1] < min(here[1], to[1]) - 9
+            if (level is not None or climbs) and pos[1] > min(here[1], to[1]) + 4:
+                level = None                        # out of the water, maybe a few points further on
+                on = [k for k in range(i, min(n, i + 5)) if math.dist(pos[:3], pts[k]) < 14]
+                if climbs and on:
+                    i, climbs, coming = min(on, key=lambda k: math.dist(pos[:3], pts[k])), 0, True
+                    continue
+            if fell and aside <= 22 and dives < 40 and (deep is None or pos[1] > deep + 2):
+                dives, took = dives + 1, 0.0        # a jump into water goes deeper than you swam
+                if dives == 1:
+                    continue                        # it may be misread: look again first
+                if dives > 2:
+                    level = min(here[1], to[1])
+                    water = i, level
+                deep = pos[1]
+                self.press("space", 1.2)
+                continue
+            if deep is not None and not fell and pos[1] > deep + 8.5:   # higher than it can jump: that is water
+                level = min(here[1], to[1])
+                water = i, level
+            deep = None
+            if fell and water and aside <= 22 and (i == water[0] or math.hypot(pts[water[0]][0] - pos[0], pts[water[0]][2] - pos[2]) < 30):
+                if i != water[0]:                   # slipped back in while climbing out
+                    i, coming = water[0], True
+                    here, to = pos[:3], pts[i]
+                    dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
+                level, fell = water[1], False
+            if fell:
+                level = None
             if fell or aside > 22:
                 off, took = off + 1, 0.0
                 if off < 2:
@@ -1810,12 +1840,23 @@ class Traveler(fm.Macro):
                 print("   can't get past point %d" % i, flush=True)
                 self.why = "something was in the way"
                 return False
+            swims = level is not None and pos[1] < level + 2
+            if swims and pos[1] < level - 4:
+                self.press("space", min(2.5, (level - pos[1]) / 12.0))
+            climb = dist < 12 and (to[1] > level + 4 if swims else stuck >= 3 and to[1] > pos[1] + 4)    # out of the water: one long push up and ahead
+            if climb:
+                to = next((p for p in pts[i:] if math.hypot(p[0] - to[0], p[2] - to[2]) > 6), to)
             way = bearing(to[0] - pos[0], to[2] - pos[2])
             turned = self.turn_to(way)
             if self.lost_direction(turned, way):
                 return False
             if not turned:
                 took = 0.0
+                continue
+            if climb:
+                climbs, took = climbs + 1, 0.8 + 0.2 * (climbs % 5)
+                self.together(("w", "space"), took)
+                time.sleep(0.6)
                 continue
             leap = i - 1 in jumps and not coming and self.at_point(pos, here, 7)
             jump = leap or stuck or (to[1] - pos[1] > 2.5 and dist < 14)
@@ -1824,8 +1865,8 @@ class Traveler(fm.Macro):
                 side = "d" if side == "a" else "a"
             # It walks 27 to 37 studs a second. Rather too short than over the edge of a dock.
             took = max(0.06, min(0.9, min(dist, 20) / 28.0 if leap else dist / 38.0))
-            self.together(("w", "space") if jump else ("w",), took)
-            time.sleep(0.6 if jump else 0.3)        # land first
+            self.together(("w", "space") if jump or swims else ("w",), took)
+            time.sleep(0.6 if jump and not swims else 0.3)      # land first
         self.why = "the walk took too long"
         return False
 
