@@ -1928,11 +1928,12 @@ class Night(ft.Traveler):
         """Keep count of what Ollie Otter brought, in otter_items.json."""
         name = otter_item(line)
         if not name:
-            return
+            return False
         got = read_json(OTTER, {})
         got[name] = got.get(name, 0) + 1
         write_json(OTTER, got)
         note("   Ollie found: %s (%d so far)" % (name, got[name]))
+        return True
 
     angler_spots, at_angler = {}, None
 

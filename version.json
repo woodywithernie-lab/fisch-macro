@@ -1,5 +1,5 @@
 {
- "version": 67,
+ "version": 68,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Items mode: no longer chases things that aren't items"
+ "notes": "Items mode: keeps hold of an item when its meter is hard to see, and counts what the game says"
 }
