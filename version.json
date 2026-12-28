@@ -1,5 +1,5 @@
 {
- "version": 66,
+ "version": 67,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Items mode for Ollie Otter: the macro collects his items while it fishes. Angler quests at Sunstone, and it climbs onto the harbour deck more reliably"
+ "notes": "Items mode: no longer chases things that aren't items"
 }

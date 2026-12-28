@@ -436,7 +436,7 @@ def item_look(rgb, w, h, scale, left, y, track_w, bar, fish):
             i = j + 1
     if best is not None:
         return left + (best[0] + wide / 2.0) / scale, min(1.0, best[1] / wide)
-    if bar is None:
+    if bar is None or fish is None:                 # it could be the fish itself
         return None
     a, b = (bar[0] - left) * scale - 3 * scale, (bar[1] - left) * scale + 3 * scale
     edge, lines = 0.012 * track_w * scale, []
@@ -456,7 +456,7 @@ def item_look(rgb, w, h, scale, left, y, track_w, bar, fish):
             runs[-1][1] = i
         else:
             runs.append([i, i])
-    runs = [q for q in runs if 3 * scale <= q[1] - q[0] + 1 <= 0.16 * track_w * scale
+    runs = [q for q in runs if max(3 * scale, 0.022 * track_w * scale) <= q[1] - q[0] + 1 <= 0.16 * track_w * scale
             and sum(1 for i in lit if q[0] <= i <= q[1]) >= 0.7 * (q[1] - q[0] + 1)]
     if len(runs) != 1:
         return None
@@ -2339,6 +2339,9 @@ class ItemPlan(object):
         if rates:                                   # as measured in the reels before
             self.up, self.down = rates
         self.since = self.span = None
+        self.sure, self.meters = False, 0           # its meter was seen, how often: only then it is an item
+        self.hint, self.touch, self.no = None, 0.0, []      # something on the track without a meter; how long the bar was on it; places that were nothing
+        self.before = None
 
     def measure(self, t, progress, bar, fish):
         """How fast the progress goes up with the fish in the bar, and down without it."""
@@ -2363,17 +2366,33 @@ class ItemPlan(object):
         """item: (place in track widths, how full or None) or None. Returns "fish", "both" or "item"."""
         self.measure(t, progress, bar, fish)
         if item is not None and not self.done:
-            if self.x is None:
+            if item[1] is not None:
+                self.meters += 1
                 near = self.maybe is not None and abs(self.maybe[1] - item[0]) < 0.04 and t - self.maybe[0] < 0.5
-                if near:
-                    self.x, self.since = item[0], t
+                if near and not self.sure:
+                    self.x, self.since, self.sure, self.away = item[0], t, True, False
                 self.maybe = (t, item[0])
+            elif self.x is None and not any(abs(q - item[0]) < 0.08 for q in self.no):
+                h = self.hint                       # without a meter it may be a scrap of the bar or the fish
+                if h is None or abs(h[1] - item[0]) > 0.02 or t - h[2] > 0.3:
+                    self.hint = (t, item[0], t, 1)
+                else:
+                    self.hint = (h[0], h[1], t, h[3] + 1)
+                    if h[3] >= 4 and t - h[0] >= 0.35:
+                        self.x, self.since, self.touch = item[0], t, 0.0
             if self.x is not None and abs(self.x - item[0]) < 0.05:
                 self.x += 0.3 * (item[0] - self.x)
                 self.last, self.seen = t, self.seen + 1
                 if item[1] is not None and (self.fill is None or abs(item[1] - self.fill) < 0.25 or t - self.old[0] > 0.5):
                     self.fill, self.old = item[1], (t, item[1])
                     self.top = max(self.top, item[1])
+        if self.x is not None and not self.sure and bar is not None:
+            if self.before is not None and bar[0] + 0.02 <= self.x <= bar[1] - 0.02:
+                self.touch += min(0.2, t - self.before)
+            if self.touch > 0.6 or t - self.since > 4.0:    # the bar is on it and no meter: nothing there
+                self.no.append(self.x)
+                self.x = self.hint = None
+        self.before = t
         if self.x is None or self.done:
             self.away = False
             return "fish"
@@ -3950,7 +3969,7 @@ class Macro(object):
         """One line about the item of this reel."""
         seen, got = self.item_count
         self.item_rates = (plan.up, plan.down)
-        if plan.x is None:
+        if not plan.sure or plan.meters < 3:
             return
         full = plan.done and plan.top >= 0.85 or plan.top >= 0.97
         self.item_count = (seen + 1, got + full)
