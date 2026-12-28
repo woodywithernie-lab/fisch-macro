@@ -1,5 +1,5 @@
 {
- "version": 64,
+ "version": 65,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Finds things in the hotbar in The Depths again: red leaves are no longer taken for an open inventory."
+ "notes": "Angler quests: jumps off the ledge all the way into the water instead of getting stuck on the shelf below"
 }

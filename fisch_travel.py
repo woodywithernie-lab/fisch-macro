@@ -217,6 +217,19 @@ def no_loops(trail):
     return out
 
 
+def lands(pts, i):
+    """The recorded points of a run off an edge lie in the air: steeper and steeper down. Which point is
+    the landing, when point i is the first of them? i itself if it is no such fall."""
+    def slope(k):
+        return (pts[k - 1][1] - pts[k][1]) / max(0.5, math.hypot(pts[k][0] - pts[k - 1][0], pts[k][2] - pts[k - 1][2]))
+    if i < 1 or i + 1 >= len(pts) or slope(i) < 0.5 or slope(i + 1) < 1.3 * slope(i):
+        return i
+    k = i + 1
+    while k + 1 < len(pts) and slope(k + 1) > 0.5 and math.hypot(pts[k + 1][0] - pts[i - 1][0], pts[k + 1][2] - pts[i - 1][2]) < 45:
+        k += 1
+    return k if pts[i - 1][1] - pts[k][1] > 12 else i
+
+
 def off_line(p, a, b):
     """(how far p is from the stretch a-b, how far along it, 0 to 1). For points of any size."""
     d = [v - u for u, v in zip(a, b)]
@@ -1759,6 +1772,12 @@ class Traveler(fm.Macro):
         coming = False                              # on its way to the recorded way, not yet along it
         level, dives, deep, climbs = None, 0, None, 0   # while swimming: the height you swam at
         water = None                                # the point it swam to, and that height
+        air, edge = {}, {}                          # points in the air -> the landing, the landing -> the edge
+        for k in range(1, n):
+            if k not in air and lands(pts, k) > k:
+                edge[lands(pts, k)] = k - 1
+                air.update((j, lands(pts, k)) for j in range(k, lands(pts, k)))
+        best, since = -1, time.time()               # the furthest point so far, and when it got there
         while self.interrupted() != "stop" and time.time() < end:
             box = self.can_reach(last, way, took, min(40, 8 + 4 * blind)) if self.soft and last else None
             pos = self.near_gps(last, low, high, box)
@@ -1785,7 +1804,15 @@ class Traveler(fm.Macro):
                 coming = True
             while i < n - 1 and self.at_point(pos, pts[i], 2.5 if i in jumps else 5):
                 i, stuck, went, coming, dives = i + 1, 0, 99, False, 0
-            here, to = pos[:3] if coming else pts[max(0, i - 1)], pts[i]
+            if i > best:
+                best, since = i, time.time()
+            elif time.time() - since > (100 if self.soft else 60):
+                self.slip = max(0, i - 1)
+                print("   no further than point %d at %s" % (i, "(%d, %d, %d)" % pos[:3]), flush=True)
+                self.why = "it got stuck on the way"
+                return False
+            i = air.get(i, i)                       # never aim at a point in the air: it can't get back up to it
+            here, to = pos[:3] if coming else pts[max(0, edge.get(i, i - 1))], pts[i]
             dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
             if i == n - 1 and self.at_point(pos, to, 8 if self.blurry else 4):
                 self.here = pos
@@ -1804,17 +1831,25 @@ class Traveler(fm.Macro):
                     continue                        # it may be misread: look again first
                 if dives > 2:
                     level = min(here[1], to[1])
-                    water = i, level
+                    if water and level > water[1] + 4:
+                        level = water[1]            # slipped back in at the bank: the water is lower than that
+                    else:
+                        water = i, level
                 deep = pos[1]
                 self.press("space", 1.2)
                 continue
             if deep is not None and not fell and pos[1] > deep + 8.5:   # higher than it can jump: that is water
                 level = min(here[1], to[1])
-                water = i, level
+                if water and level > water[1] + 4:
+                    level = water[1]
+                else:
+                    water = i, level
             deep = None
-            if fell and water and aside <= 22 and (i == water[0] or math.hypot(pts[water[0]][0] - pos[0], pts[water[0]][2] - pos[2]) < 30):
-                if i != water[0]:                   # slipped back in while climbing out
-                    i, coming = water[0], True
+            bank = [k for k in range(i + 1) if water and pts[k][1] <= water[1] + 4
+                    and (k == i or math.hypot(pts[k][0] - pos[0], pts[k][2] - pos[2]) < 30)]
+            if fell and aside <= 22 and bank:
+                if i not in bank:                   # slipped back in while climbing out
+                    i, coming = min(bank, key=lambda k: math.dist(pos[:3], pts[k])), True
                     here, to = pos[:3], pts[i]
                     dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
                 level, fell = water[1], False
@@ -1862,7 +1897,7 @@ class Traveler(fm.Macro):
                 self.together(("w", "space"), took)
                 time.sleep(0.6)
                 continue
-            leap = i - 1 in jumps and not coming and self.at_point(pos, here, 7)
+            leap = edge.get(i, i - 1) in jumps and not coming and self.at_point(pos, here, 7)
             jump = leap or stuck or (to[1] - pos[1] > 2.5 and dist < 14)
             if stuck >= 3:                          # around it, left and right in turn
                 self.together((side, "space"), 0.15 * stuck)
