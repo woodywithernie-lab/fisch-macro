@@ -281,6 +281,7 @@ DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quests_done.jso
 PLAN = os.path.join(HERE, "lineup.json")            # the app's line-up: what to do, one after the other
 PLAN_AT = os.path.join(HERE, "lineup_at.json")      # how far it is, in case the game has to be opened anew
 FISH = os.path.join(HERE, "fisch_fish.json")
+OTTER = os.path.join(HERE, "otter_items.json")      # {item: how many Ollie Otter brought}
 SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
 ROD_TEST = os.path.join(HERE, "rod_test.json")     # how each rod did in the rod test
 CASH = (0.84, 0.93, 0.16, 0.06)                     # your C$, bottom right
@@ -345,6 +346,12 @@ HOTBAR = {2: "equipment bag", 3: "quest book", 4: "gps", 5: "aurora totem", 7: "
 
 
 LOOKALIKE = str.maketrans("\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u043c\u0442\u043a\u0456", "aeopcyxmtki")   # Cyrillic
+
+
+def otter_item(line):
+    """"... Extra! Your Ollie Otter caught a Driftwood at 0.6kg! (1/1)" -> "Driftwood". "" without one."""
+    m = re.search(r"[o0][lt1i]{2}er\W*(?:just )?(?:caught|found|got) (?:an? )?(.{3,40}?)(?: at [\d.,]+ ?k?g?|\W*[(!]|$)", line or "", re.I)
+    return m.group(1).strip(" .!,") if m else ""
 
 
 def fish_named(said, fish):
@@ -1668,8 +1675,10 @@ class Night(ft.Traveler):
         finally:
             self.tuning = None
 
-    # --- the Angler in The Depths
-    ANGLER, WATER = "Angler", "Angler water"        # the two spots it needs, from the Routes page
+    # --- the Angler: at Sunstone, or in The Depths
+    ANGLER, WATER = "Angler", "Angler water"        # in The Depths: two spots from the Routes page
+    AT_SUNSTONE = (-885, 135, -1115)                # he stands on the sand next to the harbour deck
+    BESIDE_HIM = ((-6, 0), (-3, 5), (-3, -5), (0, 6))       # where to stand, next to him, one after the other
     COVE = (1376, -614, 2464)                       # the Inn Keeper in Crystal Cove: the home point
     COOLDOWN = 120
     MOST_TRIES = 150                                # catches for one fish, then look what the Angler says
@@ -1747,11 +1756,24 @@ class Night(ft.Traveler):
         self.put_away()
         return ok and self.interrupted() != "stop"
 
+    def beside(self, n):
+        """At Sunstone: stand in the n-th place next to the Angler, looking at him."""
+        dx, dz = self.BESIDE_HIM[n % len(self.BESIDE_HIM)]
+        x, y, z = self.AT_SUNSTONE
+        self.angler_spots[self.ANGLER] = {"name": "the Angler", "x": x + dx, "y": y, "z": z + dz, "trail": [],
+                                          "facing": round(ft.bearing(-dx, -dz)) % 360}
+
     def stand_by(self, spot):
         """To the Angler or to the water near him: the few steps between them, or first the whole way."""
         water = self.angler_spots[self.WATER]
         trail, was, self.at_angler = water.get("trail") or [], self.at_angler, None
         self.on_deck = self.checked = False
+        deck = not water.get("cove")                # Sunstone: the water is the harbour deck
+        if deck and (not was or self.buffs_due()):
+            self.spot = None                        # to the deck as always, past Merlin when his buffs run out
+            if not (not self.buffs_due() and self.aim() or self.home()):
+                return False
+            was, self.on_deck, self.checked = self.WATER, False, False
         if not was:
             self.spot = self.angler_spots[self.ANGLER]
             if not self.to_spot():
@@ -1767,12 +1789,12 @@ class Night(ft.Traveler):
                 self.at_angler = spot
                 return True
             ys = [p[1] for p in way] + [s["y"], water["y"]]
-            self.heights, self.sea = (min(ys) - 60, max(ys) + 90), min(ys) - 30
+            self.heights, self.sea = (min(ys) - 60, max(ys) + 90), ft.SWIM_BELOW if deck else min(ys) - 30
             try:
                 if way:
                     ok = self.follow(way)
                 else:
-                    self.walk([(s["x"], s["z"])])
+                    self.walk([(s["x"], s["z"])], limit=60 if deck else 240, dry=deck)
                     ok = self.walked
             finally:
                 del self.heights, self.sea
@@ -1800,13 +1822,19 @@ class Night(ft.Traveler):
         rod = setup.get("rod") or "The rod you hold"
         note("== %s: Angler quests" % rod)
         spots = {s.get("name"): s for s in read_json(SETUPS, {}).get("spots", [])}
-        missing = [n for n in (self.ANGLER, self.WATER) if n not in spots]
+        depths = bool(read_json(ft.SETTINGS_PATH, {}).get("angler_depths"))
+        missing = [n for n in (self.ANGLER, self.WATER) if depths and n not in spots]
         if missing or self.stay:
             note("Error: %s" % ("switch off Fish where I stand for Angler quests" if self.stay else
                                 "record the spot%s %s on the Routes page first" % ("s" * (len(missing) > 1), " and ".join(missing))))
             return "skipped"
-        self.angler_spots = {n: dict(spots[n], cove=True, trail=ft.no_loops(spots[n].get("trail") or []))
-                             for n in (self.ANGLER, self.WATER)}
+        if depths:
+            self.angler_spots = {n: dict(spots[n], cove=True, trail=ft.no_loops(spots[n].get("trail") or []))
+                                 for n in (self.ANGLER, self.WATER)}
+        else:
+            self.angler_spots = {self.WATER: {"name": "the harbour deck", "x": ft.RAILING[0], "y": 131, "z": ft.RAILING[1],
+                                              "facing": ft.HOME_FACING, "trail": []}}
+            self.beside(0)
         self.at_angler, fish = None, read_json(FISH, {}).get("fish", [])
         q = {"rod": rod, "quest": "Angler quests", "bait": setup.get("bait") or ""}
         if setup.get("rod"):
@@ -1816,18 +1844,18 @@ class Night(ft.Traveler):
         self.routed, self.learned, self.bites = True, None, []
         self.wait = float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge, self.dry = 0, False, 0
-        want, bait, bad, given, tried = None, None, 0, 0, 0
+        want, bait, bad, given, tried, ready, place = None, None, 0, 0, 0, False, 0
         try:
             while not self.enough():
                 if self.interrupted() == "stop" or self.halted:
                     return "stopped"
-                if bad >= 4:
+                if bad >= (4 if depths else 7):     # at Sunstone a new try costs little
                     note("   the Angler quests don't work right now, leaving them")
                     return "skipped"
-                if not self.stand_by(self.ANGLER):
+                if not ready and not self.stand_by(self.ANGLER):
                     bad += 1
                     continue
-                holding = bool(want) and self.hand_out(want)
+                holding, ready = ready or bool(want) and self.hand_out(want), False
                 said = self.angler_talk(holding)
                 self.hold_rod()
                 rest = 0
@@ -1840,6 +1868,14 @@ class Night(ft.Traveler):
                     if name != want:
                         note("   the Angler wants: %s" % name)
                         want, tried = name, 0
+                        if not holding and self.hand_out(name):
+                            note("   there is one in the inventory already")
+                            ready = True            # it is in the hand now: straight back to him
+                            continue
+                    if not depths and row and row[2] == "The Depths":
+                        note("   he still wants a %s, and that only bites in The Depths" % want)
+                        problem(q, "the Angler still wants a %s from The Depths: catch one there and give it to him first" % want)
+                        return "skipped"
                     q["sky"] = {"night": "night", "day": "day"}.get(row[5].lower(), "") if row else ""
                     q["bait"] = setup.get("bait") or (row[3].split(",")[0].strip() if row else "")
                     if q["bait"] and q["bait"] != bait:
@@ -1856,6 +1892,9 @@ class Night(ft.Traveler):
                     return "skipped"
                 else:                               # nothing heard, or the fish wasn't in the hand
                     bad += 1
+                    if not depths:                  # maybe too far away, or something is between them
+                        place += 1
+                        self.beside(place)
                     if not want:
                         continue
                 if not self.stand_by(self.WATER):
@@ -1885,6 +1924,16 @@ class Night(ft.Traveler):
         finally:
             self.spot, self.routed = None, False
             self.on_deck = self.checked = False
+    def note_item(self, line):
+        """Keep count of what Ollie Otter brought, in otter_items.json."""
+        name = otter_item(line)
+        if not name:
+            return
+        got = read_json(OTTER, {})
+        got[name] = got.get(name, 0) + 1
+        write_json(OTTER, got)
+        note("   Ollie found: %s (%d so far)" % (name, got[name]))
+
     angler_spots, at_angler = {}, None
 
     def put_bait(self, bait):
@@ -1901,7 +1950,8 @@ class Night(ft.Traveler):
     def fish_freely(self, money, setup):
         """Fish without a quest, at a saved spot or on the deck. Returns "enough", "skipped" or "stopped"."""
         mine = fm.rod_profile(setup.get("rod") or "")       # what the setup leaves open, the rod's page says
-        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Lullaby buffs" if self.tuning else "Making money" if money else "Just fishing"}
+        q = {"rod": setup.get("rod") or "The rod you hold", "quest": "Lullaby buffs" if self.tuning else "Making money" if money else
+             "Ollie's items" if self.cfg.get("_items") else "Just fishing"}
         q.update({k: setup.get(k) or mine[k] for k in ("bait", "enchant", "sky")})
         note("== %s: %s" % (q["rod"], q["quest"]))
         if setup.get("rod"):
@@ -2341,7 +2391,7 @@ def load_plan(chosen):
     steps = read_json(PLAN, []) if mode == "lineup" else [{"do": mode, "setup": chosen.get("setup", "")}]
     out = []
     for step in steps:
-        if step.get("do") not in ("quests", "money", "fish", "buffs", "angler"):
+        if step.get("do") not in ("quests", "money", "fish", "items", "buffs", "angler"):
             continue
         mine = {} if step["do"] == "quests" else setups.get(step.get("setup"), {})
         out.append({"do": step["do"], "setup": mine, "spot": spots.get(mine.get("spot")), "until": step.get("until")})
@@ -2471,7 +2521,7 @@ def try_rods(n, which):
 
 def say_step(step):
     u = step.get("until") or {}
-    what = {"quests": "quests", "money": "making money", "fish": "just fishing", "buffs": "Lullaby buffs", "angler": "Angler quests"}[step["do"]]
+    what = {"quests": "quests", "money": "making money", "fish": "just fishing", "items": "Ollie's items", "buffs": "Lullaby buffs", "angler": "Angler quests"}[step["do"]]
     unit = {"fish": "%s fish", "minutes": "%s minutes", "quests": "%s quests", "money": "%s C$"}.get(u.get("what"))
     return what + (" for " + unit % format(int(u["n"]), ",") if unit and u.get("n") else "")
 
@@ -2502,6 +2552,7 @@ def run_plan(n, plan, only=None, going_on=False):
             for k, v in run_all(n, quests).items():
                 results.setdefault(k, []).extend(v)
         else:
+            n.cfg["_items"] = step["do"] == "items"
             r = n.angler(step["setup"]) if step["do"] == "angler" else n.free(step["do"] == "money", step["setup"], step["do"] == "buffs")
             n.tally()
             name = say_step({"do": step["do"]})

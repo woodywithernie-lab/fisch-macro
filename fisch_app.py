@@ -81,8 +81,10 @@ Mind these:
   catch (30% normally, 97% after a perfect one, says the wiki), so its share gives a second estimate.
 - The time a click needs to reach the game isn't recorded. It shows as the delay between mouse.csv and the bar turning.
 """
-MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("buffs", "Buffs"), ("angler", "Angler"), ("lineup", "Line-up")]
-DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("buffs", "Lullaby buffs"), ("angler", "Angler quests")]
+MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("items", "Items"), ("buffs", "Buffs"), ("angler", "Angler"),
+         ("lineup", "Line-up")]
+DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("items", "Ollie's items"), ("buffs", "Lullaby buffs"),
+        ("angler", "Angler quests")]
 UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
          ("quests", "this many quests"), ("money", "this many C$ earned")]
 CAMERA = [("steep", "Steeply down"), ("down", "Down at the water"), ("flat", "Slightly down"),
@@ -175,6 +177,7 @@ class Status(object):
         self.rod = self.quest = ""
         self.have = self.need = 0
         self.caught = self.lost = 0
+        self.items = ""                             # Ollie Otter's: "5 of 6"
         self.sky = ""
         self.doing = ""                             # what it is busy with, or waits for
         self.before_wait = ""                       # what it goes back to after waiting
@@ -231,6 +234,8 @@ class Status(object):
             self.doing = "Going to the water"
         elif s.startswith("mastery quests: "):
             self.mastery = int(re.findall(r"\d+", s)[0])
+        elif s.startswith("item: "):
+            self.items = " of ".join(re.findall(r"items (\d+) of (\d+)", s)[-1])
         elif s.startswith("tally: "):
             self.tally = s[7:]
         elif s.startswith(("sold: ", "not sold: ")):
@@ -867,7 +872,7 @@ class App(F.NSObject):
             self.status.line(text)
             self.log.append(text)
         self.status.caught = self.status.lost = 0
-        self.status.sky = self.status.doing = ""
+        self.status.sky = self.status.doing = self.status.items = ""
         self.new = self.looking = self.outcome = None   # a newer version, the search for it, what came of it
         self.looked, self.installing = 0.0, False
         self.repo = fu.info()["repo"]
@@ -917,9 +922,9 @@ class App(F.NSObject):
         self.p_state = label("Stopped", 12, 516, w, 20, 14, True)
         self.b_modes = []
         for i, (mode, title) in enumerate(MODES):
-            b = face(title, 4 + i * 33, 484, 32, 24, self, "mode:")
+            b = face(title, 6 + i % 4 * 49, 497 - i // 4 * 20, 46, 18, self, "mode:")
             b.setTag_(i)
-            b.size = 8
+            b.size = 9.5
             b.setAccessibilityLabel_("Mode: " + title)
             self.b_modes.append(b)
             v.addSubview_(b)
@@ -1900,6 +1905,7 @@ class App(F.NSObject):
             self.record, self.gone, self.why_ended = Record(), 0, ""
             self.reopened.clear()
             self.status.caught = self.status.lost = 0
+            self.status.items = ""
             self.status.doing = "Going to the water"
             self.place_panel()
             rods = trip.startswith("rods:")
@@ -2207,13 +2213,14 @@ class App(F.NSObject):
         self.p_state.setTextColor_(tint)
         set_text(self.p_doing, doing)
         rod, quest = s.rod or "No quest yet", s.quest
-        free = quest in ("Making money", "Just fishing", "Lullaby buffs", "Angler quests")
+        free = quest in ("Making money", "Just fishing", "Ollie's items", "Lullaby buffs", "Angler quests")
         mode = self.cfg["mode"]
         if not r.running() and not self.recover and (mode != "quests" or free):     # what Start will do
             rod = dict(MODES)[mode] if mode in ("quests", "lineup") else "Lullaby" if mode == "buffs" else self.cfg["setup"] or "The rod you hold"
             quest = ("%d step%s, one after the other" % (len(self.lineup), "" if len(self.lineup) == 1 else "s")
                      if mode == "lineup" else "Your quest list" if mode == "quests" else "Making money" if mode == "money"
-                     else "Lullaby buffs" if mode == "buffs" else "Angler quests" if mode == "angler" else "Just fishing")
+                     else "Lullaby buffs" if mode == "buffs" else "Angler quests" if mode == "angler" else
+                     "Ollie's items" if mode == "items" else "Just fishing")
             free = True
         set_text(self.p_rod, rod)
         set_text(self.p_quest, quest)
@@ -2227,7 +2234,8 @@ class App(F.NSObject):
         if self.p_bar.doubleValue() != share:
             self.p_bar.setDoubleValue_(share)
         set_text(self.p_fish, "%s C$, %s an hour" % tuple(short(number(g)) for g in money.groups()) if money else
-                 "Caught %d   Lost %d" % (s.caught, s.lost))
+                 ("Items %s  Fish %d" % (s.items, s.caught) + (", lost %d" % s.lost if s.lost else "") if s.items else
+                  "Caught %d   Lost %d" % (s.caught, s.lost)))
         set_text(self.p_sky, "Sky: " + s.sky if s.sky else "")
         k = self.cfg["hotkeys"]
         if not r.running():

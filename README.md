@@ -119,9 +119,10 @@ Hotbar the runner uses: 1 rod, 2 Equipment Bag, 3 Quest Book, 4 GPS, 5 Aurora To
 
 ### More than quests
 
-Four buttons at the top of the small panel choose what Start does: **Quests**, **Money**, **Fish** or **Line-up**.
+The buttons at the top of the small panel choose what Start does: **Quests**, **Money**, **Fish**, **Items**, **Buffs**, **Angler** or **Line-up**.
 Everything here is new in version 13. It was tested with pretend data, not yet in the real game.
 
+- **Items:** for the companion Ollie Otter. In about 3 of 10 reels he puts an item on the reel, with a small orange meter that fills while your bar is over it. In this mode the macro covers the fish and the item together. If the fish would be caught before the item is full, it leaves the fish for a moment, lets the progress run back and stays on the item. A rod with a bar about half as wide as the reel and no slashes or bursts works best. What he brought is counted in `otter_items.json`.
 - **Setups:** a rod, bait and spot saved together. Money and Fish use the setup you picked with *Use for Money and Fish*.
 - **Routes:** spots on other islands, and how to walk there. Take the boat or whistle to the island, type a name, press
   *Record the walk* and walk to the water with the GPS in your hand. Press Stop when you are there. Later the macro gets

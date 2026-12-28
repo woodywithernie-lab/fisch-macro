@@ -1657,6 +1657,8 @@ class Traveler(fm.Macro):
         way, took = 0, 0.0                          # the last stretch it walked
         for n, (tx, tz) in enumerate(points):
             final, swims = n == len(points) - 1, 0
+            onto = dry and final and n and math.dist(points[n - 1], FOOT) < 5      # from the foot onto the deck
+            goal = tx, tz
             while True:
                 if self.interrupted() == "stop" or time.time() > end:
                     self.why = "something was in the way" if stuck else "the walk took too long"
@@ -1687,6 +1689,9 @@ class Traveler(fm.Macro):
                     self.wrong_way(last, pos, way)
                 last = pos
                 trail.append(tuple(round(v) for v in pos[:3]))
+                # The jump up failed, and it is under the planks: back to the foot of the deck.
+                under = onto and pos[1] < self.sea + 2 and math.dist((pos[0], pos[2]), FOOT) > (9 if self.blurry else 6)
+                tx, tz = (FOOT if under else goal) if onto else (tx, tz)
                 dist = math.hypot(tx - pos[0], tz - pos[2])
                 print("   %s, %d studs to go%s" % (trail[-1], dist, ", stuck %d" % stuck if stuck else ""), flush=True)
                 close = (8 if self.blurry else near) if final else 14
@@ -1695,10 +1700,10 @@ class Traveler(fm.Macro):
                     # further off it ends up under the planks.
                     tx, tz = FOOT
                     dist, close = math.hypot(tx - pos[0], tz - pos[2]), 7 if self.blurry else 4
-                if dist < close:
+                if dist < close and not (onto and pos[1] < self.sea + 2):
                     break
                 swims = swims + 1 if pos[1] < self.sea else 0
-                if dry and swims >= (6 if final else 12):              # it can't climb out next to the deck
+                if dry and swims >= (6 if final and not onto else 12):              # it can't climb out next to the deck
                     print("   fell into the water, going back", flush=True)
                     self.why = "it fell into the water"
                     return trail
@@ -1777,6 +1782,7 @@ class Traveler(fm.Macro):
             if k not in air and lands(pts, k) > k:
                 edge[lands(pts, k)] = k - 1
                 air.update((j, lands(pts, k)) for j in range(k, lands(pts, k)))
+        wet = time.time()
         best, since = -1, time.time()               # the furthest point so far, and when it got there
         while self.interrupted() != "stop" and time.time() < end:
             box = self.can_reach(last, way, took, min(40, 8 + 4 * blind)) if self.soft and last else None
@@ -1804,6 +1810,16 @@ class Traveler(fm.Macro):
                 coming = True
             while i < n - 1 and self.at_point(pos, pts[i], 2.5 if i in jumps else 5):
                 i, stuck, went, coming, dives = i + 1, 0, 99, False, 0
+            if water and i < n - 1 and pts[i][1] <= water[1] + 4 and -20 < pos[1] - pts[i][1] < 0 \
+                    and math.hypot(pts[i][0] - pos[0], pts[i][2] - pos[2]) < 2.5:
+                i, stuck, went, coming, dives = i + 1, 0, 99, False, 0      # right below a point at the surface
+            if not water or pos[1] > water[1] + 4:
+                wet = time.time()
+            elif time.time() - wet > 150:           # the air lasts for about three minutes
+                self.slip = max(0, i - 1)
+                print("   too long in the water at point %d, out of here before the air runs out" % i, flush=True)
+                self.why = "it was in the water for too long"
+                return False
             if i > best:
                 best, since = i, time.time()
             elif time.time() - since > (100 if self.soft else 60):
@@ -1864,17 +1880,24 @@ class Traveler(fm.Macro):
                          and math.hypot(pts[k][0] - pos[0], pts[k][2] - pos[2]) < 60]
                 back += 1
                 print("   off the recorded way at point %d (%s)" % (i, "fell" if fell else "%d studs aside" % aside), flush=True)
-                wet = pos[1] < self.sea < min(here[1], to[1])       # there is no way up from the water
-                if wet or not reach or back > 4:
-                    self.why = ("it fell into the water" if wet else "it missed a jump or fell off the way" if fell
+                sunk = pos[1] < self.sea < min(here[1], to[1])      # there is no way up from the water
+                if sunk or not reach or back > 4:
+                    self.why = ("it fell into the water" if sunk else "it missed a jump or fell off the way" if fell
                                 else "it got off the recorded way")
                     return False
                 i, stuck, coming = min(reach, key=lambda k: math.dist(pts[k], pos[:3])), 0, True
                 here, to = pos[:3], pts[i]
                 dist = math.hypot(to[0] - pos[0], to[2] - pos[2])
             off = 0
+            if level is None and edge and i > min(edge) and pos[1] < min(here[1], to[1]) - 3:
+                level = min(here[1], to[1])         # past a jump and lower than you were: under water, up for air
+                if water and level > water[1] + 4:
+                    level = water[1]
+                else:
+                    water = i, level
             stuck = stuck + 1 if went < 1.5 else 0
-            if stuck >= 9:
+            past = bool(edge) and i > min(edge)     # past a jump into water
+            if stuck >= (30 if climbs and past else 9):
                 self.slip = max(0, i - 1)
                 print("   can't get past point %d" % i, flush=True)
                 self.why = "something was in the way"
@@ -1882,10 +1905,16 @@ class Traveler(fm.Macro):
             swims = level is not None and pos[1] < level + 2
             if swims and pos[1] < level - 4:
                 self.press("space", min(2.5, (level - pos[1]) / 12.0))
-            climb = dist < 12 and (to[1] > level + 4 if swims else stuck >= 3 and to[1] > pos[1] + 4)    # out of the water: one long push up and ahead
-            if climb:
-                to = next((p for p in pts[i:] if math.hypot(p[0] - to[0], p[2] - to[2]) > 6), to)
+            up = to[1] - pos[1]
+            dry = past and (not water or to[1] > water[1] + 4)
+            climb = dist < 12 and (to[1] > level + 4 if swims else stuck >= 3 and up > 4 or dry
+                                   and (up > 4 and dist < 2.5 or up > 7.5 and dist < 6))    # out of the water: one long push up and ahead
+            if climb:                               # where the walk goes on up there: a point right overhead has no direction
+                at = pos if past else to
+                to = next((p for p in pts[i:] if math.hypot(p[0] - at[0], p[2] - at[2]) > 6), to)
             way = bearing(to[0] - pos[0], to[2] - pos[2])
+            if climb and past:
+                way = (way + (0, 0, 30, 0, -30)[climbs % 5]) % 360
             turned = self.turn_to(way)
             if self.lost_direction(turned, way):
                 return False

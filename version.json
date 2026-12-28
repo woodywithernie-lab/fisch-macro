@@ -1,5 +1,5 @@
 {
- "version": 65,
+ "version": 66,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Angler quests: jumps off the ledge all the way into the water instead of getting stuck on the shelf below"
+ "notes": "Items mode for Ollie Otter: the macro collects his items while it fishes. Angler quests at Sunstone, and it climbs onto the harbour deck more reliably"
 }

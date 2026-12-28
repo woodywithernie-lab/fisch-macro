@@ -254,7 +254,7 @@ def find_marker(rows, scale):
 
 
 class Reading(object):
-    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red", "dark", "sure", "ends", "aims")
+    __slots__ = ("fish", "bar", "progress", "dim", "ink", "raw", "notes", "red", "dark", "sure", "ends", "aims", "item")
 
     def __init__(self, fish, bar, progress, dim=None):
         self.fish, self.bar, self.progress = fish, bar, progress
@@ -264,6 +264,7 @@ class Reading(object):
         self.notes, self.red = (), False    # see aria_strip()
         self.dark = None          # Remembrance's second fish, see pair_strip()
         self.sure, self.ends = 0, 0     # Noiseform: how many rows showed the fish; how many ends of the track were seen
+        self.item = None          # Ollie Otter's item, see item_look()
         self.aims = None          # Noiseform: [(place, time), ...] where the bar has to be, in track widths
         self.dim = dim       # bar edges while it is dimmed, see dim_bar()
 
@@ -395,6 +396,72 @@ def analyze_strip(rgb, w, h, scale, left, rows, prog_row, bright, track_w, known
     rd = Reading(fish, bar, progress, dim)
     rd.ink = ink
     return rd
+
+
+ITEM_UP, ITEM_WIDE = 0.0635, 0.112               # Ollie Otter's items: how high their meter is above the bar, how wide it is
+
+
+def item_look(rgb, w, h, scale, left, y, track_w, bar, fish):
+    """
+    Ollie Otter's item on the reel: a picture standing on the track. As soon as the bar touches
+    it, a small meter shows above it: orange on black, filling while the bar is over the item and
+    slowly emptying without it. rgb: a strip that begins at screen x `left`; y: the pixel row of
+    the bar's middle. Returns (x, how full the meter is, or None without a meter), or None.
+    """
+    wide, best = ITEM_WIDE * track_w * scale, None
+    for up in (ITEM_UP, ITEM_UP + 0.004, ITEM_UP - 0.004):
+        row_y = int(round(y - up * track_w * scale))
+        if not 0 <= row_y < h:
+            continue
+        row, i = _row(rgb, w, row_y), 0
+        over = _row(rgb, w, max(0, row_y - int(round(0.018 * track_w * scale))))
+
+        def orange(k, more):                        # and not just the scenery, which goes on above it
+            (r, g, b), q = row[k], over[k]
+            return r >= 195 - more and 105 <= g <= r - 24 and r - b >= 48 - more and g - b >= 20 - more \
+                and abs(r - q[0]) + abs(g - q[1]) + abs(b - q[2]) >= 40
+        while i < w:
+            if not orange(i, 0):
+                i += 1
+                continue
+            j = i
+            while j + 1 < w and orange(j + 1, 10):
+                j += 1
+            n, end = j - i + 1, int(i + wide)
+            rest = row[j + 3:min(w, end - 1)]
+            black = sum(1 for p in rest if max(p) <= 105)
+            if 2 * scale <= n <= 1.12 * wide and (n >= 0.86 * wide or rest and black >= 0.8 * len(rest)):
+                if best is None or n > best[1]:
+                    best = (i, n)
+            i = j + 1
+    if best is not None:
+        return left + (best[0] + wide / 2.0) / scale, min(1.0, best[1] / wide)
+    if bar is None:
+        return None
+    a, b = (bar[0] - left) * scale - 3 * scale, (bar[1] - left) * scale + 3 * scale
+    edge, lines = 0.012 * track_w * scale, []
+    for off in (-0.012, 0.0, 0.012):
+        lines.append(_row(rgb, w, min(h - 1, max(0, int(round(y + off * track_w * scale))))))
+    out = [i for i in range(int(edge), int(w - edge)) if not a <= i <= b
+           and (fish is None or abs(i - (fish - left) * scale) > 6 * scale)]
+    if len(out) < 0.06 * w:
+        return None
+    base = sorted(max(lines[1][i]) for i in out)[len(out) // 3]
+    if base > 110:                                  # not the dark track
+        return None
+    lit = [i for i in out if sum(1 for q in lines if max(q[i]) >= base + 45) >= 2]
+    runs = []
+    for i in lit:
+        if runs and i - runs[-1][1] <= 4 * scale:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    runs = [q for q in runs if 3 * scale <= q[1] - q[0] + 1 <= 0.16 * track_w * scale
+            and sum(1 for i in lit if q[0] <= i <= q[1]) >= 0.7 * (q[1] - q[0] + 1)]
+    if len(runs) != 1:
+        return None
+    x = (runs[0][0] + runs[0][1]) / 2.0
+    return left + x / scale, None
 
 
 def red_strip(rgb, w, h, scale, left, rows, prog_row, track_w):
@@ -2255,6 +2322,77 @@ class Metronome(object):
 BEAT_WORTH = 1.0                                    # a beat hit, against keeping the bar centred on the fish
 
 
+class ItemPlan(object):
+    """
+    Ollie Otter's items: what the bar has to cover right now. An item fills in a bit over four
+    seconds under the bar and loses little without it, so there is time. If the fish would be caught
+    first, the bar leaves it for a while, stays on the item and lets the progress run back.
+    """
+    HIGH, APART, LOW = 0.60, 0.50, 0.38             # leave the fish from here on (both in reach, too far apart); back to it here
+
+    def __init__(self, rates=None):
+        self.x = self.fill = None
+        self.seen = self.tries = 0                  # looks that showed an item; how often it left the fish
+        self.last, self.top, self.done, self.away = 0.0, 0.0, False, False
+        self.maybe, self.old = None, None
+        self.up, self.down, self.rate = 0.15, 0.12, 0.22        # a second: progress on the fish, off it, the item's meter
+        if rates:                                   # as measured in the reels before
+            self.up, self.down = rates
+        self.since = self.span = None
+
+    def measure(self, t, progress, bar, fish):
+        """How fast the progress goes up with the fish in the bar, and down without it."""
+        if progress is None or bar is None or fish is None or not 0.04 < progress < 0.96:
+            self.span = None
+            return
+        on = bar[0] <= fish <= bar[1]
+        if self.span is None or self.span[2] != on:
+            self.span = (t + 0.15, None, on)        # it takes a moment to turn round
+        elif t >= self.span[0]:
+            if self.span[1] is None:
+                self.span = (t, progress, on)
+            elif t - self.span[0] >= 0.5:
+                rate = (progress - self.span[1]) / (t - self.span[0])
+                if on and rate > 0.02:
+                    self.up += 0.3 * (min(1.0, rate) - self.up)
+                elif not on and rate < -0.01:
+                    self.down += 0.3 * (min(1.0, -rate) - self.down)
+                self.span = (t, progress, on)
+
+    def look(self, t, item, progress, bar, fish):
+        """item: (place in track widths, how full or None) or None. Returns "fish", "both" or "item"."""
+        self.measure(t, progress, bar, fish)
+        if item is not None and not self.done:
+            if self.x is None:
+                near = self.maybe is not None and abs(self.maybe[1] - item[0]) < 0.04 and t - self.maybe[0] < 0.5
+                if near:
+                    self.x, self.since = item[0], t
+                self.maybe = (t, item[0])
+            if self.x is not None and abs(self.x - item[0]) < 0.05:
+                self.x += 0.3 * (item[0] - self.x)
+                self.last, self.seen = t, self.seen + 1
+                if item[1] is not None and (self.fill is None or abs(item[1] - self.fill) < 0.25 or t - self.old[0] > 0.5):
+                    self.fill, self.old = item[1], (t, item[1])
+                    self.top = max(self.top, item[1])
+        if self.x is None or self.done:
+            self.away = False
+            return "fish"
+        if t - self.last > (0.25 if self.top >= 0.9 else 1.2):      # its meter goes away once it is full
+            self.done, self.away = True, False
+            return "fish"
+        if progress is None or bar is None or fish is None:
+            return "item" if self.away else "both"
+        need = (1.03 - (self.fill or 0.0)) / self.rate + 0.2
+        enough = (1.0 - progress) / self.up > 1.25 * need + 0.2
+        apart = abs(fish - self.x) > 0.88 * (bar[1] - bar[0])
+        if self.away:
+            if progress <= max(self.LOW, 0.12 + 1.3 * self.down) or enough and not apart:
+                self.away = False
+        elif progress >= (self.APART if apart else self.HIGH) and not (enough and not apart):
+            self.away, self.tries = True, self.tries + 1
+        return "item" if self.away else "fish" if apart else "both"
+
+
 class AdaptiveController(object):
     """
     Keeps the bar on the fish by predicting the bar's motion.
@@ -2290,6 +2428,7 @@ class AdaptiveController(object):
         self.action = False
         self.speeds = None                # bar and fish now, for the recording only
         self.track = None                 # (time, place, speed) at the last look, see update()
+        self.item = None                  # Ollie Otter: ("both" or "item", its place), see ItemPlan
         self.must = 1.0                   # how much more than a note a place counts: Noiseform's zones come first
         self.turn = self.again = None     # when the plan wants the button the other way round, and back
         self.beat, self.beat_used, self.beat_apart, self.low = None, [], 0.12, False     # Lullaby: see _beats()
@@ -2309,6 +2448,24 @@ class AdaptiveController(object):
             self.delay = delay
         for key in self.errs:
             self.errs[key] = 0.0 if key == (self.accel, self.delay) else 2e-5
+
+    def _item_cost(self, px, err):
+        """One step of the plan with an item on the track: err is how far the fish is from the bar's middle."""
+        way, half = self.item[0], self.half
+        off = abs(px - self.item[1])
+        cost = 0.1 * off * off
+        over = off - 0.8 * half
+        if over > 0:
+            cost += 0.12 * min(1.0, over / (0.15 * half)) + 2.0 * over * over + 0.3 * over
+        if way == "both":
+            over = err - 0.75 * half
+            if over > 0:                            # the fish comes first
+                cost += 0.3 * min(1.0, over / (0.2 * half)) + 4.0 * over * over + 0.5 * over
+        else:
+            over = 1.06 * half - err
+            if over > 0:                            # off the fish, or it is caught too soon
+                cost += 0.16 * min(1.0, over / (0.2 * half)) + 0.2 * over
+        return cost
 
     def _measure(self):
         """For a rod that flips: how hard holding pushes the bar right now (negative = left).
@@ -2705,6 +2862,9 @@ class AdaptiveController(object):
                         px, pv = hi, -self.BOUNCE * pv
                     ft = min(1.0, max(0.0, f + fv * min(lead + k * self.DT, 0.3)))
                     err = abs(px - ft)
+                    if self.item is not None:
+                        cost += self._item_cost(px, err)
+                        continue
                     over = err - 0.6 * self.half
                     cost += err * err + (25.0 * over * over if over > 0 else 0.0)
                 cost += 0.3 * pv * pv      # don't end up racing past the fish
@@ -3739,8 +3899,9 @@ class Macro(object):
         tw = right - left
         ro = max(2.0, ROW_OFF * tw)
         po = PROG_OFF * tw
-        top = y - ro - 1
-        hgt = po + ro + 4
+        up = 0.09 * tw if self.reeling and self.otter and not self.otter.done else ro + 1     # the item's meter is above the bar
+        top = y - up
+        hgt = po + up + 3
         shot, scale = self.scr.grab(left, top, tw, hgt)
         self.strip = shot
         rows = [int(round((y - ro - top) * scale)), int(round((y - top) * scale)),
@@ -3778,7 +3939,23 @@ class Macro(object):
             self.reds = 0
             if self.style == "red":
                 return red or Reading(None, None, None)
+        if rd is not None and up > ro + 1 and (rd.bar or rd.dim):
+            rd.item = item_look(shot.rgb, shot.size.width, h, scale, left, (y - top) * scale, tw, rd.bar or rd.dim, rd.fish)
         return rd
+
+    otter, item_rates = None, None                  # Ollie Otter's items: the plan for this reel, how fast this rod is
+    item_count = (0, 0)                             # how many showed up, how many it got
+
+    def tell_items(self, plan):
+        """One line about the item of this reel."""
+        seen, got = self.item_count
+        self.item_rates = (plan.up, plan.down)
+        if plan.x is None:
+            return
+        full = plan.done and plan.top >= 0.85 or plan.top >= 0.97
+        self.item_count = (seen + 1, got + full)
+        print("   item: %s, its meter got to %.0f%%, left the fish %d times (progress %+.0f%% a second on it, -%.0f%% off it) [items %d of %d]"
+              % ("got it" if full else "missed", 100 * plan.top, plan.tries, 100 * plan.up, 100 * plan.down, *self.item_count[::-1]), flush=True)
 
     def shake_visible(self):
         """True if a selected Shake button is on screen (checks the last spot first)."""
@@ -3905,6 +4082,7 @@ class Macro(object):
             up, low = max(up, tall[0] + 0.02), max(low, tall[1] + 0.02)
         self.scr.follow(left - 0.05 * tw, y - up * tw, 1.1 * tw, (up + low) * tw)
         start = last_seen = time.time()
+        plan = self.otter = ItemPlan(self.item_rates) if c.get("_items") and self.reel_kind() in ("", "flips") else None
         self.trace = [] if c.get("_trace") else None
         self.film, self.clicks = ([], []) if self.reel_kind() in ("ink", "glass") or c.get("_film") else (None, None)
         self.film_from, self.film_pics, self.film_held = start, [None] * 4, int(self.holding)
@@ -3979,6 +4157,8 @@ class Macro(object):
                         self.tell_beat(metro, last_seen - start)
                     if self.zone:
                         self.tell_noise()
+                    if plan is not None:
+                        self.tell_items(plan)
                     if looks:
                         self.tell_looks(looks, ctl)
                         self.tell_path(looks, ctl)
@@ -4056,6 +4236,11 @@ class Macro(object):
             else:
                 aims = notes.look(t0, rd.notes, rd.bar, rd.red) if notes else rd.aims
                 self.aria_gap = 0.18 if aims else 0.09
+                if plan is not None:
+                    place = lambda v: (v - left) / tw
+                    way = plan.look(t0, rd.item and (place(rd.item[0]), rd.item[1]), rd.progress,
+                                    (place(rd.bar[0]), place(rd.bar[1])), place(rd.fish))
+                    ctl.item = None if way == "fish" else (way, plan.x)
                 want = ctl.update(t0, rd.fish, rd.bar, now=time.time(), aims=aims)
             pressed = want and not self.holding
             self.hold(want)
@@ -4434,6 +4619,9 @@ class Macro(object):
                 line = self.catch_line((0.27, 0.685, 0.5, 0.115))       # its extra fish has a line of its own
                 self.tell_worth(line, stats)
             rest = time.time() + self.wait
+            if self.otter is not None and self.otter.x is not None and self.otter.top >= 0.5:
+                line = self.catch_line((0.27, 0.685, 0.5, 0.115))       # Ollie has a line of his own
+                self.note_item(line)
             if c.get("_lines") and not line and r == "caught":
                 line = self.catch_line()            # in the pause that is there anyway
             self.ended(r, stats, line)
@@ -4565,6 +4753,9 @@ class Macro(object):
     def catch_line(self, area=None):
         """Hook for fisch_travel.py: what the game says about the fish just caught."""
         return ""
+
+    def note_item(self, line):
+        """Hook for fisch_night.py: what Ollie Otter found, from the game's own words."""
 
     def says_caught(self):
         """Hook for fisch_travel.py, which can read the game's "You just caught a ..." line."""
