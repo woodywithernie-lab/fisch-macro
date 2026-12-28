@@ -476,7 +476,7 @@ def best_position(texts, last, box=None, low=110, high=265):
     """(x, y, z) that fits several unsure readings of the GPS line best, near `last`. A single
     reading of small print has wrong digits, but not the same ones each time. None if unsure."""
     box = box or (last[0] - 40, last[0] + 40, last[2] - 40, last[2] + 40)
-    spans = [range(int(box[0]), int(box[1]) + 1), range(low, high + 1), range(int(box[2]), int(box[3]) + 1)]
+    spans = [range(int(box[0]), int(box[1]) + 1), range(int(low), int(high) + 1), range(int(box[2]), int(box[3]) + 1)]
     MISS, sums, seen = 1.6, [dict.fromkeys(s, 0.0) for s in spans], [0, 0, 0]
     for text in texts:
         found = numbers(text)
@@ -1687,7 +1687,7 @@ class Traveler(fm.Macro):
         self.walked, self.here = True, last
         return trail
 
-    def trace(self, done, limit=1800):
+    def watch_walk(self, done, limit=1800):
         """Write down where you go while you play, until done(). It presses no keys.
         Returns [(seconds, x, y, z), ...] and when you jumped: [seconds, ...]"""
         out, leaps, last, at, odd = [], [], None, 0.0, None

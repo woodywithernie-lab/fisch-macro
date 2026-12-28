@@ -2344,7 +2344,7 @@ def record_walk(n):
         return
     print("TRACING", flush=True)
     start = at
-    seen, leaps = n.trace(over.is_set)
+    seen, leaps = n.watch_walk(over.is_set)
     last = tuple(seen[-1][1:4]) if seen else tuple(start[:3])
     at = n.where(last) if n.interrupted() != "stop" else None
     if not at and seen and n.interrupted() != "stop":       # then where you were last seen has to do

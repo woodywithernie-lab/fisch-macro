@@ -1,5 +1,5 @@
 {
- "version": 59,
+ "version": 60,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Walks can be recorded below sea level, as in The Depths, and the recorder keeps trying longer. Start closes the leaderboard and the quest list; with Quests the list stays open."
+ "notes": "Record the walk works now: it used to crash as soon as you could walk."
 }
