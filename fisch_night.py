@@ -290,6 +290,8 @@ RARITIES = ("trash", "common", "uncommon", "unusual", "rare", "legendary", "myth
 MOST_STARS = 60                                     # at one sale; more than that means something is off
 LOADING = (0.0, 0.82, 0.4, 0.14)                    # "Taking Too Long? Click Here To Skip!", bottom left
 TRACKER = (0.0, 0.085, 0.36, 0.36)                  # the tracked quests, top left
+FOLD = (0.314, 0.121)                               # the arrow beside them
+BOARD = (0.55, 0.05, 0.44, 0.16)                    # where the leaderboard's first line stands
 
 
 def count_in(text):
@@ -618,6 +620,29 @@ class Night(ft.Traveler):
             x, y, w, h = self.win
             self.mouse.position = (x + w * 0.5, y + h * 0.45)     # the pointer would cover the word
             time.sleep(0.8)
+
+    def clear_view(self, quests_too=True):
+        """Close the leaderboard and fold in the list of tracked quests. Both are open after joining."""
+        def aside():                                # the pointer would cover what is read
+            x, y, w, h = self.win
+            self.mouse.position = (x + w * 0.5, y + h * 0.45)
+            time.sleep(0.8)
+        for go in range(2):
+            board = self.find(r"^\W*pe[o0]p[il1]e\W*$", BOARD) if not self.interrupted() else None
+            if not board:
+                break
+            if go:
+                self.tap(48)                        # Tab: Roblox's own key for it
+            else:
+                self._click((board[1] - 0.016, board[2] - 0.022))
+            aside()
+        def listed():
+            return sum(bool(re.search(r"\d\s*/\s*\d+\W*$|^\W*(catch|obtain)\b", w[0], re.I)) for w in self.read(TRACKER, 2))
+        if quests_too and not self.interrupted() and listed() >= 3:
+            self._click(FOLD)
+            aside()
+            if not self.interrupted() and listed() >= 3:
+                note("   the quest list doesn't fold in")
 
     def daily_reward(self):
         """The first time you join each day, a window with a free reward covers the game. Claim it."""
@@ -1436,13 +1461,15 @@ class Night(ft.Traveler):
         except OSError:
             pass
 
-    def where(self):
-        """(x, y, z, facing) of where you stand, read until two looks agree. None if it can't."""
+    def where(self, near=None):
+        """(x, y, z, facing) of where you stand, read until two looks agree. None if it can't.
+        near: about where that is, if known; it can be read more often then."""
         if not (self.hold_slot("gps") or self.take("gps")):
             return None
         was = None
         for turn in range(14):
-            pos = self.soft_gps(None, -3000, 4000) if self.soft else self.gps()
+            pos = (self.soft_gps(near, near[1] - 40, near[1] + 40) if near else self.soft_gps(None, -3000, 4000)) \
+                if self.soft else self.gps()
             if pos and was and max(abs(a - b) for a, b in zip(pos, was)) < 2:
                 look = self.heading()
                 if look is not None:
@@ -2309,14 +2336,20 @@ def record_walk(n):
     """The app's "Record the walk": notes where you go, until the app sends the signal to finish."""
     over = threading.Event()
     signal.signal(signal.SIGUSR1, lambda *_: over.set())
-    at = n.where()                                  # takes the GPS out, and checks that it can be read
+    at, end = None, time.time() + 60                # some positions can't be read: a step to the side helps
+    while not at and time.time() < end and n.interrupted() != "stop":
+        at = n.where()                              # takes the GPS out, and checks that it can be read
     if not at:
         print("NO GPS", flush=True)
         return
     print("TRACING", flush=True)
     start = at
     seen, leaps = n.trace(over.is_set)
-    at = n.where() if n.interrupted() != "stop" else None
+    last = tuple(seen[-1][1:4]) if seen else tuple(start[:3])
+    at = n.where(last) if n.interrupted() != "stop" else None
+    if not at and seen and n.interrupted() != "stop":       # then where you were last seen has to do
+        look = n.heading()
+        at = last + (round(look if look is not None else start[3]),)
     if not at:
         print("NO GPS", flush=True)
         return
@@ -2542,11 +2575,13 @@ def main(argv):
         if what == "trip":
             n.stay = False
             n.set_hotbar()
+            n.clear_view()
             test_trip(n, argv[2])
             return
         if what == "try":
             n.stay = bool(isinstance(chosen, dict) and chosen.get("stay"))
             n.set_hotbar()
+            n.clear_view()
             n.check_buffs()
             if not n.to_water() and n.interrupted() != "stop" and not n.halted:
                 note("   couldn't get to the fishing spot, trying from here")
@@ -2555,6 +2590,8 @@ def main(argv):
             return
         if what in ("run", "hotbar"):
             n.set_hotbar(quests[0].get("find", quests[0]["rod"]) if first["do"] == "quests" and quests else None)
+            # quests read their counts from that list, so it stays open for them
+            n.clear_view(what == "run" and bool(plan) and all(s["do"] != "quests" for s in plan))
         n.spot = None if n.stay else first["spot"]
         if what == "run" and n.stay:
             note("   staying where you stand: no walking, no Merlin")

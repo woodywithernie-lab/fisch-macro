@@ -815,38 +815,40 @@ def read_compass(rows, middle, tops, least=10, ahead=10):
     return best if best and best[1] > least and best[2] > ahead else None
 
 
-def dot_layouts():
-    """{length: [layout, ...]} of all lines there can be, d for a digit."""
+def dot_layouts(sy=""):
+    """{length: [layout, ...]} of all lines there can be, d for a digit. sy: the height's minus sign."""
     out = {}
     for sx in ("-", ""):
         for nx in (1, 2, 3, 4):
             for ny in (2, 3):
                 for sz in ("-", ""):
                     for nz in (1, 2, 3, 4):
-                        s = sx + "d" * nx + ".d, " + "d" * ny + ".d, " + sz + "d" * nz + ".d | dd.d"
+                        s = sx + "d" * nx + ".d, " + sy + "d" * ny + ".d, " + sz + "d" * nz + ".d | dd.d"
                         out.setdefault(len(s), []).append(s)
     return out
 
 
 DOT_LAYOUTS = dot_layouts()
+DEEP_LAYOUTS = dot_layouts("-")             # below sea level: The Depths is at -700
+BOTH_LAYOUTS = {n: DOT_LAYOUTS.get(n, []) + DEEP_LAYOUTS.get(n, []) for n in sorted({*DOT_LAYOUTS, *DEEP_LAYOUTS})}
 
 
-def read_dots(rows, middle, top=3, at=None):
+def read_dots(rows, middle, top=3, at=None, layouts=DOT_LAYOUTS):
     """rows: brightness of the dots, rows[y][x], with the numbers' first row at `top`, give or take
     3; middle: the game's middle in them; at: where it was last time, looked at first. Returns
     ((x, y, z), how well it fits, least lead of a digit that matters over the next best one,
     where), or None if there is no such line."""
     if at:
-        got = read_dots_at(rows, middle, [at[0]], [at[1]])
+        got = read_dots_at(rows, middle, [at[0]], [at[1]], layouts)
         if got and got[1] > 0.6 and got[2] > 0.02:
             return got
-    return read_dots_at(rows, middle, range(max(3, top - 3), min(len(rows) - 9, top + 3) + 1), (-1, 0, 1))
+    return read_dots_at(rows, middle, range(max(3, top - 3), min(len(rows) - 9, top + 3) + 1), (-1, 0, 1), layouts)
 
 
-def read_dots_at(rows, middle, ys, dxs):
+def read_dots_at(rows, middle, ys, dxs, layouts=DOT_LAYOUTS):
     found = []
     for y in ys:
-        for n in DOT_LAYOUTS:
+        for n in layouts:
             for dx in dxs:
                 x = middle - 2 * n + 11 + dx
                 if x < 25 or x + DOT_STEP * n + 1 > len(rows[0]):
@@ -864,7 +866,7 @@ def read_dots_at(rows, middle, ys, dxs):
         for i in range(n):
             v, shapes = dot_cell(rows, x + DOT_STEP * i, y)
             fits.append({c: dot_fit(v, s) for c, s in shapes.items()})
-        for s in DOT_LAYOUTS[n]:
+        for s in layouts[n]:
             total, count, text, lead = 0.0, 0, "", 9.0
             for i, c in enumerate(s[:-7]):          # without the speed at the end
                 if c == " ":
@@ -1513,7 +1515,8 @@ class Traveler(fm.Macro):
             Quartz.CGRectMake(round(x + w / 2.0) - 200, round(y) + DOT_ROW - 6, 400, 19),
             Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageNominalResolution)
         rows = dot_rows(img)
-        got = read_dots(rows, 200, 6, self.dots_at) if rows and len(rows[0]) == 400 else None
+        layouts = DOT_LAYOUTS if low >= 0 else DEEP_LAYOUTS if high < 0 else BOTH_LAYOUTS
+        got = read_dots(rows, 200, 6, self.dots_at, layouts) if rows and len(rows[0]) == 400 else None
         if not got:
             return None
         pos, fits, lead, at = got

@@ -1360,7 +1360,7 @@ class App(F.NSObject):
             job["over"] = True
         threading.Thread(target=listen, daemon=True).start()
         self.tracing = job
-        self.w_note.setStringValue_("Getting the GPS out. Wait until it says you can walk.")
+        self.w_note.setStringValue_("Getting the GPS out. Wait until it says you can walk. If that takes long, take one step to the side.")
         self.refresh()
 
     @objc.python_method

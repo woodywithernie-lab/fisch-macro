@@ -1,5 +1,5 @@
 {
- "version": 58,
+ "version": 59,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "New Angler mode for The Depths: asks him, catches his fish and hands it in. Saturdays 11 to 12 New York time it fishes with the Masterline Rod at Sunstone. Pinion's Aria is under its notes earlier."
+ "notes": "Walks can be recorded below sea level, as in The Depths, and the recorder keeps trying longer. Start closes the leaderboard and the quest list; with Quests the list stays open."
 }
