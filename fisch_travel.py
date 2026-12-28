@@ -213,10 +213,49 @@ def trail_length(trail):
     return sum(math.dist(a[:3], b[:3]) for a, b in zip(trail, trail[1:]))
 
 
+def admin_left(now=None):
+    """Minutes left of the Saturday admin hour, 11 to 12 in New York. 0 at any other time."""
+    now = time.time() if now is None else now
+    try:
+        import datetime
+        import zoneinfo
+        t = datetime.datetime.fromtimestamp(now, zoneinfo.ZoneInfo("America/New_York"))
+        day, hour, minute, second = t.weekday(), t.hour, t.minute, t.second
+    except Exception:                               # no list of time zones: this Mac's own clock
+        t = time.localtime(now)
+        day, hour, minute, second = t.tm_wday, t.tm_hour, t.tm_min, t.tm_sec
+    return 60 - minute - second / 60.0 if day == 5 and hour == 11 else 0
+
+
+def angler_says(words):
+    """What the Angler is saying, from the texts on the screen: ("job",), ("want", fish, place), ("have", fish),
+    ("wait", seconds), ("where", fish): it isn't in your hand, ("done",), ("gone",), or None."""
+    text = re.sub(r"\s+", " ", " ".join(words)).replace("\u2019", "'")
+    m = re.search(r"come back in\W*(\d+)", text, re.I)
+    if m or re.search(r"any new jobs", text, re.I):
+        return ("wait", int(m.group(1)) if m else 120)
+    if re.search(r"went extinct", text, re.I):
+        return ("gone",)
+    m = re.search(r"hold out the (.+?) so I can", text, re.I)
+    if m:
+        return ("where", m.group(1).strip())
+    m = re.search(r"need you to find an? (.+?) in (.+?)\s*[.!]", text + ".", re.I)
+    if m:
+        return ("want", m.group(1).strip(), m.group(2).strip())
+    if re.search(r"\b(?:beautiful|good) work\b|look at (?:her|this ol)|think you'?d get it|for another job", text, re.I):
+        return ("done",)
+    m = re.search(r"did you get the ([^?.]+?)\s*\?", text, re.I)
+    if m:
+        return ("have", m.group(1).strip())
+    return ("job",) if re.search(r"have a job for you|what'?s the job", text, re.I) else None
+
+
 def way_to(spot):
     """The steps to a saved spot, as Night.go() takes them. After them it walks the rest. With a
     recorded walk they lead to where that begins."""
     way = spot.get("way") or ""
+    if spot.get("cove"):
+        return ["cove"]
     if spot.get("trail"):
         x, y, z = spot["trail"][0][:3]
         if not way and math.dist((x, y, z), MERLIN) < 45:

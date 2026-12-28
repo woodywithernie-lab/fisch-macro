@@ -280,6 +280,7 @@ PROBLEMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "problems.tx
 DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quests_done.json")
 PLAN = os.path.join(HERE, "lineup.json")            # the app's line-up: what to do, one after the other
 PLAN_AT = os.path.join(HERE, "lineup_at.json")      # how far it is, in case the game has to be opened anew
+FISH = os.path.join(HERE, "fisch_fish.json")
 SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
 ROD_TEST = os.path.join(HERE, "rod_test.json")     # how each rod did in the rod test
 CASH = (0.84, 0.93, 0.16, 0.06)                     # your C$, bottom right
@@ -342,6 +343,13 @@ HOTBAR = {2: "equipment bag", 3: "quest book", 4: "gps", 5: "aurora totem", 7: "
 
 
 LOOKALIKE = str.maketrans("\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u043c\u0442\u043a\u0456", "aeopcyxmtki")   # Cyrillic
+
+
+def fish_named(said, fish):
+    """The fish from the list whose name comes closest to what was read, as its row. None if none is close."""
+    names = {plain(f[0]): f for f in fish}
+    near = difflib.get_close_matches(plain(said), list(names), 1, 0.8)
+    return names[near[0]] if near else None
 
 
 def has_name(text, name):
@@ -1633,6 +1641,214 @@ class Night(ft.Traveler):
         finally:
             self.tuning = None
 
+    # --- the Angler in The Depths
+    ANGLER, WATER = "Angler", "Angler water"        # the two spots it needs, from the Routes page
+    COVE = (1376, -614, 2464)                       # the Inn Keeper in Crystal Cove: the home point
+    COOLDOWN = 120
+    MOST_TRIES = 150                                # catches for one fish, then look what the Angler says
+
+    def cove(self):
+        """To The Depths: the whistle works from Crystal Cove, and a Conception Conch leads there."""
+        if self.whistle("Vertigo", "The Depths"):
+            return True
+        if self.interrupted() == "stop" or not self.use_item("conception conch"):
+            return False
+        for push in range(3):                       # the portal opens at your feet
+            time.sleep(4)
+            if self.interrupted() == "stop":
+                return False
+            if self.whistle("Vertigo", "The Depths"):
+                return True
+            self.press("w", 0.25)
+        note("   the conch didn't lead to Crystal Cove. Is the home point set there?")
+        return False
+
+    def angler_talk(self, holding):
+        """Talk to the Angler. ("want", fish), ("wait", seconds), ("done",), ("missing", fish) or None."""
+        def hears(wait, *but):
+            end, was = time.time() + wait, None
+            while time.time() < end and self.interrupted() != "stop":
+                now = ft.angler_says([t for t, _, _ in self.read(ft.MERLIN_TALK)])
+                if now and now[0] not in but and now == was:        # two looks have to agree
+                    return now
+                was = now
+                time.sleep(0.15)
+            return None
+        for _ in range(3):
+            self.press("e", 0.1)
+            said = hears(6)
+            if said or self.interrupted() == "stop":
+                break
+        if said and said[0] == "job":
+            if not self.say_to(r"what'?s the job"):
+                return None
+            said = hears(8, "job")
+        if not said:
+            return None
+        if said[0] == "want":
+            return said[:2]
+        if said[0] == "have":
+            if not holding:
+                self.say_to(r"not yet", 6)
+                return ("want", said[1])
+            if not self.say_to(r"yeah\W|here it is"):
+                return None
+            now = hears(8, "have", "job")
+            if now and now[0] == "where":
+                self.say_to(r"never\s?mind", 6)
+                return ("missing", said[1])
+            return ("done",) if now and now[0] in ("done", "wait") else None
+        return said
+
+    def hand_out(self, fish):
+        """Hold one of these fish that isn't starred. Any worth more than you want to keep is starred first."""
+        if not self.open_items():
+            return False
+        rule, ok = "favorited:no," + fish.lower(), False
+        for _ in range(3):
+            dear = self.count(rule + ",price:>=%d" % self.keep_over) if self.keep_over else 0
+            if not dear:
+                break
+            self.star_first()
+        if dear == 0 and self.count(rule):
+            if has_name(" ".join(w[0] for w in self.read((0.185, 0.485, 0.082, 0.115), 2)), fish):
+                self._click(fm.FIRST_ITEM)
+                time.sleep(0.6)
+                ok = True
+        self.put_away()
+        return ok and self.interrupted() != "stop"
+
+    def stand_by(self, spot):
+        """To the Angler or to the water near him: the few steps between them, or first the whole way."""
+        water = self.angler_spots[self.WATER]
+        trail, was, self.at_angler = water.get("trail") or [], self.at_angler, None
+        self.on_deck = self.checked = False
+        if not was:
+            self.spot = self.angler_spots[self.ANGLER]
+            if not self.to_spot():
+                return False
+            was = self.ANGLER
+        s = self.spot = self.angler_spots[spot]
+        if was != spot:
+            way, ys = trail if spot == self.WATER else trail[::-1], [p[1] for p in trail] + [s["y"]]
+            self.heights, self.sea = (min(ys) - 60, max(ys) + 90), min(ys) - 30
+            try:
+                if way:
+                    ok = self.follow(way)
+                else:
+                    self.walk([(s["x"], s["z"])])
+                    ok = self.walked
+            finally:
+                del self.heights, self.sea
+            if not ok:
+                return False
+        self.on_deck = True                         # so the last steps know about where it is
+        self.on_deck = self.checked = bool(self.at_spot())
+        self.at_angler = spot if self.on_deck else None
+        return self.on_deck
+
+    def angler(self, setup):
+        """One quest of the Angler after the other: ask him, fish until it has the fish, hand it in."""
+        rod = setup.get("rod") or "The rod you hold"
+        note("== %s: Angler quests" % rod)
+        spots = {s.get("name"): s for s in read_json(SETUPS, {}).get("spots", [])}
+        missing = [n for n in (self.ANGLER, self.WATER) if n not in spots]
+        if missing or self.stay:
+            note("Error: %s" % ("switch off Fish where I stand for Angler quests" if self.stay else
+                                "record the spot%s %s on the Routes page first" % ("s" * (len(missing) > 1), " and ".join(missing))))
+            return "skipped"
+        self.angler_spots = {n: dict(spots[n], cove=True) for n in (self.ANGLER, self.WATER)}
+        self.at_angler, fish = None, read_json(FISH, {}).get("fish", [])
+        q = {"rod": rod, "quest": "Angler quests", "bait": setup.get("bait") or ""}
+        if setup.get("rod"):
+            q["find"] = max((w.strip() for w in re.findall(r"[a-z0-9' ]+", rod.lower())), key=len, default="")
+            if self.equip(q) is None:
+                return "stopped" if self.interrupted() == "stop" else "skipped"
+        self.routed, self.learned, self.bites = True, None, []
+        self.wait = float(self.cfg["after_catch_wait_seconds"])
+        self.surge_tries, self.no_charge, self.dry = 0, False, 0
+        want, bait, bad, given, tried = None, None, 0, 0, 0
+        try:
+            while not self.enough():
+                if self.interrupted() == "stop" or self.halted:
+                    return "stopped"
+                if bad >= 4:
+                    note("   the Angler quests don't work right now, leaving them")
+                    return "skipped"
+                if not self.stand_by(self.ANGLER):
+                    bad += 1
+                    continue
+                holding = bool(want) and self.hand_out(want)
+                said = self.angler_talk(holding)
+                self.hold_rod()
+                rest = 0
+                if said and said[0] == "done":
+                    given, want, tried, bad, rest = given + 1, None, 0, 0, self.COOLDOWN
+                    note("   the Angler took it: %d quests handed in" % given)
+                elif said and said[0] == "want":
+                    row = fish_named(said[1], fish)
+                    name = row[0] if row else said[1]
+                    if name != want:
+                        note("   the Angler wants: %s" % name)
+                        want, tried = name, 0
+                    q["bait"] = setup.get("bait") or (row[3].split(",")[0].strip() if row else "")
+                    if q["bait"] and q["bait"] != bait:
+                        self.put_bait(q["bait"])
+                        bait = q["bait"]
+                    if tried >= 4 * self.MOST_TRIES:
+                        note("   no %s in %d catches" % (want, tried))
+                        problem(q, "couldn't catch the Angler's %s" % want)
+                        return "skipped"
+                elif said and said[0] == "wait":
+                    rest = said[1]
+                elif said and said[0] == "gone":
+                    note("   his fish went extinct, he has no other job")
+                    return "skipped"
+                else:                               # nothing heard, or the fish wasn't in the hand
+                    bad += 1
+                    if not want:
+                        continue
+                if not self.stand_by(self.WATER):
+                    bad += 1
+                    continue
+                self.recharge()
+                until, caught = time.time() + rest, 0
+                self.cfg["_lines"], self.cfg["_want"] = True, want
+                try:
+                    while self.interrupted() != "stop" and not self.halted and not self.stranded:
+                        before = self.caught
+                        got, lost = self.fish(q, 3 if rest else 20)
+                        caught, tried = caught + got, tried + got
+                        if want and got < 20 and got + lost > 0 and self.got_wanted:
+                            note("   got the %s after %d catches" % (want, tried))
+                            break
+                        if got + lost == 0:
+                            bad += 1
+                            break
+                        if (rest and time.time() >= until) or (want and caught >= self.MOST_TRIES) or self.enough():
+                            break
+                finally:
+                    self.cfg["_lines"], self.cfg["_want"] = False, None
+                self.tally()
+                if self.stranded:
+                    self.at_angler, self.stranded, bad = None, False, bad + 1
+            return "enough"
+        finally:
+            self.spot, self.routed = None, False
+            self.on_deck = self.checked = False
+    angler_spots, at_angler = {}, None
+
+    def put_bait(self, bait):
+        """Another bait, with the same rod."""
+        if self.open_bag() and self.type_in(BAIT_SEARCH, bait):
+            go = self.find(EQUIP, BAIT_CARD) if plain(bait) in plain(self.text(BAIT_CARD)) else None
+            if go:
+                self._click(go[1:])
+                time.sleep(1.0)
+            else:
+                note("   no %s bait to put on, keeping what is on" % bait)
+        self.put_away()
+
     def fish_freely(self, money, setup):
         """Fish without a quest, at a saved spot or on the deck. Returns "enough", "skipped" or "stopped"."""
         mine = fm.rod_profile(setup.get("rod") or "")       # what the setup leaves open, the rod's page says
@@ -1943,6 +2159,9 @@ class Night(ft.Traveler):
                 ok = self.whistle(*rest.split(":", 1))
             elif kind == "deck":
                 ok = ft.Traveler.home(self)
+            elif kind == "cove":
+                self.leave_seat()
+                ok = self.cove()
             elif kind == "mirror":                  # the walk begins right where the Mystic Mirror lands
                 ok = self.mystic()
                 if ok and self.buffs_due():
@@ -2057,6 +2276,9 @@ def write_json(path, data):
         note("   couldn't write %s: %s" % (os.path.basename(path), e))
 
 
+ADMIN_ROD = "Masterline Rod"
+
+
 def load_plan(chosen):
     """[{"do": "quests" / "money" / "fish", "setup": {...}, "spot": {...}, "until": {...}}, ...] from
     the app's settings. A setup or spot that is gone counts as none."""
@@ -2064,10 +2286,13 @@ def load_plan(chosen):
     setups = {s.get("name"): s for s in saved.get("setups", [])}
     spots = {s.get("name"): s for s in saved.get("spots", [])}
     mode = chosen.get("mode", "quests")
+    if os.environ.get("FISCH_MODE") == "admin":     # Saturday's admin hour: see the app
+        return [{"do": "fish", "setup": {"name": ADMIN_ROD, "rod": ADMIN_ROD}, "spot": None,
+                 "until": {"what": "minutes", "n": max(0.01, ft.admin_left())}}]
     steps = read_json(PLAN, []) if mode == "lineup" else [{"do": mode, "setup": chosen.get("setup", "")}]
     out = []
     for step in steps:
-        if step.get("do") not in ("quests", "money", "fish", "buffs"):
+        if step.get("do") not in ("quests", "money", "fish", "buffs", "angler"):
             continue
         mine = {} if step["do"] == "quests" else setups.get(step.get("setup"), {})
         out.append({"do": step["do"], "setup": mine, "spot": spots.get(mine.get("spot")), "until": step.get("until")})
@@ -2191,9 +2416,9 @@ def try_rods(n, which):
 
 def say_step(step):
     u = step.get("until") or {}
-    what = {"quests": "quests", "money": "making money", "fish": "just fishing", "buffs": "Lullaby buffs"}[step["do"]]
+    what = {"quests": "quests", "money": "making money", "fish": "just fishing", "buffs": "Lullaby buffs", "angler": "Angler quests"}[step["do"]]
     unit = {"fish": "%s fish", "minutes": "%s minutes", "quests": "%s quests", "money": "%s C$"}.get(u.get("what"))
-    return what + (" for " + unit % format(u["n"], ",") if unit and u.get("n") else "")
+    return what + (" for " + unit % format(int(u["n"]), ",") if unit and u.get("n") else "")
 
 
 def run_plan(n, plan, only=None, going_on=False):
@@ -2206,6 +2431,8 @@ def run_plan(n, plan, only=None, going_on=False):
             continue
         n.step_no, was = i, n.spot
         n.begin(step["until"], saved if i == first else None)
+        if os.environ.get("FISCH_MODE") == "admin":
+            n.step_no = None                        # the line-up it interrupts keeps its place
         n.keep_place()
         if len(plan) > 1:
             note("   line-up %d of %d: %s" % (i + 1, len(plan), say_step(step)))
@@ -2220,7 +2447,7 @@ def run_plan(n, plan, only=None, going_on=False):
             for k, v in run_all(n, quests).items():
                 results.setdefault(k, []).extend(v)
         else:
-            r = n.free(step["do"] == "money", step["setup"], step["do"] == "buffs")
+            r = n.angler(step["setup"]) if step["do"] == "angler" else n.free(step["do"] == "money", step["setup"], step["do"] == "buffs")
             n.tally()
             name = say_step({"do": step["do"]})
             if r == "skipped":
@@ -2306,7 +2533,7 @@ def main(argv):
     awake = fm.keep_awake()
     results = {}
     first = plan[0] if plan else {"do": "quests", "setup": {}, "spot": None}
-    if again and plan:                              # go on where the line-up was
+    if again and plan and os.environ.get("FISCH_MODE") != "admin":      # go on where the line-up was
         first = plan[min(int(read_json(PLAN_AT, {}).get("at", 0)), len(plan) - 1)]
     try:
         if what == "rods":
@@ -2333,7 +2560,7 @@ def main(argv):
             note("   staying where you stand: no walking, no Merlin")
         elif what == "run":
             n.check_buffs()
-        if what == "run" and not n.to_water():
+        if what == "run" and first["do"] != "angler" and not n.to_water():
             note("   couldn't get to the fishing spot, trying from here")
         if what == "check":
             for q in quests:
@@ -2341,7 +2568,7 @@ def main(argv):
                     break
                 note("%s: %s -> %s" % (q["rod"], q["quest"], n.progress(q, stay=q is not quests[-1])))
         elif what == "run":
-            results = run_plan(n, plan, argv[2] if len(argv) > 2 else None, again)
+            results = run_plan(n, plan, argv[2] if len(argv) > 2 else None, again and os.environ.get("FISCH_MODE") != "admin")
     except KeyboardInterrupt:
         note("Stopped by Ctrl-C.")
     finally:

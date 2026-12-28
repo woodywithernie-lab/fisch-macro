@@ -1643,6 +1643,7 @@ def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
 
 class Notes(object):
     """Pinion's Aria: follows the falling notes and tells when and where each will land."""
+    TOUCH = (0.08, 0.0)                             # how far above the track's middle it may count, in track widths
     SPEED = 0.78                                    # track widths per second, until it has seen them fall
 
     def __init__(self, left, right, speed=None):
@@ -1708,8 +1709,14 @@ class Notes(object):
             keep.append(n)
         self.live = keep
         # Only what has been seen falling: letters and lights stay where they are.
-        return sorted(((n[0], self.lands(n)) for n in keep if self.falls(n)
-                       or (len(n[1]) == 1 and n[1][0][1] > 0.5 and not any(abs(q - n[0]) < 0.05 for q in self.still))), key=lambda q: q[1])
+        real = [n for n in keep if self.falls(n)
+                or (len(n[1]) == 1 and n[1][0][1] > 0.5 and not any(abs(q - n[0]) < 0.05 for q in self.still))]
+        # Be there from when it may touch the bar's upper edge until it reaches the middle.
+        out = []
+        for n in real:
+            due, v = self.lands(n), self.fall(n) or self.speed
+            out += [(n[0], w) for w in [due - up / v for up in self.TOUCH] if w > t or w >= due]
+        return sorted(out, key=lambda q: q[1])
 
 
 def locate_reel(rgb, w, h, scale, bright=236):
@@ -4168,8 +4175,17 @@ class Macro(object):
                  " (at %s s)" % ", ".join("%.1f" % (r - start) for r in notes.reds) if notes.reds else "",
                  notes.speed, " ".join("%.1f%s" % (n[1] - start, "" if n[2] else "x(%.2f from %.1f high, %d looks, bar %.2f)" % (n[0], n[5], n[4], n[6]))
                                         for n in notes.done)), flush=True)
+        # When a note really counts: the bar turns red right after one that was missed.
+        late = []
+        for r in notes.reds:
+            near = min(notes.done, key=lambda n: abs(r - n[1]), default=None)
+            if near and abs(r - near[1]) < 0.45:
+                late.append("%+.2f%s" % (r - near[1], " (I thought it was a hit)" if near[2] else ""))
+        if late:
+            print("   red came %s s after the note's expected landing" % ", ".join(late), flush=True)
 
     # --- logging
+    got_wanted = False                              # the last fish is the one the Angler wants
     counted_for, reel_over = None, 0.0              # the rod these numbers belong to; when the last reel ended
     casts = 0
     ends = {}                                       # how they ended: {what: how many}
@@ -4415,6 +4431,8 @@ class Macro(object):
             if c.get("_lines") and not line and r == "caught":
                 line = self.catch_line()            # in the pause that is there anyway
             self.ended(r, stats, line)
+            wanted = c.get("_want")                 # the Angler's fish
+            got_it = self.got_wanted = r == "caught" and wanted and re.sub(r"[^a-z]", "", wanted.lower()) in re.sub(r"[^a-z]", "", line.lower())
             if self.film:
                 self.keep_film(r, stats, self.catch_line() if r == "caught" else "")
             if self.trace:
@@ -4428,6 +4446,8 @@ class Macro(object):
                   flush=True)
             if c["announce_each_catch"]:
                 say(c, ("Caught %d." % self.caught) if r == "caught" else "Lost one.")
+            if got_it:
+                break
             if goal and self.caught >= goal:
                 say(c, "Goal reached: %d catches." % self.caught)
                 break

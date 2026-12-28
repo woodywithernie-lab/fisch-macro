@@ -81,8 +81,8 @@ Mind these:
   catch (30% normally, 97% after a perfect one, says the wiki), so its share gives a second estimate.
 - The time a click needs to reach the game isn't recorded. It shows as the delay between mouse.csv and the bar turning.
 """
-MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("buffs", "Buffs"), ("lineup", "Line-up")]
-DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("buffs", "Lullaby buffs")]
+MODES = [("quests", "Quests"), ("money", "Money"), ("fish", "Fish"), ("buffs", "Buffs"), ("angler", "Angler"), ("lineup", "Line-up")]
+DOES = [("quests", "Quests"), ("money", "Make money"), ("fish", "Just fish"), ("buffs", "Lullaby buffs"), ("angler", "Angler quests")]
 UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minutes", "this many minutes"),
          ("quests", "this many quests"), ("money", "this many C$ earned")]
 CAMERA = [("steep", "Steeply down"), ("down", "Down at the water"), ("flat", "Slightly down"),
@@ -96,7 +96,7 @@ TRACE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "trace"]
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
-    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down",
+    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down", "saturday": True,
     "mode": "quests", "setup": "",
     "sell": False, "sell_every": 100, "keep_over": 100000, "keep": "relic",
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
@@ -570,7 +570,7 @@ class Runner(object):
     def __init__(self, command=None):
         self.command = command or RUN
         self.child, self.lines, self.stopping = None, collections.deque(), 0.0
-        self.paused = False
+        self.paused, self.extra = False, {}         # extra: for the Saturday hour
 
     def running(self):
         return self.child is not None and self.child.poll() is None
@@ -580,6 +580,8 @@ class Runner(object):
             return False
         env = dict(os.environ)
         env.pop("FISCH_REJOINED", None)
+        env.pop("FISCH_MODE", None)
+        env.update(self.extra)
         if rejoined:                                # it first waits until the game has loaded
             env["FISCH_REJOINED"] = "1"
         for sig in (signal.SIGUSR1, signal.SIGUSR2):
@@ -915,9 +917,9 @@ class App(F.NSObject):
         self.p_state = label("Stopped", 12, 516, w, 20, 14, True)
         self.b_modes = []
         for i, (mode, title) in enumerate(MODES):
-            b = face(title, 5 + i * 39, 484, 38, 24, self, "mode:")
+            b = face(title, 4 + i * 33, 484, 32, 24, self, "mode:")
             b.setTag_(i)
-            b.size = 9
+            b.size = 8
             b.setAccessibilityLabel_("Mode: " + title)
             self.b_modes.append(b)
             v.addSubview_(b)
@@ -1724,10 +1726,11 @@ class App(F.NSObject):
                             350, 304, 236, 40, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True))
         v.addSubview_(button("Use the original keys", 146, 254, 180, 26, self, "resetKeys:"))
         self.key_note = label("Click a button, then press the new keys. They work in every app.",
-                              16, 218, 570, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
+                              340, 250, 250, 34, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
         v.addSubview_(self.key_note)
-        v.addSubview_(label("Options", 16, 196, 300, 20, 14, True))
-        for y, key, does, text in ((174, "speak", "speak:", "Say out loud when it starts, pauses or stops"),
+        v.addSubview_(label("Options", 16, 218, 300, 20, 14, True))
+        for y, key, does, text in ((196, "saturday", "saturday:", "Saturdays 11 to 12 New York time: Masterline Rod at Sunstone"),
+                             (174, "speak", "speak:", "Say out loud when it starts, pauses or stops"),
                              (152, "on_top", "onTop:", "Keep the small panel above other windows"),
                              (130, "boosts", "boosts:", "Recharge Merlin's Luck and Lure buffs when they run out"),
                              (108, "reopen", "reopen:", "Open Fisch again if it closes during a run"),
@@ -1900,7 +1903,7 @@ class App(F.NSObject):
             self.status.doing = "Going to the water"
             self.place_panel()
             rods = trip.startswith("rods:")
-            r.start(command=self.trip_command[:-1] + ["try", trip[5:]] if rods else self.trip_command + [trip] if trip else None)
+            r.start(self.going_on, command=self.trip_command[:-1] + ["try", trip[5:]] if rods else self.trip_command + [trip] if trip else None)
             self.testing = bool(trip)
             self.say("Rod test started" if rods else "Test trip started" if trip else "Macro started")
         elif what == "pause":
@@ -1911,10 +1914,47 @@ class App(F.NSObject):
                 self.status.paused = r.paused
                 self.say("Paused" if r.paused else "Going on")
         elif r.running():
+            if not self.switching:                  # you pressed Stop yourself
+                self.end_saturday()
             r.stop()
         else:
             self.say("Not running")
         self.refresh()
+
+    # --- Saturdays, 11 to 12 in New York: the admin hour
+    saturday, saturday_day, switching, going_on, went_well = "", "", False, False, False
+
+    @objc.python_method
+    def end_saturday(self):
+        self.saturday, self.runner.extra = "", {}
+
+    @objc.python_method
+    def saturday_step(self, now):
+        """While the macro runs, that hour goes to the Masterline Rod at Sunstone. Then it takes up again what
+        it was doing. It never starts by itself when the macro is off, because then you may be playing."""
+        r, left = self.runner, ft.admin_left()
+        if self.recover or self.joining or self.leaving:
+            return
+        if not self.saturday:
+            today = time.strftime("%Y-%m-%d")
+            if left > 3 and now and self.cfg["saturday"] and self.saturday_day != today and self.status.ready \
+                    and not (r.paused or r.stopping or self.testing or self.tracing or self.cfg["stay"]):
+                self.saturday, self.saturday_day, self.switching = "begin", today, True
+                self.do("stop")
+                self.switching = False
+                self.say("Saturday admin hour")
+        elif self.saturday == "begin" and not now:
+            self.saturday, r.extra, self.went_well = "on", {"FISCH_MODE": "admin"}, False
+            self.do("start")
+            if not r.running():
+                self.end_saturday()
+        elif self.saturday == "on" and not now:
+            well = self.went_well                   # over by itself, not by F10 or an error
+            self.end_saturday()
+            if well:
+                self.going_on = self.cfg["mode"] == "lineup"
+                self.do("start")
+                self.going_on = False
 
     def tick_(self, _):
         r, new = self.runner, 0
@@ -1922,6 +1962,8 @@ class App(F.NSObject):
         while r.lines:
             text = r.lines.popleft()
             before = self.status.paused
+            if "Night runner finished." in text:
+                self.went_well = "stopped:" not in text
             self.status.line(text)
             if self.status.paused != before:        # F8 was pressed: the macro did it by itself
                 r.paused = self.status.paused
@@ -1948,6 +1990,7 @@ class App(F.NSObject):
                 self.show_setups()
                 self.w_note.setStringValue_(self.status.doing[:1].upper() + self.status.doing[1:])
         self.was_running = now
+        self.saturday_step(now)
         if self.joining:
             self.join_step()
         if self.placing and self.placing["said"] is not None:
@@ -2164,13 +2207,13 @@ class App(F.NSObject):
         self.p_state.setTextColor_(tint)
         set_text(self.p_doing, doing)
         rod, quest = s.rod or "No quest yet", s.quest
-        free = quest in ("Making money", "Just fishing", "Lullaby buffs")
+        free = quest in ("Making money", "Just fishing", "Lullaby buffs", "Angler quests")
         mode = self.cfg["mode"]
         if not r.running() and not self.recover and (mode != "quests" or free):     # what Start will do
             rod = dict(MODES)[mode] if mode in ("quests", "lineup") else "Lullaby" if mode == "buffs" else self.cfg["setup"] or "The rod you hold"
             quest = ("%d step%s, one after the other" % (len(self.lineup), "" if len(self.lineup) == 1 else "s")
                      if mode == "lineup" else "Your quest list" if mode == "quests" else "Making money" if mode == "money"
-                     else "Lullaby buffs" if mode == "buffs" else "Just fishing")
+                     else "Lullaby buffs" if mode == "buffs" else "Angler quests" if mode == "angler" else "Just fishing")
             free = True
         set_text(self.p_rod, rod)
         set_text(self.p_quest, quest)
@@ -2443,6 +2486,10 @@ class App(F.NSObject):
         self.cfg["stay"] = bool(sender.state())
         self.save()
         self.show_buffs()
+
+    def saturday_(self, sender):
+        self.cfg["saturday"] = bool(sender.state())
+        self.save()
 
     def enchant_(self, sender):
         self.cfg["enchant"] = bool(sender.state())

@@ -1,5 +1,5 @@
 {
- "version": 57,
+ "version": 58,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Finds the Noiseform's reel again after losing its height, and times its zones by the warning sign too. Counts every cast and how it ended, and catches where the fish never left the bar. Long runs no longer stop while fish still bite. Trips check the boat's button, the direction and the arrival."
+ "notes": "New Angler mode for The Depths: asks him, catches his fish and hands it in. Saturdays 11 to 12 New York time it fishes with the Masterline Rod at Sunstone. Pinion's Aria is under its notes earlier."
 }
