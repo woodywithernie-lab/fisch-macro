@@ -1702,8 +1702,8 @@ class Night(ft.Traveler):
                 time.sleep(0.15)
             return None
         self.face(self.angler_spots[self.ANGLER]["facing"])     # the other way a wall keeps the camera close
-        for _ in range(4):
-            self.press("o", 0.7)                    # the closer the camera, the bigger his words: they run off the screen
+        for out in (0.75, 0.9, 1.05, 0.65):            # too close and his words run off the screen, too far and they are tiny
+            self.set_zoom(out)
             self.press("e", 0.1)
             said = hears(5)
             if said or self.interrupted() == "stop":
@@ -1805,7 +1805,8 @@ class Night(ft.Traveler):
             note("Error: %s" % ("switch off Fish where I stand for Angler quests" if self.stay else
                                 "record the spot%s %s on the Routes page first" % ("s" * (len(missing) > 1), " and ".join(missing))))
             return "skipped"
-        self.angler_spots = {n: dict(spots[n], cove=True) for n in (self.ANGLER, self.WATER)}
+        self.angler_spots = {n: dict(spots[n], cove=True, trail=ft.no_loops(spots[n].get("trail") or []))
+                             for n in (self.ANGLER, self.WATER)}
         self.at_angler, fish = None, read_json(FISH, {}).get("fish", [])
         q = {"rod": rod, "quest": "Angler quests", "bait": setup.get("bait") or ""}
         if setup.get("rod"):
@@ -1865,7 +1866,6 @@ class Night(ft.Traveler):
                 self.cfg["_lines"], self.cfg["_want"] = True, want
                 try:
                     while self.interrupted() != "stop" and not self.halted and not self.stranded:
-                        before = self.caught
                         got, lost = self.fish(q, 3 if rest else 20)
                         caught, tried = caught + got, tried + got
                         if want and got < 20 and got + lost > 0 and self.got_wanted:

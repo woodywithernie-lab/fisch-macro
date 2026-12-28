@@ -202,6 +202,21 @@ def thin(seen, leaps=(), slack=2.0):
     return [[round(v, 1) for v in pts[j][1:]] + [1 if j in hops else 0] for j in sorted(keep)]
 
 
+def no_loops(trail):
+    """The same walk without the loops where you came back to almost the same place, as when you look for the best spot."""
+    out, i = [], 0
+    while i < len(trail):
+        out.append(trail[i])
+        for j in range(len(trail) - 1, i + 1, -1):
+            a, b, way = trail[i], trail[j], trail[i:j + 1]
+            if math.hypot(a[0] - b[0], a[2] - b[2]) < 9 and all(abs(p[1] - a[1]) < 1.5 for p in way) \
+                    and not any(p[3] for p in way[:-1] if len(p) > 3) and trail_length(way) > 2 * math.dist(a[:3], b[:3]):
+                i = j - 1
+                break
+        i += 1
+    return out
+
+
 def off_line(p, a, b):
     """(how far p is from the stretch a-b, how far along it, 0 to 1). For points of any size."""
     d = [v - u for u, v in zip(a, b)]
