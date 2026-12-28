@@ -1,5 +1,5 @@
 {
- "version": 69,
+ "version": 70,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Items mode: ignores orange flickers that look like an item's meter for a moment"
+ "notes": "Items mode: a meter that never fills isn't an item; the macro leaves it alone"
 }

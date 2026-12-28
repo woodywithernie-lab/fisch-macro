@@ -2344,6 +2344,8 @@ class ItemPlan(object):
         self.before = None
         self.good = self.fish = None                # last believable progress and fish, and when
         self.other, self.gone = None, False         # a meter somewhere else; not seen for a while
+        self.rose, self.under, self.marks = False, 0.0, []      # its meter fills: a real item; how long the bar was on it, and what the meter showed
+        self.off, self.fakes = 0.0, []              # how long it wasn't; (place, until when to leave it alone)
         self.trace = []
 
     def measure(self, t, progress, bar, fish):
@@ -2381,8 +2383,36 @@ class ItemPlan(object):
             self.trace.append((t, progress, self.fill if t - self.last < 0.2 else None, mode))
         return mode
 
+    def proof(self, t, item, bar):
+        """A real item's meter fills steadily under the bar. One that only jumps about is scenery: leave it alone."""
+        dt = min(0.2, t - self.before)
+        if not bar[0] + 0.02 <= self.x <= bar[1] - 0.02:
+            self.off += dt
+            if self.off > 1.0:                      # it has run back since: start again
+                self.under, self.marks = 0.0, []
+            return
+        self.off = 0.0
+        self.under += dt
+        if item is not None and item[1] is not None and abs(item[0] - self.x) < 0.05:
+            self.marks.append((self.under, item[1]))
+        if self.under < 1.7:
+            return
+        early = sorted(f for u, f in self.marks if u <= 0.7)
+        late = sorted(f for u, f in self.marks if u >= self.under - 0.7)
+        if len(early) >= 3 and len(late) >= 3:
+            if late[len(late) // 2] >= early[len(early) // 2] + 0.11 and late[len(late) // 4] >= early[len(early) // 2] + 0.05:
+                self.rose = True
+                return
+        elif self.under < 3.0:                      # not seen often enough to tell
+            return
+        self.fakes.append((self.x, t + (3.0 if len(self.fakes) < 1 else 99.0)))
+        self.x = self.fill = self.old = self.hint = None
+        self.sure, self.lately, self.top, self.under, self.marks = False, [], 0.0, 0.0, []
+
     def decide(self, t, item, progress, bar, fish):
         steady = 0
+        if item is not None and any(abs(q[0] - item[0]) < 0.06 and t < q[1] for q in self.fakes):
+            item = None
         if item is not None and not self.done:
             if item[1] is not None:
                 self.meters += 1
@@ -2395,6 +2425,7 @@ class ItemPlan(object):
                     self.other = o = (o[0], o[1] + 1) if o is not None and abs(o[0] - item[0]) < 0.03 else (item[0], 1)
                     if o[1] >= 3:
                         self.x, self.fill, self.old, self.top, self.other = item[0], None, None, 0.0, None
+                        self.rose, self.under, self.marks = False, 0.0, []
             elif self.x is None and not any(abs(q - item[0]) < 0.08 for q in self.no):
                 h = self.hint                       # without a meter it may be a scrap of the bar or the fish
                 if h is None or abs(h[1] - item[0]) > 0.02 or t - h[2] > 0.3:
@@ -2415,6 +2446,8 @@ class ItemPlan(object):
             if self.touch > 0.6 or t - self.since > 4.0:    # the bar is on it and no meter: nothing there
                 self.no.append(self.x)
                 self.x = self.hint = None
+        if self.sure and not self.rose and self.x is not None and bar is not None and self.before is not None:
+            self.proof(t, item, bar)
         self.before = t
         if self.x is None or self.done:
             self.away = False
@@ -3997,9 +4030,15 @@ class Macro(object):
         """One line about the item of this reel."""
         seen, got = self.item_count
         self.item_rates, self.item_full = (plan.up, plan.down), True
+        if plan.fakes:
+            print("   a meter that didn't fill, left alone: at " + ", ".join("%.2f" % q[0] for q in plan.fakes), flush=True)
+            self.item_full = None
         if not plan.sure:
             return
         full = plan.done and plan.top >= 0.85 or plan.top >= 0.97
+        if not full and not plan.rose:              # its meter never filled: too short to tell, or none at all
+            self.item_full = None                   # not counted, unless the catch says so
+            return
         self.item_count, self.item_full = (seen + 1, got + full), bool(full)
         print("   item: %s, its meter got to %.0f%%, left the fish %d times (progress %+.0f%% a second on it, -%.0f%% off it) [items %d of %d]"
               % ("got it" if full else "missed", 100 * plan.top, plan.tries, 100 * plan.up, 100 * plan.down, *self.item_count[::-1]), flush=True)
@@ -4671,10 +4710,10 @@ class Macro(object):
                 line = self.catch_line((0.27, 0.685, 0.5, 0.115))       # its extra fish has a line of its own
                 self.tell_worth(line, stats)
             rest = time.time() + self.wait
-            if self.otter is not None and self.otter.x is not None and self.otter.top >= 0.3:
+            if self.otter is not None and (self.otter.x is not None and self.otter.top >= 0.3 or self.item_full is None):
                 line = self.catch_line((0.27, 0.685, 0.5, 0.115))       # Ollie has a line of his own
                 if self.note_item(line) and not self.item_full:      # the game says so: its meter was just hard to see
-                    self.item_count, self.item_full = (self.item_count[0], self.item_count[1] + 1), True
+                    self.item_count, self.item_full = (self.item_count[0] + (self.item_full is None), self.item_count[1] + 1), True
                     print("   item: got it after all [items %d of %d]" % self.item_count[::-1], flush=True)
             if c.get("_lines") and not line and r == "caught":
                 line = self.catch_line()            # in the pause that is there anyway
