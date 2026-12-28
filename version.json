@@ -1,5 +1,5 @@
 {
- "version": 70,
+ "version": 71,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Items mode: a meter that never fills isn't an item; the macro leaves it alone"
+ "notes": "Items mode visits Sunstone's Angler in between: he gets the fish he asks for, never a starred or rare one. How often is under Settings. The fish now stays in the hand when it is handed in"
 }

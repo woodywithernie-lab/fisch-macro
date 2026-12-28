@@ -89,6 +89,7 @@ UNTIL = [("", "it's finished, or I stop it"), ("fish", "this many fish"), ("minu
          ("quests", "this many quests"), ("money", "this many C$ earned")]
 CAMERA = [("steep", "Steeply down"), ("down", "Down at the water"), ("flat", "Slightly down"),
           ("level", "Straight ahead"), ("own", "Leave it as it is")]
+ANGLER_EVERY = [(0, "Never"), (2, "Every 2 minutes"), (5, "Every 5 minutes"), (10, "Every 10 minutes"), (20, "Every 20 minutes")]
 LEFT = 6.0                                          # seconds between leaving the game and joining it again
 BUFFS = os.path.join(HERE, "buffs.json")
 RUN = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "run"]
@@ -99,7 +100,7 @@ ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
     "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down", "saturday": True,
-    "mode": "quests", "setup": "",
+    "mode": "quests", "setup": "", "angler_every": 2,
     "sell": False, "sell_every": 100, "keep_over": 100000, "keep": "relic",
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
 }
@@ -178,6 +179,7 @@ class Status(object):
         self.have = self.need = 0
         self.caught = self.lost = 0
         self.items = ""                             # Ollie Otter's: "5 of 6"
+        self.angler = 0                             # quests handed in to him while farming those
         self.sky = ""
         self.doing = ""                             # what it is busy with, or waits for
         self.before_wait = ""                       # what it goes back to after waiting
@@ -236,6 +238,10 @@ class Status(object):
             self.mastery = int(re.findall(r"\d+", s)[0])
         elif s.startswith("item: "):
             self.items = " of ".join(re.findall(r"items (\d+) of (\d+)", s)[-1])
+        elif s.startswith("over to the Angler"):
+            self.doing = "Visiting the Angler"
+        elif s.startswith("the Angler took it: "):
+            self.angler = int(re.findall(r"\d+", s)[0])
         elif s.startswith("tally: "):
             self.tally = s[7:]
         elif s.startswith(("sold: ", "not sold: ")):
@@ -873,6 +879,7 @@ class App(F.NSObject):
             self.log.append(text)
         self.status.caught = self.status.lost = 0
         self.status.sky = self.status.doing = self.status.items = ""
+        self.status.angler = 0
         self.new = self.looking = self.outcome = None   # a newer version, the search for it, what came of it
         self.looked, self.installing = 0.0, False
         self.repo = fu.info()["repo"]
@@ -1713,7 +1720,7 @@ class App(F.NSObject):
         v.addSubview_(label("Hotkeys", 16, 386, 300, 20, 14, True))
         self.key_buttons = {}
         for i, (name, text) in enumerate(ACTIONS):
-            y = 352 - 32 * i
+            y = 326 - 30 * i
             v.addSubview_(label(text, 16, y + 4, 130, 18, 13))
             b = button("", 150, y, 150, 26, self, "record:")
             b.setTag_(i)
@@ -1729,9 +1736,16 @@ class App(F.NSObject):
         v.addSubview_(self.c_camera)
         v.addSubview_(label("Set after every arrival at the water. A change counts from the next Start.",
                             350, 304, 236, 40, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True))
-        v.addSubview_(button("Use the original keys", 146, 254, 180, 26, self, "resetKeys:"))
+        v.addSubview_(label("Items mode: fish for Sunstone's Angler", 350, 288, 250, 18, 12.5, True))
+        self.c_angler = popup([t for _, t in ANGLER_EVERY], 346, 258, 200, "How often to hand the Angler a fish in Items mode")
+        self.c_angler.selectItemAtIndex_([k for k, _ in ANGLER_EVERY].index(self.cfg["angler_every"])
+                                         if self.cfg["angler_every"] in dict(ANGLER_EVERY) else 1)
+        self.c_angler.setTarget_(self)
+        self.c_angler.setAction_("anglerEvery:")
+        v.addSubview_(self.c_angler)
+        v.addSubview_(button("Use the original keys", 146, 237, 180, 26, self, "resetKeys:"))
         self.key_note = label("Click a button, then press the new keys. They work in every app.",
-                              340, 250, 250, 34, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
+                              16, 353, 310, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
         v.addSubview_(self.key_note)
         v.addSubview_(label("Options", 16, 218, 300, 20, 14, True))
         for y, key, does, text in ((196, "saturday", "saturday:", "Saturdays 11 to 12 New York time: Masterline Rod at Sunstone"),
@@ -1905,7 +1919,7 @@ class App(F.NSObject):
             self.record, self.gone, self.why_ended = Record(), 0, ""
             self.reopened.clear()
             self.status.caught = self.status.lost = 0
-            self.status.items = ""
+            self.status.items, self.status.angler = "", 0
             self.status.doing = "Going to the water"
             self.place_panel()
             rods = trip.startswith("rods:")
@@ -2223,9 +2237,13 @@ class App(F.NSObject):
                      "Ollie's items" if mode == "items" else "Just fishing")
             free = True
         set_text(self.p_rod, rod)
-        set_text(self.p_quest, quest)
+        farming = quest == "Ollie's items" and bool(s.items)
+        set_text(self.p_quest, quest + ": " + s.items if farming else quest)
         money = re.search(r"([\d,]+) C\$ earned \(([\d,]+)", s.tally) if free else None
-        set_text(self.p_count, (s.tally.split(" min")[0] + " min" if s.tally else "") if free else "%d of %d" % (s.have, s.need) if s.need else "Count not read yet")
+        spent = s.tally.split(" min")[0] + " min" if s.tally else ""
+        if farming and s.angler:                    # the fish are counted in the next line anyway
+            spent = ", ".join(spent.split(" fish, ")[1:] + ["Angler quests %d" % s.angler])
+        set_text(self.p_count, spent if free else "%d of %d" % (s.have, s.need) if s.need else "Count not read yet")
         share = s.have / float(s.need) if s.need and not free else 0.0
         for b, (name, _) in zip(self.b_modes, MODES):
             b.wear("pill", PICKED if name == mode else CARD)
@@ -2234,8 +2252,7 @@ class App(F.NSObject):
         if self.p_bar.doubleValue() != share:
             self.p_bar.setDoubleValue_(share)
         set_text(self.p_fish, "%s C$, %s an hour" % tuple(short(number(g)) for g in money.groups()) if money else
-                 ("Items %s  Fish %d" % (s.items, s.caught) + (", lost %d" % s.lost if s.lost else "") if s.items else
-                  "Caught %d   Lost %d" % (s.caught, s.lost)))
+                 "Caught %d   Lost %d" % (s.caught, s.lost))
         set_text(self.p_sky, "Sky: " + s.sky if s.sky else "")
         k = self.cfg["hotkeys"]
         if not r.running():
@@ -2505,6 +2522,10 @@ class App(F.NSObject):
 
     def camera_(self, sender):
         self.cfg["camera"] = CAMERA[max(0, sender.indexOfSelectedItem())][0]
+        self.save()
+
+    def anglerEvery_(self, sender):
+        self.cfg["angler_every"] = ANGLER_EVERY[max(0, sender.indexOfSelectedItem())][0]
         self.save()
 
     def reopen_(self, sender):
