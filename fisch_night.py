@@ -1695,15 +1695,17 @@ class Night(ft.Traveler):
         def hears(wait, *but):
             end, was = time.time() + wait, None
             while time.time() < end and self.interrupted() != "stop":
-                now = ft.angler_says([t for t, _, _ in self.read(ft.MERLIN_TALK)])
+                now = ft.angler_says([t for t, _, _ in self.read(ft.ANGLER_TALK)])
                 if now and now[0] not in but and now == was:        # two looks have to agree
                     return now
                 was = now
                 time.sleep(0.15)
             return None
-        for _ in range(3):
+        self.face(self.angler_spots[self.ANGLER]["facing"])     # the other way a wall keeps the camera close
+        for _ in range(4):
+            self.press("o", 0.7)                    # the closer the camera, the bigger his words: they run off the screen
             self.press("e", 0.1)
-            said = hears(6)
+            said = hears(5)
             if said or self.interrupted() == "stop":
                 break
         if said and said[0] == "job":
@@ -1716,7 +1718,7 @@ class Night(ft.Traveler):
             return said[:2]
         if said[0] == "have":
             if not holding:
-                self.say_to(r"not yet", 6)
+                self.say_to(r"n[o0]t\s?[yv]et", 6)
                 return ("want", said[1])
             if not self.say_to(r"yeah\W|here it is"):
                 return None
@@ -1757,7 +1759,14 @@ class Night(ft.Traveler):
             was = self.ANGLER
         s = self.spot = self.angler_spots[spot]
         if was != spot:
-            way, ys = trail if spot == self.WATER else trail[::-1], [p[1] for p in trail] + [s["y"]]
+            way = trail if spot == self.WATER else self.way_up()
+            if way is None:                         # too steep to walk back: the whole way again
+                self.spot = s
+                if not self.to_spot():
+                    return False
+                self.at_angler = spot
+                return True
+            ys = [p[1] for p in way] + [s["y"], water["y"]]
             self.heights, self.sea = (min(ys) - 60, max(ys) + 90), min(ys) - 30
             try:
                 if way:
@@ -1773,6 +1782,18 @@ class Night(ft.Traveler):
         self.on_deck = self.checked = bool(self.at_spot())
         self.at_angler = spot if self.on_deck else None
         return self.on_deck
+
+    def way_up(self):
+        """From the water back to the Angler: along the end of the walk to him if that passes by here, else the
+        walk to the water backwards. None if that would lead up a drop."""
+        to, down, w = [self.angler_spots[n].get("trail") or [] for n in (self.ANGLER, self.WATER)] + [self.angler_spots[self.WATER]]
+        near = [i for i, p in enumerate(to) if math.hypot(p[0] - w["x"], p[2] - w["z"]) < 25 and abs(p[1] - w["y"]) < 5]
+        if near:
+            return [[w["x"], w["y"], w["z"], 0]] + to[near[-1]:]
+        for a, b in zip(down, down[1:]):
+            if a[1] - b[1] > max(6, math.hypot(a[0] - b[0], a[2] - b[2])):
+                return None
+        return [list(p[:3]) + [0] for p in down[::-1]]
 
     def angler(self, setup):
         """One quest of the Angler after the other: ask him, fish until it has the fish, hand it in."""
@@ -1818,6 +1839,7 @@ class Night(ft.Traveler):
                     if name != want:
                         note("   the Angler wants: %s" % name)
                         want, tried = name, 0
+                    q["sky"] = {"night": "night", "day": "day"}.get(row[5].lower(), "") if row else ""
                     q["bait"] = setup.get("bait") or (row[3].split(",")[0].strip() if row else "")
                     if q["bait"] and q["bait"] != bait:
                         self.put_bait(q["bait"])

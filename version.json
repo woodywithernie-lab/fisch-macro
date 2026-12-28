@@ -1,5 +1,5 @@
 {
- "version": 60,
+ "version": 61,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Record the walk works now: it used to crash as soon as you could walk."
+ "notes": "Angler quests: reads what he wants from further away, walks back up to him from the water, and makes it night for fish that bite at night."
 }

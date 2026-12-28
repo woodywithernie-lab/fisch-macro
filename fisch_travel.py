@@ -45,6 +45,7 @@ TOP_UP_HOURS = 1.0                          # at Merlin anyway: fill up whatever
 BUFF_ICONS = (0.0, 0.70, 0.185, 0.27)      # bottom left: "Lucky V" and "Lure IV" are Merlin's
 BUFF_NAMES = {"luck": r"l[uv]c[kr]y\s*v\b", "lure": r"l[uv]re\s*[il1|]v\b"}
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_settings.json")
+ANGLER_TALK = (0.0, 0.07, 1.0, 0.68)        # his question can be anywhere across the screen
 MERLIN_TALK = (0.3, 0.15, 0.69, 0.6)        # his words and the answers: wide, for they are drawn
 ANSWERS = (0.38, 0.2, 0.61, 0.55)           # bigger the closer the camera is
 BOOST_WORDS = {"luck": r"[li1|]uck", "lure": r"[li1|]ure"}
@@ -230,6 +231,7 @@ def admin_left(now=None):
 def angler_says(words):
     """What the Angler is saying, from the texts on the screen: ("job",), ("want", fish, place), ("have", fish),
     ("wait", seconds), ("where", fish): it isn't in your hand, ("done",), ("gone",), or None."""
+    words = [w for w in words if not re.search(r"here it is|n[o0]t\s?[yv]et|never\s?mind", w, re.I)]     # your answers
     text = re.sub(r"\s+", " ", " ".join(words)).replace("\u2019", "'")
     m = re.search(r"come back in\W*(\d+)", text, re.I)
     if m or re.search(r"any new jobs", text, re.I):
@@ -244,7 +246,7 @@ def angler_says(words):
         return ("want", m.group(1).strip(), m.group(2).strip())
     if re.search(r"\b(?:beautiful|good) work\b|look at (?:her|this ol)|think you'?d get it|for another job", text, re.I):
         return ("done",)
-    m = re.search(r"did you get the ([^?.]+?)\s*\?", text, re.I)
+    m = re.search(r"did you get the ([^?.\[\]]+?)\s*\?", text, re.I)
     if m:
         return ("have", m.group(1).strip())
     return ("job",) if re.search(r"have a job for you|what'?s the job", text, re.I) else None
