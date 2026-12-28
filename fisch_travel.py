@@ -1176,6 +1176,10 @@ class Traveler(fm.Macro):
             return False
         if self.hold_slot(name):
             return True
+        if name in self.known_slots and self.hold_unread(name):
+            print("   can't read %s in the hotbar, took it from its usual slot" % name, flush=True)
+            self.unreadable.discard(name)           # next time it may be readable again
+            return True
         if self.walking:                            # in first person the game keeps the pointer in the middle
             self.set_zoom()
             try:

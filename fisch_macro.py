@@ -2982,6 +2982,12 @@ SLOT_STEP = 0.0690                    # from one hotbar slot to the next
 FIRST_ITEM = (0.224, 0.543)
 SECOND_ITEM = (0.293, 0.543)
 CLOSE_BTN = (0.811, 0.388)
+SORT_BTNS = (0.055, 0.482, 0.060, 0.202)   # the inventory's sort buttons, on its left side
+SORT_COLOURS = (                      # where each one begins in there, and how much of its colour a dot has
+    (0.00, lambda r, g, b: min(g, b) - r),            # Weight: cyan
+    (0.42, lambda r, g, b: min(r - g, 2 * (g - b))),  # Rarity: orange
+    (0.63, lambda r, g, b: min(r, b) - g),            # Name: pink
+    (0.84, lambda r, g, b: g - max(r, b)))            # Value: green
 SURGE_SECONDS = 600                   # how long a Sparkling or Shiny Totem lasts
 OPEN_WATER = (0.62, 0.35)
 
@@ -4601,16 +4607,21 @@ class Macro(object):
             time.sleep(0.2)
 
     def inventory_open(self):
-        """True if the red X button of the inventory is showing."""
+        """True if the inventory is showing: its Weight, Rarity, Name and Value buttons, each in its
+        own colour. (The red X alone won't do: red leaves or a red sky behind it look the same.)"""
         x, y, w, h = self.win
-        shot, _ = self.scr.grab(x + w * (CLOSE_BTN[0] - 0.02), y + h * (CLOSE_BTN[1] - 0.025),
-                                w * 0.04, h * 0.05)
-        rgb, n = shot.rgb, shot.size.width * shot.size.height
-        red = 0
-        for i in range(0, 3 * n, 3):
-            other = max(rgb[i + 1], rgb[i + 2])
-            red += rgb[i] - other > 40 and rgb[i] > 1.8 * other     # real red, not brown wood
-        return 0.03 * n <= red <= 0.35 * n          # a thin outline and an X, not a red sky
+        left, top, wide, high = SORT_BTNS
+        shot, _ = self.scr.grab(x + w * left, y + h * top, w * wide, h * high)
+        rgb, iw, ih = shot.rgb, shot.size.width, shot.size.height
+        for start, colour in SORT_COLOURS:
+            rows = range(int(ih * start), min(ih, int(ih * (start + 0.155))))
+            hits = 0
+            for j in rows:
+                for i in range(j * iw * 3, (j + 1) * iw * 3, 3):
+                    hits += colour(rgb[i], rgb[i + 1], rgb[i + 2]) > 14
+            if hits < 0.06 * iw * len(rows):
+                return False
+        return True
 
     def _slot_filled(self, spot):
         """Is there an item box at this inventory spot? (an empty panel is flat and dark)"""

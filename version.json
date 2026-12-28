@@ -1,5 +1,5 @@
 {
- "version": 63,
+ "version": 64,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Recorded walks can go through deep water: it swims up, along the way and climbs out at the other side."
+ "notes": "Finds things in the hotbar in The Depths again: red leaves are no longer taken for an open inventory."
 }
