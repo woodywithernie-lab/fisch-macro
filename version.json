@@ -1,5 +1,5 @@
 {
- "version": 68,
+ "version": 69,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Items mode: keeps hold of an item when its meter is hard to see, and counts what the game says"
+ "notes": "Items mode: ignores orange flickers that look like an item's meter for a moment"
 }

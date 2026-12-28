@@ -2334,7 +2334,7 @@ class ItemPlan(object):
         self.x = self.fill = None
         self.seen = self.tries = 0                  # looks that showed an item; how often it left the fish
         self.last, self.top, self.done, self.away = 0.0, 0.0, False, False
-        self.maybe, self.old = None, None
+        self.lately, self.old = [], None
         self.up, self.down, self.rate = 0.15, 0.12, 0.22        # a second: progress on the fish, off it, the item's meter
         if rates:                                   # as measured in the reels before
             self.up, self.down = rates
@@ -2382,18 +2382,19 @@ class ItemPlan(object):
         return mode
 
     def decide(self, t, item, progress, bar, fish):
+        steady = 0
         if item is not None and not self.done:
             if item[1] is not None:
                 self.meters += 1
-                near = self.maybe is not None and abs(self.maybe[1] - item[0]) < 0.04 and t - self.maybe[0] < 0.5
-                if near and not self.sure:
+                self.lately = [q for q in self.lately if t - q[0] <= 0.6] + [(t, item[0])]
+                steady = sum(1 for q in self.lately if abs(q[1] - item[0]) < 0.025)     # orange things also flicker by
+                if steady >= 5 and not self.sure:
                     self.x, self.since, self.sure, self.away = item[0], t, True, False
                 elif self.sure and abs(self.x - item[0]) >= 0.05 and t - self.last > 0.4:
                     o = self.other                  # the first one was something else
                     self.other = o = (o[0], o[1] + 1) if o is not None and abs(o[0] - item[0]) < 0.03 else (item[0], 1)
                     if o[1] >= 3:
                         self.x, self.fill, self.old, self.top, self.other = item[0], None, None, 0.0, None
-                self.maybe = (t, item[0])
             elif self.x is None and not any(abs(q - item[0]) < 0.08 for q in self.no):
                 h = self.hint                       # without a meter it may be a scrap of the bar or the fish
                 if h is None or abs(h[1] - item[0]) > 0.02 or t - h[2] > 0.3:
@@ -2402,7 +2403,7 @@ class ItemPlan(object):
                     self.hint = (h[0], h[1], t, h[3] + 1)
                     if h[3] >= 4 and t - h[0] >= 0.35:
                         self.x, self.since, self.touch = item[0], t, 0.0
-            if self.x is not None and abs(self.x - item[0]) < 0.05:
+            if self.x is not None and abs(self.x - item[0]) < 0.05 and (not self.gone or steady >= 5):
                 self.x += 0.3 * (item[0] - self.x)
                 self.last, self.seen, self.gone = t, self.seen + 1, False
                 if item[1] is not None and (self.fill is None or abs(item[1] - self.fill) < 0.25 or t - self.old[0] > 0.5):
@@ -2421,7 +2422,7 @@ class ItemPlan(object):
         if self.top >= 0.9 and t - self.last > 0.25:                # its meter goes away once it is full
             self.done, self.away = True, False
             return "fish"
-        if t - self.last > (2.5 if self.top >= 0.1 else 1.2):       # hidden for so long? Carry on, but take it up again
+        if t - self.last > (2.5 if self.meters >= 20 else 1.2):       # hidden for so long? Carry on, but take it up again
             self.gone, self.away = True, False
         if self.gone:
             return "fish"
@@ -3996,7 +3997,7 @@ class Macro(object):
         """One line about the item of this reel."""
         seen, got = self.item_count
         self.item_rates, self.item_full = (plan.up, plan.down), True
-        if not plan.sure or plan.meters < 3:
+        if not plan.sure:
             return
         full = plan.done and plan.top >= 0.85 or plan.top >= 0.97
         self.item_count, self.item_full = (seen + 1, got + full), bool(full)
