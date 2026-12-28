@@ -404,7 +404,7 @@ class Night(ft.Traveler):
     def interrupted(self):
         r = super(Night, self).interrupted()
         if r in ("pause", "background"):
-            self.disturbed = True
+            self.disturbed, self.stood = True, 0    # maybe you walked somewhere else
         return r
 
     def set_pause(self, on):
@@ -750,6 +750,22 @@ class Night(ft.Traveler):
             time.sleep(1.5)
         return False
 
+    def open_list(self):
+        """Open the inventory only to search in it. Not open_items(): that one also wants to read the Enchant Rod
+        button, and right after a talk with the Angler his last words are lying over it."""
+        for _ in range(3):
+            if self.inventory_open():
+                return True
+            if self.interrupted():
+                return False
+            self.tap("g", 0.05)
+            for _ in range(8):
+                time.sleep(0.25)
+                if self.inventory_open():
+                    time.sleep(0.5)
+                    return True
+        return False
+
     def enchant_button(self):
         """Where the inventory's Enchant Rod button is, or None. The price label of the box under the pointer
         stays after a click and can lie right over the button, so the pointer goes off the grid first."""
@@ -919,7 +935,7 @@ class Night(ft.Traveler):
 
     def items(self):
         """How many items the inventory lists for this search."""
-        m = re.search(r"([\d,.]+)\s*items", self.text((0.175, 0.435, 0.21, 0.04)), re.I)
+        m = re.search(r"([\d,.]+)\s*items?\b", self.text((0.175, 0.435, 0.21, 0.04)), re.I)
         return int(re.sub(r"\D", "", m.group(1))) if m else None
 
     def use_relic(self, name, again=3):
@@ -1352,7 +1368,9 @@ class Night(ft.Traveler):
 
     # --- saved spots
     def at_spot(self):
-        return self.on_foot(self.at_spot_)
+        ok = self.on_foot(self.at_spot_)
+        self.stood = time.time() if ok else 0
+        return ok
 
     def at_spot_(self):
         """Already there? Then take the last steps. Reads the GPS without guessing where it is."""
@@ -1368,6 +1386,15 @@ class Night(ft.Traveler):
             time.sleep(0.3)
         if not pos or math.hypot(pos[0] - s["x"], pos[2] - s["z"]) > 38:
             return False
+        if s.get("quick") and math.hypot(pos[0] - s["x"], pos[2] - s["z"]) > 9:
+            self.heights, self.sea = (s["y"] - 64, s["y"] + 90), ft.SWIM_BELOW
+            try:                                    # from the harbour deck it takes a jump
+                self.walk([(s["x"], s["z"])], limit=60, dry=True)
+            finally:
+                del self.heights, self.sea
+            if not self.walked:
+                return False
+            self.on_deck, pos = True, (s["x"], s["y"], s["z"])
         self.here = pos
         return self.stand_at(s["x"], s["y"], s["z"], s["facing"], low, high)
 
@@ -1429,7 +1456,10 @@ class Night(ft.Traveler):
             return False
         self.heights, self.sea = (min(110, min(ys) - 60), max(265, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
         try:
-            self.walk([(first[0], first[2])])
+            if s.get("quick"):                      # from the harbour deck to the Angler, without a swim
+                self.walk([(first[0], first[2])], limit=60, dry=True)
+            else:
+                self.walk([(first[0], first[2])])
             if not self.walked:
                 return False
             if trail and not self.follow(trail, self.trip()["hops"]):
@@ -1563,7 +1593,7 @@ class Night(ft.Traveler):
         loose = "favorited:no"
         if self.count(NOTHING) != 0 or not self.count(loose):
             return "the inventory's filters don't answer as expected"
-        if not self.count(loose + ",price:>=1"):
+        if not self.count(loose + " price:>=1"):
             return "the price filter doesn't work"
         rules = [("price:>=%d" % max(1, int(self.keep_over)), False)] if self.keep_over else []
         rules += [("rarity:" + w, True) if w in RARITIES else (w, False) for w in self.keep]
@@ -1574,7 +1604,7 @@ class Night(ft.Traveler):
             rules.append(("relic", False))          # by name too: these are for enchanting
         stars = 0
         for rule, _ in rules:
-            all_, starred, open_ = self.count(rule), self.count("favorited:yes," + rule), self.count(loose + "," + rule)
+            all_, starred, open_ = self.count(rule), self.count("favorited:yes " + rule), self.count(loose + " " + rule)
             if None in (all_, starred, open_) or all_ != starred + open_:
                 return "the count for %s doesn't add up" % rule
             while open_:
@@ -1582,7 +1612,7 @@ class Night(ft.Traveler):
                     return "more than %d things to keep aren't starred yet, star those yourself once" % MOST_STARS
                 self.star_first()
                 stars += 1
-                now = self.count(loose + "," + rule)
+                now = self.count(loose + " " + rule)
                 if now is None or now >= open_:
                     return "starring %s didn't work" % rule
                 open_ = now
@@ -1738,39 +1768,38 @@ class Night(ft.Traveler):
             return ("done",) if now and now[0] in ("done", "wait") else None
         return said
 
-    def hand_out(self, fish):
-        """Hold one of these fish that isn't starred. Any worth more than you want to keep is starred first."""
-        if not self.open_items():
-            return False
-        rule, ok = "favorited:no," + fish.lower(), False
-        for _ in range(3):
-            dear = self.count(rule + ",price:>=%d" % self.keep_over) if self.keep_over else 0
-            if not dear:
-                break
-            self.star_first()
-        if dear == 0 and self.count(rule):
-            if has_name(" ".join(w[0] for w in self.read((0.185, 0.485, 0.082, 0.115), 2)), fish):
-                self._click(fm.FIRST_ITEM)
+    def hand_out(self, fish, skip=0):
+        """Take one of these fish into the hand: one without a star if there is any, else a starred one. The
+        first `skip` are left out: those he didn't take. False if there is none, None if it couldn't look."""
+        got = None
+        for rule in ("favorited:no " + fish.lower(), fish.lower()) if self.open_list() else ():
+            n = self.count(rule)
+            got = None if n is None else False
+            for i in range(min(n or 0, 6)):         # "Sunfish" also lists fish with a longer name
+                x = i * (fm.SECOND_ITEM[0] - fm.FIRST_ITEM[0])
+                if not has_name(" ".join(w[0] for w in self.read((0.185 + x, 0.485, 0.082, 0.115), 2)), fish):
+                    continue
+                if skip:
+                    skip -= 1
+                    continue
+                self._click((fm.FIRST_ITEM[0] + x, fm.FIRST_ITEM[1]))
                 time.sleep(0.6)
-                ok = True
-        if not ok:
+                got = True
+                break
+            if got or self.interrupted() == "stop":
+                break
+        if not got:
             self.put_away()
-            return False
+            return got
         for _ in range(2):                          # not put_away(): that would take the rod out again
             if self.inventory_open():
                 self._click(fm.CLOSE_BTN)
                 time.sleep(0.8)
-        return not self.inventory_open() and self.interrupted() != "stop"
-
-    def has_fish(self, fish):
-        """Is there one of these in the inventory that isn't starred?"""
-        n = self.count("favorited:no," + fish.lower()) if self.open_items() else 0
-        self.put_away()
-        return bool(n)
+        return True if not self.inventory_open() and self.interrupted() != "stop" else None
 
     # --- the Angler in between, while it farms Ollie's items
     give = None
-    TOO_RARE = ("exotic", "secret", "divine secret", "limited", "apex", "special", "relic")
+    stood = 0                                       # when it last checked that it stands next to him
 
     def give_begin(self):
         """Get ready to hand the Angler fish between two rounds of farming items, if that is switched on."""
@@ -1784,10 +1813,10 @@ class Night(ft.Traveler):
         if self.stay or self.spot:
             note("   no Angler quests on the side: he is next to the harbour deck, and you fish somewhere else")
             return
-        self.angler_spots = {self.WATER: {"name": "the harbour deck", "x": ft.RAILING[0], "y": 131, "z": ft.RAILING[1],
-                                          "facing": ft.HOME_FACING, "trail": []}}
+        self.next_to_him()
+        self.spot = self.angler_spots[self.WATER]   # the water is right behind him: no walking for a quest
         self.give = {"every": every * 60, "next": time.time(), "want": None, "ready": False, "look": 0,
-                     "place": 0, "bad": 0, "given": 0, "fish": read_json(FISH, {}).get("fish", [])}
+                     "place": 0, "skip": 0, "bad": 0, "given": 0, "fish": read_json(FISH, {}).get("fish", [])}
 
     def give_batch(self, most):
         """Fewer fish in this round if the Angler is next."""
@@ -1797,103 +1826,121 @@ class Night(ft.Traveler):
         return max(3, min(most, int(math.ceil((g["next"] - time.time()) / 21.0))))
 
     def give_off(self, why):
-        note("   %s. Farming items goes on without him" % why)
+        note("   %s. Farming items goes on without him, on the harbour deck" % why)
         problem({"rod": "Angler", "quest": "Angler quests"}, why)
-        self.give = None
+        self.give = self.spot = self.at_angler = None
+        self.on_deck = self.checked = False
 
     def give_visit(self):
-        """If it is time and there is something to do: over to the Angler, hand in his fish or ask for the next
-        one, and back to the water. False if it isn't at the water afterwards."""
+        """If it is time and there is something to do: hand the Angler his fish and ask for the next one. It
+        fishes right beside him. False if it isn't at the water afterwards."""
         g, now = self.give, time.time()
         if not g:
             return True
-        if g["want"] and not g["ready"] and now >= g["look"]:       # its name may have been misread when it bit
-            g["look"] = now + 600
-            g["ready"] = self.has_fish(g["want"])
-        if now < g["next"] or g["want"] and not g["ready"]:
+        if not self.spot:                           # home() gave up on this place
+            self.give_off("couldn't get to the water next to the Angler")
+            return self.interrupted() != "stop" and self.home()
+        if now < (g["look"] if g["want"] and not g["ready"] else g["next"]):
             return True
-        self.at_angler, off, heard = None, "", False
+        note("   over to the Angler")
+        off, heard, blind, silent, new = "", False, False, 0, False
+        self.at_angler = self.WATER if self.on_deck and self.checked and now - self.stood < 600 else None
         g["next"] = now + max(self.COOLDOWN, g["every"])
-        try:
-            note("   over to the Angler")
-            self.beside(g["place"])
-            there, silent = self.stand_by(self.ANGLER), 0
-            for _ in range(8):
-                if not there or self.interrupted() == "stop":
+        there, holding = self.stand_by(self.ANGLER), False
+        for _ in range(9):
+            if not there or self.interrupted() == "stop":
+                break
+            if holding:
+                self.hold_rod()                     # a second click on the fish would put it away
+            holding = self.hand_out(g["want"], g["skip"]) if g["want"] else False
+            if holding is None:
+                blind = True
+                break
+            if g["want"] and not holding:
+                g.update(ready=False, skip=0, look=time.time() + 600)
+                if new:
+                    row = fish_named(g["want"], g["fish"])
+                    if row and row[2] == "The Depths":
+                        off = "the Angler still wants a %s from The Depths: give him one first" % g["want"]
+                    else:
+                        note("   none in the inventory, fishing on until there is one")
                     break
-                holding = bool(g["want"]) and self.hand_out(g["want"])
-                said = self.angler_talk(holding)
-                heard = heard or bool(said) and (said[0] in ("done", "wait", "gone") or said[0] == "want" and not holding)
-                if said and said[0] == "done":
-                    g.update(want=None, ready=False, given=g["given"] + 1,
-                             next=time.time() + max(self.COOLDOWN, g["every"]))
-                    note("   the Angler took it: %d quests handed in" % g["given"])
+            said = self.angler_talk(holding)
+            heard = heard or bool(said)
+            if said and said[0] == "done":
+                g.update(want=None, ready=False, skip=0, given=g["given"] + 1,
+                         next=time.time() + max(self.COOLDOWN, g["every"]))
+                note("   the Angler took it: %d quests handed in" % g["given"])
+                break
+            if said and said[0] == "wait":
+                g.update(want=None, ready=False, next=time.time() + said[1] + 2)
+                break
+            if said and said[0] == "gone":
+                off = "the Angler's fish went extinct, and he has no other job"
+                break
+            if said and said[0] == "want":
+                row = fish_named(said[1], g["fish"])
+                name = row[0] if row else said[1]
+                if name == g["want"]:               # as before, and there is none to give
                     break
-                if said and said[0] == "wait":
-                    g.update(want=None, ready=False, next=time.time() + said[1] + 2)
-                    break
-                if said and said[0] == "gone":
-                    off = "the Angler's fish went extinct, and he has no other job"
-                    break
-                if said and said[0] == "want":
-                    row = fish_named(said[1], g["fish"])
-                    name = row[0] if row else said[1]
-                    if name == g["want"] and not holding:   # none to give away after all
-                        g.update(ready=False, look=time.time() + 600)
-                        break
-                    if name != g["want"]:
-                        note("   the Angler wants: %s" % name)
-                        if row and row[1].lower() in self.TOO_RARE:
-                            off = "the Angler wants a %s, and that is too rare to give away without asking you" % name
-                            break
-                        g.update(want=name, ready=self.has_fish(name), look=time.time() + 600)
-                        if g["ready"]:
-                            continue
-                        if row and row[2] == "The Depths":
-                            off = "the Angler still wants a %s from The Depths: give him one first" % name
-                        else:
-                            note("   none in the inventory, fishing on until there is one")
-                        break
-                silent += 1                         # nothing heard, or the fish wasn't in the hand
-                if silent > 2:
-                    break
-                if said:
-                    continue
+                note("   the Angler wants: %s" % name)
+                g.update(want=name, ready=True, skip=0)
+                new = True
+                continue
+            silent += 1                             # nothing heard, or it was the wrong fish
+            if said:                                # his name for it fits several fish: the next one, maybe next time
+                g["skip"] += 1
+            if silent > 2:
+                break
+            if not said:
                 g["place"] += 1                     # maybe too far away, or something is between them
                 self.beside(g["place"])
-                there = self.stand_by(self.ANGLER)
-            g["bad"] = 0 if heard else g["bad"] + 1
-            if g["bad"] > 2:
-                off = off or "couldn't get to the Angler or read what he says, three times"
-            self.put_away()
-            back = self.stand_by(self.WATER) if self.at_angler else False
-        finally:
-            self.spot = self.at_angler = None
+                self.hold_rod()
+                holding, there = False, self.stand_by(self.ANGLER)
+        g["bad"] = 0 if heard and not blind else g["bad"] + 1
+        if blind and g["want"]:
+            g.update(ready=False, look=time.time() + 60)
+        if g["bad"] > 2:
+            off = off or ("couldn't search the inventory, three times" if blind else
+                          "couldn't get to the Angler or read what he says, three times")
+        self.put_away()
         if off:
             self.give_off(off)
-        if not back:
-            self.on_deck = self.checked = False
-            back = self.interrupted() != "stop" and self.to_water()
-        return back
+            return self.interrupted() != "stop" and self.home()
+        if self.stand_by(self.WATER):
+            return True
+        self.on_deck = self.checked = False
+        return self.interrupted() != "stop" and self.home()
+
+    def next_to_him(self):
+        """At Sunstone: talk to him and fish from the same place, he stands at the water's edge."""
+        self.at_angler = None
+        self.beside(0)
+        self.angler_spots[self.WATER] = dict(self.angler_spots[self.ANGLER], name="the water next to the Angler")
 
     def beside(self, n):
         """At Sunstone: stand in the n-th place next to the Angler, looking at him."""
         dx, dz = self.BESIDE_HIM[n % len(self.BESIDE_HIM)]
         x, y, z = self.AT_SUNSTONE
+        self.angler_spots = dict(self.angler_spots)
         self.angler_spots[self.ANGLER] = {"name": "the Angler", "x": x + dx, "y": y, "z": z + dz, "trail": [],
-                                          "facing": round(ft.bearing(-dx, -dz)) % 360}
+                                          "quick": True, "facing": round(ft.bearing(-dx, -dz)) % 360}
 
     def stand_by(self, spot):
         """To the Angler or to the water near him: the few steps between them, or first the whole way."""
         water = self.angler_spots[self.WATER]
         trail, was, self.at_angler = water.get("trail") or [], self.at_angler, None
+        if not water.get("cove"):                   # Sunstone: at most a few steps apart
+            old = self.angler_spots[was] if was else None
+            s = self.spot = self.angler_spots[spot]
+            if not (old and (old["x"], old["z"]) == (s["x"], s["z"]) and not self.buffs_due()):
+                self.on_deck = self.checked = False
+                if not self.to_spot():              # past Merlin when his buffs run out
+                    return False
+            self.on_deck = self.checked = True
+            self.at_angler = spot
+            return True
         self.on_deck = self.checked = False
-        deck = not water.get("cove")                # Sunstone: the water is the harbour deck
-        if deck and (not was or self.buffs_due()):
-            self.spot = None                        # to the deck as always, past Merlin when his buffs run out
-            if not (not self.buffs_due() and self.aim() or self.home()):
-                return False
-            was, self.on_deck, self.checked = self.WATER, False, False
         if not was:
             self.spot = self.angler_spots[self.ANGLER]
             if not self.to_spot():
@@ -1909,12 +1956,12 @@ class Night(ft.Traveler):
                 self.at_angler = spot
                 return True
             ys = [p[1] for p in way] + [s["y"], water["y"]]
-            self.heights, self.sea = (min(ys) - 60, max(ys) + 90), ft.SWIM_BELOW if deck else min(ys) - 30
+            self.heights, self.sea = (min(ys) - 60, max(ys) + 90), min(ys) - 30
             try:
                 if way:
                     ok = self.follow(way)
                 else:
-                    self.walk([(s["x"], s["z"])], limit=60 if deck else 240, dry=deck)
+                    self.walk([(s["x"], s["z"])], limit=240)
                     ok = self.walked
             finally:
                 del self.heights, self.sea
@@ -1952,9 +1999,7 @@ class Night(ft.Traveler):
             self.angler_spots = {n: dict(spots[n], cove=True, trail=ft.no_loops(spots[n].get("trail") or []))
                                  for n in (self.ANGLER, self.WATER)}
         else:
-            self.angler_spots = {self.WATER: {"name": "the harbour deck", "x": ft.RAILING[0], "y": 131, "z": ft.RAILING[1],
-                                              "facing": ft.HOME_FACING, "trail": []}}
-            self.beside(0)
+            self.next_to_him()
         self.at_angler, fish = None, read_json(FISH, {}).get("fish", [])
         q = {"rod": rod, "quest": "Angler quests", "bait": setup.get("bait") or ""}
         if setup.get("rod"):
@@ -1964,7 +2009,7 @@ class Night(ft.Traveler):
         self.routed, self.learned, self.bites = True, None, []
         self.wait = float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge, self.dry = 0, False, 0
-        want, bait, bad, given, tried, ready, place = None, None, 0, 0, 0, False, 0
+        want, bait, bad, given, tried, ready, place, skip = None, None, 0, 0, 0, False, 0, 0
         try:
             while not self.enough():
                 if self.interrupted() == "stop" or self.halted:
@@ -1975,7 +2020,7 @@ class Night(ft.Traveler):
                 if not ready and not self.stand_by(self.ANGLER):
                     bad += 1
                     continue
-                holding, ready = ready or bool(want) and self.hand_out(want), False
+                holding, ready = ready or bool(want) and bool(self.hand_out(want, skip)), False
                 said = self.angler_talk(holding)
                 self.hold_rod()
                 rest = 0
@@ -1987,7 +2032,7 @@ class Night(ft.Traveler):
                     name = row[0] if row else said[1]
                     if name != want:
                         note("   the Angler wants: %s" % name)
-                        want, tried = name, 0
+                        want, tried, skip = name, 0, 0
                         if not holding and self.hand_out(name):
                             note("   there is one in the inventory already")
                             ready = True            # it is in the hand now: straight back to him
@@ -2012,7 +2057,9 @@ class Night(ft.Traveler):
                     return "skipped"
                 else:                               # nothing heard, or the fish wasn't in the hand
                     bad += 1
-                    if not depths:                  # maybe too far away, or something is between them
+                    if said:
+                        skip = (skip + 1) % 4       # that wasn't the right one
+                    elif not depths:                # maybe too far away, or something is between them
                         place += 1
                         self.beside(place)
                     if not want:
@@ -2083,13 +2130,21 @@ class Night(ft.Traveler):
                 return "stopped" if self.interrupted() == "stop" else "skipped"
             if q["enchant"] and self.enchanting and not any(plain(e) in plain(card) for e in q["enchant"]):
                 self.enchant(q, card)
+        self.give_begin()
+        try:
+            return self.fish_on(money, q)
+        finally:
+            if self.give:                           # that place was only for the Angler
+                self.give = self.spot = self.at_angler = None
+                self.on_deck = self.checked = False
+
+    def fish_on(self, money, q):
         if self.interrupted() == "stop" or not self.to_water():
             return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
         self.surge_tries, self.no_charge, self.dry = 0, False, 0
         since, idle = 0, 0
         self.counted_for = None                     # count the casts and the slips anew
-        self.give_begin()
         while not self.enough():
             if self.buffs_due():
                 self.check_buffs()                  # maybe you bought them yourself
@@ -2114,12 +2169,15 @@ class Night(ft.Traveler):
                 return "stopped"
             if g and self.got_wanted:
                 g["ready"], self.got_wanted = True, False
+                g["next"] = 0                       # he has been waiting for it
                 note("   got a %s for the Angler" % g["want"])
             elif caught + lost < batch and caught < batch:    # it gave up: no bites
                 note("   it stopped early (%d caught, %d lost)" % (caught, lost))
                 idle = 1 if caught >= 5 else idle + 1      # it did fish in between: start counting again
                 if idle > 2:
                     return "skipped"
+                if idle > 1 and self.give:
+                    self.give_off("hardly anything bites next to the Angler")
                 self.gate()
                 self.release_all()
                 self.home()
@@ -2152,8 +2210,9 @@ class Night(ft.Traveler):
         if self.stay:
             return True
         if self.spot:
-            if self.checked and self.on_deck and self.blurry:
-                self.face(self.spot["facing"])
+            if self.checked and self.on_deck and (
+                    self.blurry or self.spot.get("quick") and time.time() - self.stood < 600):
+                self.face(self.spot["facing"])      # it stops for the Angler all the time, and nothing moves it
                 return self.hold_rod()
             sure = self.on_deck
             ok = self.at_spot()
