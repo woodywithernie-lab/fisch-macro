@@ -1369,7 +1369,7 @@ class Night(ft.Traveler):
     # --- saved spots
     def at_spot(self):
         ok = self.on_foot(self.at_spot_)
-        self.stood = time.time() if ok else 0
+        self.stood = time.time() if ok else self.stood      # unreadable numbers don't mean it moved
         return ok
 
     def at_spot_(self):
@@ -1731,19 +1731,29 @@ class Night(ft.Traveler):
 
     def angler_talk(self, holding):
         """Talk to the Angler. ("want", fish), ("wait", seconds), ("done",), ("missing", fish) or None."""
+        names = read_json(FISH, {}).get("fish", [])
+
         def hears(wait, *but):
-            end, was = time.time() + wait, None
+            end, was, odd = time.time() + wait, None, None
             while time.time() < end and self.interrupted() != "stop":
                 now = ft.angler_says([t for t, _, _ in self.read(ft.ANGLER_TALK)])
+                sure = True
+                if now and now[0] in ("want", "have", "where"):     # far away the letters are tiny and misread
+                    said = now[1].split()           # more may have got in front of the name
+                    row = next((r for r in (fish_named(" ".join(said[i:]), names) for i in range(len(said))) if r), None)
+                    now, sure = (now[0], row[0] if row else now[1]), bool(row)
                 if now and now[0] not in but and now == was:        # two looks have to agree
-                    return now
+                    if sure:
+                        return now
+                    odd = now                       # a name nobody knows: maybe the next looks are better
                 was = now
                 time.sleep(0.15)
-            return None
+            return odd
         self.face(self.angler_spots[self.ANGLER]["facing"])     # the other way a wall keeps the camera close
-        for out in (0.75, 0.9, 1.05, 0.65):            # too close and his words run off the screen, too far and they are tiny
+        for out in (0.9, 1.05, 0.75, 0.65):            # too close and his words run off the screen, too far and they are tiny
             self.set_zoom(out)
-            self.press("e", 0.1)
+            time.sleep(0.5)                         # "Talk" has to be there again first
+            self.press("e", 0.2)
             said = hears(5)
             if said or self.interrupted() == "stop":
                 break
@@ -1844,15 +1854,19 @@ class Night(ft.Traveler):
             return True
         note("   over to the Angler")
         off, heard, blind, silent, new = "", False, False, 0, False
-        self.at_angler = self.WATER if self.on_deck and self.checked and now - self.stood < 600 else None
+        self.at_angler = self.WATER if self.on_deck and self.checked and self.stood else None
+        if g["place"]:                              # the place where it fishes is right beside him: always that one first
+            g["place"] = 0
+            self.beside(0)
         g["next"] = now + max(self.COOLDOWN, g["every"])
-        there, holding = self.stand_by(self.ANGLER), False
+        there, holding, again = self.stand_by(self.ANGLER), False, False
         for _ in range(9):
             if not there or self.interrupted() == "stop":
                 break
-            if holding:
-                self.hold_rod()                     # a second click on the fish would put it away
-            holding = self.hand_out(g["want"], g["skip"]) if g["want"] else False
+            if not again:                           # else it is still in the hand
+                if holding:
+                    self.hold_rod()                 # a second click on the fish would put it away
+                holding = self.hand_out(g["want"], g["skip"]) if g["want"] else False
             if holding is None:
                 blind = True
                 break
@@ -1866,7 +1880,7 @@ class Night(ft.Traveler):
                         note("   none in the inventory, fishing on until there is one")
                     break
             said = self.angler_talk(holding)
-            heard = heard or bool(said)
+            heard, again = heard or bool(said), False
             if said and said[0] == "done":
                 g.update(want=None, ready=False, skip=0, given=g["given"] + 1,
                          next=time.time() + max(self.COOLDOWN, g["every"]))
@@ -1890,13 +1904,19 @@ class Night(ft.Traveler):
             silent += 1                             # nothing heard, or it was the wrong fish
             if said:                                # his name for it fits several fish: the next one, maybe next time
                 g["skip"] += 1
-            if silent > 2:
+            if silent > (2 if said else 3):
                 break
-            if not said:
-                g["place"] += 1                     # maybe too far away, or something is between them
-                self.beside(g["place"])
+            if not said and silent == 1:
+                again = True                        # simply once more
+            elif not said:
                 self.hold_rod()
-                holding, there = False, self.stand_by(self.ANGLER)
+                holding = self.astray = False
+                if silent == 2:                     # line up anew
+                    there = self.at_spot() or not self.astray
+                else:
+                    g["place"] += 1                 # maybe too far away, or something is between them
+                    self.beside(g["place"])
+                    there = self.stand_by(self.ANGLER)
         g["bad"] = 0 if heard and not blind else g["bad"] + 1
         if blind and g["want"]:
             g.update(ready=False, look=time.time() + 60)
@@ -1922,6 +1942,8 @@ class Night(ft.Traveler):
         """At Sunstone: stand in the n-th place next to the Angler, looking at him."""
         dx, dz = self.BESIDE_HIM[n % len(self.BESIDE_HIM)]
         x, y, z = self.AT_SUNSTONE
+        if self.at_angler == self.ANGLER:
+            self.at_angler = None                   # it still stands in the place before
         self.angler_spots = dict(self.angler_spots)
         self.angler_spots[self.ANGLER] = {"name": "the Angler", "x": x + dx, "y": y, "z": z + dz, "trail": [],
                                           "quick": True, "facing": round(ft.bearing(-dx, -dz)) % 360}
@@ -2059,7 +2081,7 @@ class Night(ft.Traveler):
                     bad += 1
                     if said:
                         skip = (skip + 1) % 4       # that wasn't the right one
-                    elif not depths:                # maybe too far away, or something is between them
+                    elif not depths and bad % 2 == 0:       # maybe too far away, or something is between them
                         place += 1
                         self.beside(place)
                     if not want:

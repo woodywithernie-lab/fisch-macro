@@ -259,6 +259,7 @@ def admin_left(now=None):
 def angler_says(words):
     """What the Angler is saying, from the texts on the screen: ("job",), ("want", fish, place), ("have", fish),
     ("wait", seconds), ("where", fish): it isn't in your hand, ("done",), ("gone",), or None."""
+    asked = any(re.search(r"\byeah\W|n[o0]t\s?[yv]et", w, re.I) for w in words)     # only "Did you get the ...?" has these
     words = [w for w in words if not re.search(r"here it is|n[o0]t\s?[yv]et|never\s?mind", w, re.I)]     # your answers
     text = re.sub(r"\s+", " ", " ".join(words)).replace("\u2019", "'")
     m = re.search(r"come back in\W*(\d+)", text, re.I)
@@ -269,14 +270,17 @@ def angler_says(words):
     m = re.search(r"hold out the (.+?) so I can", text, re.I)
     if m:
         return ("where", m.group(1).strip())
-    m = re.search(r"need you to find an? (.+?) in (.+?)\s*[.!]", text + ".", re.I)
+    m = re.search(r"\byou to\s*find\s*(?:an?\b\s*)?(.+?)\s+in\s+((?:the\s+)?\w+)", text, re.I)     # tiny words: "Incod you to"
     if m:
         return ("want", m.group(1).strip(), m.group(2).strip())
     if re.search(r"\b(?:beautiful|good) work\b|look at (?:her|this ol)|think you'?d get it|for another job", text, re.I):
         return ("done",)
-    m = re.search(r"did you get the ([^?.\[\]]+?)\s*\?", text, re.I)
+    m = re.search(r"\byou get\s*the ([^?.\[\]]+?)\s*\?", text, re.I)
     if m:
         return ("have", m.group(1).strip())
+    m = re.search(r"([^?.\[\]]+)\?", text) if asked else None
+    if m:                                           # close up the beginning is off the screen: "e Sweetfish?"
+        return ("have", " ".join(m.group(1).split()[-4:]))
     return ("job",) if re.search(r"have a job for you|what'?s the job", text, re.I) else None
 
 
