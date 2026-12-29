@@ -1749,6 +1749,17 @@ class Night(ft.Traveler):
                 was = now
                 time.sleep(0.15)
             return odd
+
+        def answer(pattern, wait=4):
+            """Click an answer. His words may cover it, or it is off the screen: then from another distance."""
+            for out in (None, 0.75, 1.05, 0.65):
+                if self.interrupted() == "stop":
+                    return False
+                if out:
+                    self.set_zoom(out)
+                if self.say_to(pattern, wait):
+                    return True
+            return False
         self.face(self.angler_spots[self.ANGLER]["facing"])     # the other way a wall keeps the camera close
         for out in (0.9, 1.05, 0.75, 0.65):            # too close and his words run off the screen, too far and they are tiny
             self.set_zoom(out)
@@ -1758,7 +1769,7 @@ class Night(ft.Traveler):
             if said or self.interrupted() == "stop":
                 break
         if said and said[0] == "job":
-            if not self.say_to(r"what'?s the job"):
+            if not answer(r"the\s?job\s?\W*$"):       # his words often cover "What's"
                 return None
             said = hears(8, "job")
         if not said:
@@ -1769,7 +1780,7 @@ class Night(ft.Traveler):
             if not holding:
                 self.say_to(r"n[o0]t\s?[yv]et", 6)
                 return ("want", said[1])
-            if not self.say_to(r"yeah\W|here it is"):
+            if not answer(r"yeah\W|here it is|\bit is\s?!"):
                 return None
             now = hears(8, "have", "job")
             if now and now[0] == "where":
