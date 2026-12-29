@@ -1,5 +1,5 @@
 {
- "version": 74,
+ "version": 75,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Angler visits: clicks replies even when his words partly cover them"
+ "notes": "Shorter Angler visits: knows his goodbye, searches right the first time, keeps its place; optional: yell at Ollie when he brings a boot"
 }

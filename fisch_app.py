@@ -99,7 +99,7 @@ TRACE = [sys.executable, "-u", os.path.join(HERE, "fisch_night.py"), "trace"]
 ACTIONS = [("start", "Start"), ("pause", "Pause / resume"), ("stop", "Stop")]
 DEFAULTS = {
     "hotkeys": {"start": [18, "option"], "pause": [19, "option"], "stop": [20, "option"]},
-    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down", "saturday": True,
+    "speak": True, "on_top": True, "boosts": True, "reopen": True, "stay": False, "enchant": True, "camera": "down", "saturday": True, "yell": False,
     "mode": "quests", "setup": "", "angler_every": 2,
     "sell": False, "sell_every": 100, "keep_over": 100000, "keep": "relic",
     "mastery_before": 58, "mastery_goal": 98,       # quests finished before this program kept a list
@@ -1761,6 +1761,10 @@ class App(F.NSObject):
             if key == "boosts":
                 self.c_buffs = b
             v.addSubview_(b)
+        b = A.NSButton.checkboxWithTitle_target_action_("Yell at Ollie in the game's chat when he brings a boot", self, "yell:")
+        b.setFrame_(A.NSMakeRect(220, 218, 366, 20))
+        b.setState_(1 if self.cfg["yell"] else 0)
+        v.addSubview_(b)
         v.addSubview_(label("Private server", 16, 62, 300, 20, 14, True))
         v.addSubview_(button("Paste the link", 12, 34, 130, 26, self, "pasteLink:"))
         self.link_note = label("", 152, 26, 440, 32, 12, tint=A.NSColor.secondaryLabelColor(), wrap=True)
@@ -2514,6 +2518,10 @@ class App(F.NSObject):
 
     def saturday_(self, sender):
         self.cfg["saturday"] = bool(sender.state())
+        self.save()
+
+    def yell_(self, sender):
+        self.cfg["yell"] = bool(sender.state())
         self.save()
 
     def enchant_(self, sender):

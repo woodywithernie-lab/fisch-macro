@@ -281,6 +281,14 @@ DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quests_done.jso
 PLAN = os.path.join(HERE, "lineup.json")            # the app's line-up: what to do, one after the other
 PLAN_AT = os.path.join(HERE, "lineup_at.json")      # how far it is, in case the game has to be opened anew
 FISH = os.path.join(HERE, "fisch_fish.json")
+CHAT_ICON, CHAT_BOX = (0.138, 0.055), (0.174, 0.435)
+CHAT_LINE = (0.055, 0.405, 0.285, 0.06)             # where you type; empty it says "To chat click here or press / key"
+CHAT_TABS = (0.0, 0.1, 0.42, 0.06)                  # "Here", "Friends", "Events", "Catches"
+BOOTS = ("OLLIE!! %d BOOTS?! WHO IS LOSING ALL THESE BOOTS?!",
+         "OLLIE NO! ANOTHER BOOT! I ASKED FOR SHELLS!",
+         "YOU ARE LEVEL 10, OLLIE! LEVEL 10! AND YOU BRING ME BOOT NUMBER %d?!",
+         "DON'T GIVE ME THOSE BIG WET EYES, OLLIE! THAT IS BOOT %d!",
+         "OKAY FINE, GOOD BOY, OLLIE. NOW GO GET ANOTHER BOOT.")
 OTTER = os.path.join(HERE, "otter_items.json")      # {item: how many Ollie Otter brought}
 SETUPS = os.path.join(HERE, "setups.json")          # {"setups": [...], "spots": [...]}
 ROD_TEST = os.path.join(HERE, "rod_test.json")     # how each rod did in the rod test
@@ -1378,11 +1386,11 @@ class Night(ft.Traveler):
         low, high = s["y"] - 15, s["y"] + 15
         if not (self.hold_slot("gps") or self.take("gps")):
             return False
-        for _ in range(4):
+        for i in range(10 if s.get("quick") else 4):        # beside the Angler: a few more looks beat the long way round
             pos = self.near_gps((s["x"], s["y"], s["z"]) if self.on_deck else None, low, high)
             if pos or self.interrupted():
                 break
-            self.press("right", 0.12)
+            self.press("right", 0.12 if i < 4 else 0.3)
             time.sleep(0.3)
         if not pos or math.hypot(pos[0] - s["x"], pos[2] - s["z"]) > 38:
             return False
@@ -1559,7 +1567,7 @@ class Night(ft.Traveler):
 
     def count(self, filter_):
         """How many items the inventory shows for a search or filter. None if it can't tell."""
-        for hold in (0.06, 0.11):
+        for hold in (0.08, 0.12):                   # at 0.06 letters got lost: "favoritd:no longtai"
             any_, _ = fm.Macro._search(self, filter_, hold)
             if self.interrupted():
                 return None
@@ -1672,7 +1680,13 @@ class Night(ft.Traveler):
     BUFFS = (0.0, 0.5, 0.29, 0.5)                   # the icons at the bottom left
 
     def before_cast(self):
-        """Lullaby buffs: read how long each one lasts, and switch the rod's mode with Q if it's time."""
+        """Lullaby buffs: read how long each one lasts, and switch the rod's mode with Q if it's time.
+        And a word with Ollie, if he brought a boot."""
+        n, self.boot = self.boot, 0
+        if n:
+            line = BOOTS[n % len(BOOTS)]
+            self.say_in_chat(line % n if "%d" in line else line)
+            self.hold_rod()
         t = self.tuning
         if t is None:
             return
@@ -2133,7 +2147,62 @@ class Night(ft.Traveler):
         got[name] = got.get(name, 0) + 1
         write_json(OTTER, got)
         note("   Ollie found: %s (%d so far)" % (name, got[name]))
+        if re.fullmatch(r"b[o0]{2}ts?", plain(name)) and read_json(ft.SETTINGS_PATH, {}).get("yell", False):
+            self.boot = got[name]                   # before the next cast it tells him what it thinks of that
         return True
+
+    boot = 0
+
+    def chat_empty(self):
+        """Is the chat open, with nobody typing in it?"""
+        return bool(re.search(r"chat\s?click|click\s?here|or\s?press", self.text(CHAT_LINE), re.I))
+
+    def say_in_chat(self, line):
+        """Say something in the game's chat, and close the chat again. Letters typed anywhere else would walk the
+        character away, so it only types once the cursor is surely in the box. True if it was sent."""
+        def until(what, seconds=2.5):
+            end = time.time() + seconds
+            while time.time() < end and not self.interrupted():
+                if what():
+                    return True
+                time.sleep(0.2)
+            return False
+
+        def typing():                               # still open, but "To chat click here" is gone
+            return len(re.findall(r"here|friends|events|catches", self.text(CHAT_TABS), re.I)) >= 2 and not self.chat_empty()
+        sent = False
+        if not self.chat_empty():
+            self._click(CHAT_ICON)
+        if until(self.chat_empty):
+            self._click(CHAT_BOX)
+            time.sleep(0.4)
+            if until(typing) and typing():          # two looks have to agree
+                for ch in line:
+                    if self.interrupted():
+                        break
+                    key = {"!": 18, "?": 44}.get(ch) or (fm.MAC_KEYCODES[ch.lower()] if ch.isupper() else None)
+                    if key is not None:
+                        self.tap_shifted(key, 0.02)
+                    else:
+                        self.tap("space" if ch == " " else ch, 0.03)
+                time.sleep(0.4)
+                got = plain(self.text(CHAT_LINE))   # a long line only shows its end
+                sent = len(got) > 5 and not self.interrupted() and \
+                    max(difflib.SequenceMatcher(None, got, plain(line)[-n:]).ratio() for n in (len(got), len(line))) > 0.6
+                if not sent:
+                    for _ in range(len(line) + 5 if typing() else 0):
+                        self.tap("delete", 0.03)
+                    self._click(CHAT_ICON)          # leaves the box, nothing is sent
+                else:
+                    self.tap("enter", 0.05)
+                time.sleep(0.6)
+        for _ in range(2):                          # closed it can't lie over the Angler's words
+            if self.interrupted() or not self.chat_empty():
+                break
+            self._click(CHAT_ICON)
+            time.sleep(0.8)
+        note("   told Ollie: %s" % line if sent else "   couldn't get a word to Ollie through the chat")
+        return sent
 
     angler_spots, at_angler = {}, None
 
