@@ -170,6 +170,9 @@ def save_server(text):
     os.chmod(SERVER, 0o600)                         # anyone with the link can join: only you may read it
 
 
+WAYS = [""] + sorted(ft.ITEMS) + sorted(ft.WHISTLE)      # as in the list on the Routes page; "": it decides
+
+
 # --------------------------------------------------------------------------- what the runner says
 
 class Status(object):
@@ -188,6 +191,7 @@ class Status(object):
         self.rejoin = False                         # it asks for the game to be opened anew
         self.tally = ""                             # without a quest: fish, time and C$ so far
         self.mastery = None                         # finished mastery quests, as the game counts them
+        self.way_back = ""                          # with "Fish where I stand": the spot it can get back to
 
     def line(self, text):
         s = re.sub(r"^(\d{4}-\d\d-\d\d )?(\d\d:\d\d:\d\d )?\s*(>> )?", "", text.rstrip())
@@ -254,6 +258,10 @@ class Status(object):
             self.doing = "Going to " + s[9:].split(":")[0]
         elif s.startswith("the way to ") and "keeps failing" in s:
             self.doing = s[:1].upper() + s[1:]
+        elif s.startswith("way back known: "):
+            self.way_back = s[16:]
+        elif s.startswith(("you stand at ", "couldn't get back to ")) or "so I stay put" in s:
+            self.way_back = ""
         elif s.startswith("topping up the boosts"):
             self.doing = "Buying boosts at Merlin"
         elif s.startswith("the game disconnected"):
@@ -1221,7 +1229,7 @@ class App(F.NSObject):
         box, self.r_table, self.r_rows = table((("Spot", 130), ("Gets there by", 130), ("Last stretch", 124),
                                                 ("For the quest", 170), ("Trips", 56)), 8, 250, 708, 154)
         self.w_name = field("", 66, 214, 170, "Name of the spot", "Name")
-        self.w_way = popup(["Walk or boat, it decides"] + ["Whistle: " + n for n in sorted(ft.WHISTLE)], 318, 213, 236,
+        self.w_way = popup(["Walk or boat, it decides"] + [("Item: " if n in ft.ITEMS else "Whistle: ") + n for n in WAYS[1:]], 318, 213, 236,
                            "How to get there")
         self.w_quest = popup(["No quest in particular"], 318, 181, 320, "For which quest")
         self.b_trace = button("Record the walk", 10, 142, 160, 26, self, "traceStart:")
@@ -1231,7 +1239,7 @@ class App(F.NSObject):
         for x in (box, label("Name", 14, 218, 50, 18, 12.5), self.w_name, label("Get there", 252, 218, 64, 18, 12.5), self.w_way,
                   label("Quest", 252, 186, 64, 18, 12.5), self.w_quest, self.b_trace, self.b_here, self.b_trip,
                   button("Remove", 460, 142, 90, 26, self, "spotRemove:"), self.w_note,
-                  label("To record: take the boat or whistle there first, then press Record the walk. Walk to the water, look at it, "
+                  label("To record: take the boat, whistle or item there first, then press Record the walk. Walk to the water, look at it, "
                         "and press %s. Stand still for a second at corners and before jumps. The macro gets to the start by itself "
                         "and then walks the way you walked. Save where I stand keeps only the spot, for open places where a "
                         "straight line works." % "Stop", 14, 14, 700, 78, 12, tint=soft, wrap=True)):
@@ -1252,7 +1260,7 @@ class App(F.NSObject):
             t, trail = trips.get(s["name"], {}), s.get("trail") or []
             tried = t.get("ok", 0) + t.get("bad", 0)
             first = ft.way_to(s)[-1]
-            rows.append([s["name"], "Whistle, " + s["way"] if s.get("way") in ft.WHISTLE else
+            rows.append([s["name"], "Whistle, " + s["way"] if s.get("way") in ft.WHISTLE else s["way"] if s.get("way") in ft.ITEMS else
                          {"deck": "Walking", "mirror": "Mystic Mirror"}.get(first, "Boat"),
                          "%d studs recorded" % ft.trail_length(trail) if trail else "Straight line",
                          "%s: %s" % tuple(s["quest"]) if s.get("quest") else "",
@@ -1277,7 +1285,7 @@ class App(F.NSObject):
             say("Fisch isn't open.")
         else:
             i, q = self.w_way.indexOfSelectedItem(), self.w_quest.indexOfSelectedItem()
-            return {"name": name, "way": sorted(ft.WHISTLE)[i - 1] if i > 0 else "",
+            return {"name": name, "way": WAYS[max(0, i)],
                     "quest": self.fixed[q - 1] if q > 0 else None}
         return None
 
@@ -1315,7 +1323,7 @@ class App(F.NSObject):
         if 0 <= i < len(self.saved["spots"]):
             s = self.saved["spots"][i]
             self.w_name.setStringValue_(s["name"])
-            self.w_way.selectItemAtIndex_(sorted(ft.WHISTLE).index(s["way"]) + 1 if s.get("way") in ft.WHISTLE else 0)
+            self.w_way.selectItemAtIndex_(WAYS.index(s["way"]) if s.get("way") in WAYS else 0)
             self.w_quest.selectItemAtIndex_(self.fixed.index(s["quest"]) + 1 if s.get("quest") in self.fixed else 0)
             self.w_note.setStringValue_("The way to %s failed at least 3 of the last 5 times. Record that walk again." % s["name"]
                                         if self.failing(read_json(TRIPS, {}).get(s["name"], {})) else "")
@@ -2030,6 +2038,7 @@ class App(F.NSObject):
             A.NSApp.terminate_(None)
         if time.time() - self.checked > 2:
             self.checked = time.time()
+            self.size_window()
             if now:
                 self.place_panel()
                 self.watch_game()
@@ -2057,6 +2066,18 @@ class App(F.NSObject):
         for a in A.NSRunningApplication.runningApplicationsWithBundleIdentifier_("com.roblox.RobloxPlayer"):
             a.forceTerminate() if force else a.terminate()
 
+    sizing, sizer = 0.0, None
+
+    @objc.python_method
+    def size_window(self):
+        """From the timer, right after joining. Roblox's window gets a bit smaller every time you leave, and Fisch
+        lays out its hotbar only once, while it loads: in a small window the macro can't find anything in it."""
+        if self.sizing and time.time() > self.sizing:
+            self.sizing = 0.0
+        if self.sizing and not (self.sizer and self.sizer.is_alive()) and not self.runner.running() and self.game_window():
+            self.sizer = threading.Thread(target=fm.standard_window, daemon=True)      # it waits a second in between
+            self.sizer.start()
+
     @objc.python_method
     def left_game(self, c):
         """Leave the game completely: joining a server straight from the same one can end in a black
@@ -2076,7 +2097,7 @@ class App(F.NSObject):
         """Every 2 seconds during a run. Paused means you are busy with it yourself."""
         self.gone = 0 if self.game_open() or self.runner.paused else self.gone + 1
         if self.gone >= 2 and not self.recover and not self.runner.stopping:
-            if self.cfg["reopen"] and not self.cfg["stay"]:     # it couldn't walk back to your spot
+            if self.cfg["reopen"] and (not self.cfg["stay"] or self.status.way_back):     # else it couldn't walk back to your spot
                 self.reopen("Fisch closed", 20)
             else:
                 self.gone, self.why_ended = 0, "Error: Fisch closed"
@@ -2201,7 +2222,7 @@ class App(F.NSObject):
         # In words too: a switch on a panel that isn't in front is grey either way.
         set_text(self.p_buffs, "Merlin buffs: %s" % ("on" if self.cfg["boosts"] else "off"))
         set_text(self.p_stay, "Fish where I stand: %s" % ("on" if self.cfg["stay"] else "off"))
-        set_text(self.p_next, "No recharging" if not self.cfg["boosts"] else "Not while it stays put" if self.cfg["stay"] else "Next in " + hours(due) if due >= 60 else
+        set_text(self.p_next, "No recharging" if not self.cfg["boosts"] else "Not while it stays put" if self.cfg["stay"] and not (self.runner.running() and self.status.way_back) else "Next in " + hours(due) if due >= 60 else
                  "Due now" if self.runner.running() else "Checked at Start")
 
     @objc.python_method
@@ -2441,6 +2462,7 @@ class App(F.NSObject):
 
     @objc.python_method
     def open_url(self, url):
+        self.sizing = time.time() + 75              # see size_window()
         return bool(A.NSWorkspace.sharedWorkspace().openURL_(F.NSURL.URLWithString_(url)))
 
     @objc.python_method

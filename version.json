@@ -1,5 +1,5 @@
 {
- "version": 75,
+ "version": 78,
  "repo": "woodywithernie-lab/fisch-macro",
- "notes": "Shorter Angler visits: knows his goodbye, searches right the first time, keeps its place; optional: yell at Ollie when he brings a boot"
+ "notes": "Keeps going by itself: retries Power refills, recovers after a server switch, notices casts on land, comes back from Merlin to your own spot; faster Angler visits with the bait his fish likes"
 }

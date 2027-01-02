@@ -1710,7 +1710,7 @@ def aria_strip(rgb, w, h, scale, left, y, tw, last=None):
 
 class Notes(object):
     """Pinion's Aria: follows the falling notes and tells when and where each will land."""
-    TOUCH = (0.08, 0.0)                             # how far above the track's middle it may count, in track widths
+    TOUCH = (0.12, 0.04)                            # how far above the track's middle it may count, in track widths
     SPEED = 0.78                                    # track widths per second, until it has seen them fall
 
     def __init__(self, left, right, speed=None):
@@ -3306,9 +3306,10 @@ def focus_roblox():
 BUFF_HOURS = 6.5                      # Merlin's boosts last 8 hours, bought again after this
 
 
-def standard_window():
+def standard_window(place=False):
     """Put the Roblox window at the size the menu positions were measured at. In full screen
-    the game lays its menus out differently. True if the window has that size afterwards."""
+    the game lays its menus out differently. True if the window has that size afterwards.
+    place: also back to its usual place, where the panel fits next to it."""
     try:
         import ApplicationServices as AS
         from AppKit import NSRunningApplication
@@ -3316,10 +3317,14 @@ def standard_window():
         if not apps:
             return False
         app = AS.AXUIElementCreateApplication(apps[0].processIdentifier())
+        tall = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size.height
+        top = 152 if tall >= 930 else max(25, min(152, tall - 767))     # not behind the Dock
         for _ in range(3):
             win = roblox_window()
-            if win and abs(win[2] - 1000) < 2 and abs(win[3] - 665) < 2:
+            fits = win and abs(win[2] - 1000) < 2 and abs(win[3] - 665) < 2
+            if fits and not (place and max(abs(win[0] - 222), abs(win[1] - 28 - top)) > 12):
                 return True
+            place = False                           # once: if macOS puts it elsewhere, that is fine too
             err, wins = AS.AXUIElementCopyAttributeValue(app, "AXWindows", None)
             if err or not wins:
                 return False
@@ -3328,8 +3333,6 @@ def standard_window():
                 AS.AXUIElementSetAttributeValue(wins[0], "AXFullScreen", False)
                 time.sleep(2.5)
             size = AS.AXValueCreate(AS.kAXValueCGSizeType, Quartz.CGSizeMake(1000, 693))
-            tall = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID()).size.height
-            top = 152 if tall >= 930 else max(25, min(152, tall - 767))     # not behind the Dock
             spot = AS.AXValueCreate(AS.kAXValueCGPointType, Quartz.CGPointMake(222, top))
             AS.AXUIElementSetAttributeValue(wins[0], "AXPosition", spot)
             AS.AXUIElementSetAttributeValue(wins[0], "AXSize", size)
@@ -4509,6 +4512,17 @@ class Macro(object):
                 ", ".join("%s %d times" % q for q in sorted(self.refused.items())) or "nothing seen", self.drawn_off), flush=True)
         self.noise_home = 0.0                       # maybe that was wrong: back to the usual row
 
+    def known_reel(self):
+        """Where reels were really played, as long as the window still has that size. Else None."""
+        known = self.cfg.get("reel_proved")
+        if not known or not self.win or abs(known[3] - self.win[2]) >= 1 or abs(known[4] - self.win[3]) >= 1:
+            return None
+        x, y = self.win[0], self.win[1]
+        return x + known[0], x + known[1], y + known[2]
+
+    def look_for_water(self):
+        """Hook for fisch_night.py, which turns when the casts seem to end up on land."""
+
     def tell_casts(self):
         """For the log now and then: how the casts ended, and how many catches never let go of the fish."""
         known = [v for v in self.slips if v is not None]
@@ -4649,15 +4663,17 @@ class Macro(object):
                 # Maybe there was a reel and it couldn't read it: one odd look had settled on
                 # the wrong colour for the bar (Evil Pitchfork: white on dark red). Learn it anew.
                 self.style, self.blood, self.reds, self.pinks = None, False, 0, 0
-                if timeouts == 4:
-                    self.geom = None      # or it looks in the wrong place
                 if timeouts % 2 == 0:
+                    # Maybe it looks in the wrong place: back to where reels were really played. Only without such
+                    # a place, or once after many tries, search anew: that can settle on something in the scenery.
+                    if self.known_reel():
+                        self.geom = None if timeouts % 8 == 6 else self.known_reel()
+                    elif timeouts < 5:
+                        self.geom = None
                     self.rod_away()
+                self.look_for_water()
                 if timeouts == 2:
                     say(c, "No bites for a while. Check that your rod is equipped and you are facing water.")
-                    known = c.get("reel_proved")
-                    if not known or abs(known[3] - self.win[2]) >= 1 or abs(known[4] - self.win[3]) >= 1:
-                        self.geom = None  # look for the reel again, in case it moved
                 if timeouts >= max(3, int(c["give_up_after_no_bites"])):
                     say(c, "Still no bites after %d casts, so something is wrong. Stopping." % timeouts)
                     break
@@ -4685,6 +4701,8 @@ class Macro(object):
                 continue
             if stats["seconds"] < 1.0:        # a leftover glimpse of the last reel, not a fish
                 self.ended("glimpse")
+                if self.reel_kind() not in ("pair", "pink"):
+                    self.geom = self.known_reel() or self.geom      # or a search that settled on the scenery
                 continue
             if self.zone and stats["inside"] > 0.3 and stats["seconds"] > 2.0:
                 self.noise_home = self.zone.get("entry", self.noise_home)      # a reel was really played there
@@ -4914,17 +4932,26 @@ class Macro(object):
         rgb, n = shot.rgb, shot.size.width * shot.size.height
         return sum(1 for i in range(0, 3 * n, 3) if max(rgb[i:i + 3]) > 150) >= 0.02 * n
 
-    def _search(self, name, hold):
+    typed = None                                    # what it typed into the inventory's search box last
+
+    def _search(self, name, hold, keep=False):
         """Replace the inventory's search text. Returns whether the first and the second
-        item box are filled (exactly one kind of item should be left)."""
+        item box are filled (exactly one kind of item should be left).
+        keep: leave the beginning that is the same as last time. Then read back what it says."""
+        name = name.lower()
+        old, self.typed = self.typed if keep else None, None
+        same = 0 if old is None else len(os.path.commonprefix([old, name]))
+        away = 40 if old is None else len(old) - same
         self._click(SEARCH_END)                     # cursor after the old search text
         time.sleep(0.3)
         for _ in range(3):                          # the click can land before the last letters
             self.tap(124, 0.05)                     # right arrow
-        for key in ["delete"] * 40 + ["space" if ch == " " else ch for ch in name.lower()]:
+        for key in ["delete"] * away + ["space" if ch == " " else ch for ch in name[same:]]:
             if self.interrupted():
                 break
             self.tap(key, 0.05 if key == "delete" else hold)
+        else:
+            self.typed = name
         time.sleep(1.2)
         return self._slot_filled(FIRST_ITEM), self._slot_filled(SECOND_ITEM)
 

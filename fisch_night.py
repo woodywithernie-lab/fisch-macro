@@ -88,6 +88,9 @@ POWER = (0.3, 0.825, 0.4, 0.07)
 POWER_LOOKS = ((POWER, 2), ((0.36, 0.85, 0.28, 0.035), 2), ((0.42, 0.853, 0.16, 0.028), 3))
 SOVEREIGN = ("Steady Crown", "Glimmering Crown", "Stonewake Crown", "Immortal Might", "Magnitude Might", "Swift Might",
              "Menacing Spirit", "Starforged Spirit", "Propensity Spirit")
+STAND = os.path.join(HERE, "stand.json")            # where you started it with "Fish where I stand", and the way back
+CHARGE_AGAIN = (5, 10, 20, 40)                      # minutes until it tries to fill up again, after one failure, two, ...
+SWINGS = (35, -35, 70, -70, 105, -105, 140, -140, 180)    # degrees to turn when casts seem to end up on land
 POWER_LOW = 50                                      # fill it up from here down
 POWER_EACH = 5                                      # what a plain Enchant Relic adds
 SAYS = (0.2, 0.31, 0.6, 0.055)                      # "Successfully refilled the Power Level for ... by 5%!"
@@ -369,6 +372,25 @@ def fish_named(said, fish):
     return names[near[0]] if near else None
 
 
+LISTED = (0.175, 0.42, 0.6, 0.18)              # the inventory's count, the search text and the first row of boxes
+
+
+def listed(words):
+    """From one look at LISTED: (how many items there are, the search text, {box: what it says})."""
+    n, typed, boxes = None, [], {}
+    for t, x, y in sorted(words, key=lambda w: (round(w[2], 2), w[1])):
+        if y < 0.483:
+            m = re.search(r"([\d,.]+)\s*items?\b", t, re.I) if x < 0.45 else None
+            if m and re.search(r"\d", m.group(1)):
+                n = int(re.sub(r"\D", "", m.group(1)))
+            elif x > 0.45:
+                typed.append(t)
+        else:
+            i = int(round((x - fm.FIRST_ITEM[0]) / (fm.SECOND_ITEM[0] - fm.FIRST_ITEM[0])))
+            boxes[i] = (boxes.get(i, "") + " " + t).strip()
+    return n, " ".join(typed), boxes
+
+
 def has_name(text, name):
     text = re.sub(r"\W", "", text.lower().translate(LOOKALIKE))
     return all(re.sub(r"\W", "", part) in text for part in name.lower().split())
@@ -386,8 +408,14 @@ class Night(ft.Traveler):
     enchanting = False                              # may use plain Enchant Relics (a setting in the app)
     bar_said = ""                                   # what was read last where the Power bar is
     dry = 0                                         # times in a row it found no relics for the Power Level
-    no_charge = False                               # filling up this rod's Power Level didn't work
+    charge_from = 0.0                               # filling up the Power Level didn't work: not again before this time
     stay = False                                    # fish where you stand: never walk or teleport
+    mine = None                                     # unless the way back there is known: that spot
+    placed = False                                  # it has looked where you put it
+    folds = False                                   # the list of tracked quests isn't needed, so it stays folded in
+    looks = None                                    # the direction it fishes in where you stand, in degrees
+    boards = 0                                      # rounds in a row that began with the leaderboard open
+    swung, dry_casts = 0, 0                         # degrees it turned away from there; casts in a row without a bite
     on_deck = False                                 # it went to the deck and nothing took it away since
     checked = False                                 # and it has lined itself up there
     spot = None                                     # a saved spot to fish at, instead of the deck
@@ -412,7 +440,9 @@ class Night(ft.Traveler):
     def interrupted(self):
         r = super(Night, self).interrupted()
         if r in ("pause", "background"):
-            self.disturbed, self.stood = True, 0    # maybe you walked somewhere else
+            self.disturbed, self.looking, self.zoomed, self.typed = True, None, None, None
+            if r == "pause":                        # maybe you walked somewhere else. With another app in
+                self.stood, self.placed = 0, False  # front nobody can
         return r
 
     def set_pause(self, on):
@@ -425,8 +455,10 @@ class Night(ft.Traveler):
     def home(self):
         """The way to the deck. If it fails twice in a row, stop: going round in circles all
         night helps nobody."""
-        if self.stay:
+        if self.stay and not self.mine:
             return self.hold_rod()
+        if self.stay:
+            return self.back_to_mine()
         self.on_deck = self.checked = False
         ok = self.to_spot() if self.spot else super(Night, self).home()
         self.on_deck = ok
@@ -456,6 +488,146 @@ class Night(ft.Traveler):
             self.keys.stop.set()
             note("Error: can't find the way to the deck. Stand at the water, turn on Fish where I stand, then Start")
         return ok
+
+    # --- fishing where you stand
+    def settle(self):
+        """Before every round: does it know where it is, and is the game still the same?"""
+        if self.stay and not self.placed and not self.interrupted():
+            self.know_place()
+        if not self.interrupted():
+            self.new_server()
+
+    def know_place(self):
+        """You put it here with "Fish where I stand". Is the way back known? It is after you recorded a walk that
+        ends here, and next to the harbour deck. Only then does it go to Merlin and come back."""
+        self.placed, self.mine, self.looks, self.swung = True, None, None, 0
+        if os.path.exists(STAND):                   # an older place mustn't count any more
+            os.remove(STAND)
+        at = self.where()
+        self.hold_rod()
+        if not at:
+            self.looks = self.sure_heading()
+            if not self.interrupted():
+                note("   can't read the GPS here, so I stay put: no Merlin")
+            return
+        x, y, z, self.looks = at
+        near = [s for s in read_json(SETUPS, {}).get("spots", []) if s.get("name") and "x" in s
+                and math.hypot(s["x"] - x, s["z"] - z) < 15 and abs(s["y"] - y) < 12]
+        if near:
+            self.mine = dict(min(near, key=lambda s: math.hypot(s["x"] - x, s["z"] - z)))
+        elif math.hypot(x - ft.RAILING[0], z - ft.RAILING[1]) < ft.WALKABLE and 125 < y < 200:
+            self.mine = {"name": "your place near the harbour", "way": "walk"}
+        else:
+            note("   you stand at %d, %d, %d. I don't know a way back here, so no trips to Merlin. "
+                 "Record the walk once on the Routes page" % (x, y, z))
+            return
+        back = math.radians(self.looks)             # a step further from the edge than you stood
+        self.mine.update(x=round(x - 1.5 * math.sin(back), 1), y=y, z=round(z + 1.5 * math.cos(back), 1), facing=self.looks)
+        try:
+            with open(STAND, "w") as f:
+                json.dump(self.mine, f)
+        except OSError:
+            pass
+        note("way back known: %s" % self.mine["name"])
+
+    def back_to_mine(self):
+        """To the place where you put it, past Merlin if the boosts are due. If it can't get there, it fishes at
+        the harbour: standing still all night helps nobody."""
+        self.spot, self.on_deck, self.checked, ok = self.mine, False, False, False
+        try:
+            ok = self.to_spot()
+        finally:
+            self.spot = None
+        if ok or self.interrupted():
+            self.swung, self.viewed = 0, None
+            return ok
+        name, why = self.mine["name"], ": " + self.why if self.why else ""
+        note("   couldn't get back to %s%s. Fishing at the harbour instead" % (name, why))
+        problem({"rod": "Fish where I stand", "quest": name}, "couldn't get back there, fished at the harbour instead")
+        self.stay, self.mine, self.lost_ways = False, None, 0
+        return self.home()
+
+    def new_server(self):
+        """The game can move you to another server in the middle of a run. You stand in the same place afterwards,
+        but both lists are open again and the camera is back to normal. True if that happened."""
+        if not self.find(r"^\W*pe[o0]p[il1]e\W*$", BOARD) or self.interrupted():
+            self.boards = 0
+            return False
+        self.boards += 1
+        if self.boards > 3:                         # it can't close it, so that says nothing
+            return False
+        note("   the lists are open again, maybe another server: setting everything up anew")
+        self.clear_view(self.folds)
+        self.viewed, self.checked = None, False
+        self.dry, self.charge_from = 0, 0.0         # a refill it got in the way of wasn't a failure
+        if self.stay:
+            if self.mine:
+                self.spot, self.on_deck = self.mine, False
+                try:
+                    ok = self.at_spot()
+                finally:
+                    self.spot = None
+                if not ok and not self.interrupted():
+                    self.home()
+            elif self.looks is not None:
+                self.turn_around(self.looks)
+            self.swung = 0
+        return True
+
+    def turn_around(self, want, by=None):
+        """Look in that direction, and the character too: it only turns when it steps. One step back and one
+        ahead, so that it ends up where it was, and never closer to the water.
+        by: how far that is from where it looks now, in case the compass can't be read."""
+        if self.nav_on and not self.interrupted():
+            self.tap("\\")                          # the arrow keys would move Roblox's highlight instead
+            self.nav_on = self.nav_confirmed = False
+        ok = want is not None and self.turn_to(want % 360)
+        if not ok and by and self.looking is None and not self.interrupted():
+            self.press("right" if by > 0 else "left", abs(by) / float(self.turn_rate))
+            ok = True
+        if ok and not self.interrupted():
+            self.press("s", 0.06)
+            time.sleep(0.25)
+            self.press("w", 0.05)
+            time.sleep(0.25)
+        return ok
+
+    def look_for_water(self):
+        """Nothing has bitten for three casts in a row: maybe they end up on land. Look around for the water,
+        a bit further left and right each time, until something bites. On the harbour deck that isn't needed."""
+        if not self.stay and (not self.spot or self.give):
+            return
+        base, was = self.looks if self.stay else self.spot["facing"], self.swung if self.stay else 0
+        n = self.dry_casts - 3                      # at a spot it has just looked ahead again, see rejoined()
+        if n < 0 or self.interrupted() or self.keys.stop.is_set():
+            return
+        if n < len(SWINGS):
+            self.swung = SWINGS[n]
+            note("   nothing bites, maybe the casts end up on land: turning %d degrees %s" % (
+                abs(self.swung), "right" if self.swung > 0 else "left"))
+        elif n == len(SWINGS):
+            self.swung = 0
+            note("   nothing bites in any direction, looking ahead again")
+        else:
+            return
+        if not self.turn_around(None if base is None else base + self.swung, self.swung - was):
+            self.swung = was
+
+    def ended(self, how, stats=None, line=""):
+        super(Night, self).ended(how, stats, line)
+        if how == "no bite":
+            self.dry_casts += 1
+        elif how in ("caught", "lost", "missed reel"):
+            self.dry_casts = 0
+            if self.swung:                          # there is the water: keep looking there
+                if self.stay and self.looks is not None:
+                    self.looks = (self.looks + self.swung) % 360
+                    if self.mine:
+                        self.mine = dict(self.mine, facing=self.looks)
+                elif self.spot and not self.stay:
+                    self.spot = dict(self.spot, facing=(self.spot["facing"] + self.swung) % 360)
+                note("   something bit, so the water is there. Staying in that direction")
+                self.swung = 0
 
     def wait_loaded(self, limit):
         """Wait until the game has loaded, and click away its start screen."""
@@ -575,7 +747,7 @@ class Night(ft.Traveler):
                     time.sleep(8)
                 elif self.find(r"quest\s*book|equipment", (0.15, 0.82, 0.7, 0.18)) and not self.dropped():
                     time.sleep(3)
-                    if self.stay:
+                    if self.stay and not self.mine:
                         self.give_up("Error: back in the game, but not at your spot. Stand at the water, then Start")
                         return False
                     self.daily_reward()
@@ -1017,9 +1189,11 @@ class Night(ft.Traveler):
         button = self.enchant_button()
         if not button:
             if not self.interrupted():
-                note("   can't find the Enchant Rod button")
+                self.charge_why = "can't find the Enchant Rod button"
+                note("   " + self.charge_why)
             return None
         if not sovereign_on(self.text(SLOT_1)) and not sovereign_on(self.text(SLOT_1, 3)):
+            self.charge_why = "can't read the rod's enchant"
             note("   can't read the rod's enchant, so no relic is used")
             return None                             # on any other rod the relic would change the enchant
         self._click(button[1:])
@@ -1031,6 +1205,7 @@ class Night(ft.Traveler):
                 break
         for _ in range(12):                         # the last relic's message has to be gone first
             if not go or self.interrupted():
+                self.charge_why = "the game didn't ask to confirm"
                 return None
             if not self.refilled():
                 break
@@ -1048,6 +1223,7 @@ class Night(ft.Traveler):
             hit = lambda pattern: next((w for w in words if re.search(pattern, w[0], re.I)), None)
             okay, more = hit(r"^\W*okay\W*$"), hit(r"enchant fishing rod")
             if okay:                                # "The Altar is still recharging...", or no relic in hand
+                self.charge_why = "the game said: " + " ".join(w[0] for w in words if not re.search(r"okay", w[0], re.I))[:70]
                 self._click(okay[1:])
                 time.sleep(2.0)
                 return False
@@ -1068,16 +1244,18 @@ class Night(ft.Traveler):
         return None
 
     told = False
-    says = ""
+    says = charge_why = ""
 
     def refilled(self):
         """True while the game says "Successfully refilled the Power Level for ... by 5%!"."""
         self.says = self.text(SAYS)
         return re.search(r"succ?es+f\w*\W*re\w{2,6}d|re\w{2,6}d\W*the\W*p\w{3,4}\b|p[o0]w\w{1,3}\W*l[eo]v", self.says, re.I) is not None
 
+    bare, bare_until = 0, 0.0                       # rounds in a row without a Power Level; not looking before then
+
     def recharge(self):
         """Fill up the rod's Power Level with plain Enchant Relics, if it has one and it is low."""
-        if not self.enchanting or self.no_charge or self.interrupted():
+        if not self.enchanting or self.interrupted() or time.time() < max(self.bare_until, self.charge_from):
             return
         self.hold_rod()
         power, name = None, None
@@ -1090,15 +1268,24 @@ class Night(ft.Traveler):
             if (power is not None and name) or self.interrupted() or (look and power is None and not name):
                 break                               # after two looks: no such enchant on this rod
             time.sleep(0.7)
+        if power is None and not name and not self.interrupted():
+            self.bare += 1
+            if self.bare >= 3:                      # three rounds in a row: this rod has no such enchant. Reading that
+                self.bare, self.bare_until = 2, time.time() + 1800      # takes an old Mac ten seconds every time
+        else:
+            self.bare = 0
         if power is None or not name:
             if power is not None or name:
                 note("   can't tell if it needs filling up (power %s, enchant %s, bar %r)" % (power, name, self.bar_said[-40:]))
             return
         note("   %s is at %d%% power, filling it up" % (name, power))
-        start, used, none = power, 0, False         # none: no relics left
+        start, used, none, self.charge_why = power, 0, False, ""         # none: no relics left
         for turn in range(20):                      # as long as it goes up: the message can be missed
             left, missed = (100 - power) // POWER_EACH, 0
-            if left <= 0 or not self.open_items():
+            if left <= 0:
+                break
+            if not self.open_items():
+                self.charge_why = "the inventory didn't open"
                 break
             was_on = self.see_favourites(True)
             while left > 0 and missed < 5 and not self.interrupted():
@@ -1129,10 +1316,16 @@ class Night(ft.Traveler):
             if none:
                 break
         note("   power now %d%% (%d relics)" % (power, used))
-        self.dry = self.dry + 1 if none else 0
-        if self.dry >= 3 or power <= start and not none:    # it doesn't help, so don't try before every round
-            note("   it stays as it is until the next rod")
-            self.no_charge = True
+        if power > start:
+            self.dry, self.charge_from = 0, 0.0
+            return
+        # Something was in the way, or there are no relics left. Never give up for good: without power the
+        # enchant does nothing. But a try takes two minutes, so wait longer each time.
+        rest = CHARGE_AGAIN[min(self.dry, len(CHARGE_AGAIN) - 1)]
+        self.dry, self.charge_from = self.dry + 1, time.time() + rest * 60
+        self.viewed = None                          # whatever it was, it may have moved the camera too
+        note("   the refill didn't work (%s), trying again in %d minutes" % (
+            "no plain Enchant Relic found" if none else self.charge_why or "the power bar didn't go up", rest))
 
     def press_cancel(self):
         hit = self.find(r"^\W*cancel\W*$", (0.35, 0.6, 0.32, 0.12))
@@ -1209,6 +1402,7 @@ class Night(ft.Traveler):
 
     def equip(self, q):
         """Put on the rod and bait. Returns the rod card's text (it names the enchant)."""
+        self.bare, self.bare_until = 0, 0.0
         card = self.show_rod(q)
         if card is None:
             note("   can't find the rod %s in the bag" % q["rod"])
@@ -1386,14 +1580,26 @@ class Night(ft.Traveler):
         low, high = s["y"] - 15, s["y"] + 15
         if not (self.hold_slot("gps") or self.take("gps")):
             return False
-        for i in range(10 if s.get("quick") else 4):        # beside the Angler: a few more looks beat the long way round
-            pos = self.near_gps((s["x"], s["y"], s["z"]) if self.on_deck else None, low, high)
+        quick, was = s.get("quick"), None
+        for i in range(24 if quick else 4):         # beside the Angler: a few more looks beat the long way round
+            pos = self.near_gps((s["x"], s["y"], s["z"]) if self.on_deck or quick else None, low, high)
+            if pos and quick and not self.on_deck and not (was and math.dist(pos[:3], was[:3]) < 3):
+                was, pos = pos, None                # it may be anywhere: two looks have to agree
+                time.sleep(0.15)
+                continue
             if pos or self.interrupted():
                 break
-            self.press("right", 0.12 if i < 4 else 0.3)
+            if quick and i % 3 < 2:                 # one bad moment, like something flying past: just look again
+                time.sleep(0.15)
+                continue
+            self.press("right", 0.12 if i < 12 else 0.3)
             time.sleep(0.3)
         if not pos or math.hypot(pos[0] - s["x"], pos[2] - s["z"]) > 38:
             return False
+        if quick and math.hypot(pos[0] - s["x"], pos[2] - s["z"]) <= 2.5 and self.turn_to(s["facing"]):
+            self.here = pos                         # it stands there already: no steps, no second reading
+            self.press("w", 0.05)
+            return self.hold_rod()
         if s.get("quick") and math.hypot(pos[0] - s["x"], pos[2] - s["z"]) > 9:
             self.heights, self.sea = (s["y"] - 64, s["y"] + 90), ft.SWIM_BELOW
             try:                                    # from the harbour deck it takes a jump
@@ -1414,12 +1620,12 @@ class Night(ft.Traveler):
             return self.hold_rod()
         steps = ft.way_to(s)
         if due and steps[0] not in ("deck", "mirror"):
-            steps = ["deck"] + steps                # past Merlin first
+            steps = ["mirror" if steps[0].startswith("item:") else "deck"] + steps      # past Merlin first
         for again in range(3 if s.get("trail") else 2):
             if again:
                 note("   trying the way to %s again, from the start" % s["name"])
                 self.press("space", 1.5)            # the mirror doesn't work under water
-                if steps[0] not in ("deck", "mirror", "cove"):
+                if steps[0] not in ("deck", "mirror", "cove") and not steps[0].startswith("item:"):
                     steps = ["deck"] + steps
             else:
                 note("   going to %s: %s" % (s["name"], ", then ".join(steps)))
@@ -1462,7 +1668,8 @@ class Night(ft.Traveler):
         self.set_zoom()
         if not self.on_foot(self.landed_near, first):
             return False
-        self.heights, self.sea = (min(110, min(ys) - 60), max(265, max(ys) + 90)), min(ft.SWIM_BELOW, first[1] - 3)
+        self.heights, self.sea = (min(110, min(ys) - 60), max(265, max(ys) + 90)), \
+            min(ft.SWIM_BELOW, first[1] - 3) if min(ys) > 60 else min(ys) - 3       # not at sea level at all
         try:
             if s.get("quick"):                      # from the harbour deck to the Angler, without a swim
                 self.walk([(first[0], first[2])], limit=60, dry=True)
@@ -1727,6 +1934,47 @@ class Night(ft.Traveler):
     COOLDOWN = 120
     MOST_TRIES = 150                                # catches for one fish, then look what the Angler says
 
+    def by_item(self, way):
+        """Teleport with something from the inventory, like the Magical Snow Globe of the winter event."""
+        search, name, press = ft.ITEMS[way]
+        took = False
+        if self.open_list():
+            self.see_favourites(True)               # starred things are hidden otherwise
+            for hold in (0.05, 0.11):
+                self._search(search, hold)
+                for at in (fm.FIRST_ITEM, fm.SECOND_ITEM):
+                    if has_name(self.text((at[0] - 0.039, at[1] - 0.058, 0.078, 0.115)), name) and not self.interrupted():
+                        self._click(at)
+                        time.sleep(0.6)
+                        took = True
+                        break
+                if took or self.interrupted():
+                    break
+        if self.inventory_open():
+            self._click(fm.CLOSE_BTN)
+            time.sleep(0.6)
+        if not took or self.inventory_open() or self.interrupted():
+            if not self.interrupted():
+                note("   can't find a %s in the inventory" % name.title())
+            self.hold_rod()
+            return False
+        ok = True
+        self._click(fm.OPEN_WATER)
+        if press:
+            area = (0.2, 0.2, 0.6, 0.6)             # the same words can stand in your quest list
+            hit = self.wait_for(press, 6, area)
+            if not hit and not self.interrupted():  # the click can come too early
+                self._click(fm.OPEN_WATER)
+                hit = self.wait_for(press, 6, area)
+            ok = bool(hit) and not self.interrupted()
+            if ok:
+                self._click(hit[1:])
+        if ok:
+            time.sleep(9)                           # the picture goes black, then the place has to load
+        else:
+            note("   the %s didn't offer that place" % name.title())
+        return self.hold_rod() and ok
+
     def cove(self):
         """To The Depths: the whistle works from Crystal Cove, and a Conception Conch leads there."""
         if self.whistle("Vertigo", "The Depths"):
@@ -1743,14 +1991,22 @@ class Night(ft.Traveler):
         note("   the conch didn't lead to Crystal Cove. Is the home point set there?")
         return False
 
-    def angler_talk(self, holding):
-        """Talk to the Angler. ("want", fish), ("wait", seconds), ("done",), ("missing", fish) or None."""
+    talk_from = 0.9                                 # how far away the camera was when it last understood him
+
+    def angler_talk(self, holding, fish=None):
+        """Talk to the Angler. ("want", fish), ("wait", seconds), ("done",), ("missing", fish) or None.
+        fish: the one in the hand, if it holds one."""
         names = read_json(FISH, {}).get("fish", [])
 
         def hears(wait, *but):
             end, was, odd = time.time() + wait, None, None
             while time.time() < end and self.interrupted() != "stop":
-                now = ft.angler_says([t for t, _, _ in self.read(ft.ANGLER_TALK)])
+                words = [t for t, _, _ in self.read(ft.ANGLER_TALK)]
+                now = ft.angler_says(words)
+                if holding and fish and "have" not in but and any(re.search(r"\byeah\W|n[o0]t\s?[yv]et", w, re.I) for w in words):
+                    return ("have", fish)           # his question, whatever covers the name: if it's another one he says so
+                if now and now[0] in ("job", "done") and now[0] not in but:
+                    return now                      # nothing to misread in these
                 sure = True
                 if now and now[0] in ("want", "have", "where"):     # far away the letters are tiny and misread
                     said = now[1].split()           # more may have got in front of the name
@@ -1771,15 +2027,20 @@ class Night(ft.Traveler):
                     return False
                 if out:
                     self.set_zoom(out)
-                if self.say_to(pattern, wait):
+                if self.say_to(pattern, wait, 0.4):
                     return True
             return False
-        self.face(self.angler_spots[self.ANGLER]["facing"])     # the other way a wall keeps the camera close
-        for out in (0.9, 1.05, 0.75, 0.65):            # too close and his words run off the screen, too far and they are tiny
-            self.set_zoom(out)
-            time.sleep(0.5)                         # "Talk" has to be there again first
+        for out in sorted((0.9, 1.05, 0.75, 0.65), key=lambda o: o != self.talk_from):
+            # too close and his words run off the screen, too far and they are tiny
+            if self.zoomed != out:                  # it may still be there from the last time
+                self.set_zoom(out)
+            # The other way a wall keeps the camera close. From here the compass can be read best, too.
+            self.face(self.angler_spots[self.ANGLER]["facing"])
+            time.sleep(0.3)                         # "Talk" has to be there again first
             self.press("e", 0.2)
             said = hears(5)
+            if said:
+                self.talk_from = out
             if said or self.interrupted() == "stop":
                 break
         if said and said[0] == "job":
@@ -1799,20 +2060,33 @@ class Night(ft.Traveler):
             now = hears(8, "have", "job")
             if now and now[0] == "where":
                 self.say_to(r"never\s?mind", 6)
-                return ("missing", said[1])
+                return ("missing", now[1] if fish_named(now[1], names) else said[1])
             return ("done",) if now and now[0] in ("done", "wait") else None
         return said
+
+    def look_up(self, rule):
+        """count(), and what the first boxes say: {0: "Big Sunfish 41.4kg", ...}. Only types what is different from
+        the last search and reads all of it in one look; if that doesn't fit together, the slow way."""
+        fm.Macro._search(self, rule, 0.08, True)
+        if self.interrupted():
+            return None, {}
+        n, typed, names = listed(self.read(LISTED, 2))
+        if n is not None and re.fullmatch(re.escape(plain(rule)) + "[li1]?", plain(typed)) \
+                and (":" not in rule or re.search(r"\w[:;.]\s?\w", typed)):        # the cursor can look like an l
+            return n, names
+        return self.count(rule), {}
 
     def hand_out(self, fish, skip=0):
         """Take one of these fish into the hand: one without a star if there is any, else a starred one. The
         first `skip` are left out: those he didn't take. False if there is none, None if it couldn't look."""
         got = None
         for rule in ("favorited:no " + fish.lower(), fish.lower()) if self.open_list() else ():
-            n = self.count(rule)
+            n, names = self.look_up(rule)
             got = None if n is None else False
             for i in range(min(n or 0, 6)):         # "Sunfish" also lists fish with a longer name
                 x = i * (fm.SECOND_ITEM[0] - fm.FIRST_ITEM[0])
-                if not has_name(" ".join(w[0] for w in self.read((0.185 + x, 0.485, 0.082, 0.115), 2)), fish):
+                if not has_name(names.get(i, ""), fish) and not has_name(
+                        " ".join(w[0] for w in self.read((0.185 + x, 0.485, 0.082, 0.115), 2)), fish):
                     continue
                 if skip:
                     skip -= 1
@@ -1836,8 +2110,9 @@ class Night(ft.Traveler):
     give = None
     stood = 0                                       # when it last checked that it stands next to him
 
-    def give_begin(self):
-        """Get ready to hand the Angler fish between two rounds of farming items, if that is switched on."""
+    def give_begin(self, usual=""):
+        """Get ready to hand the Angler fish between two rounds of farming items, if that is switched on.
+        usual: the bait for the items."""
         self.give = None
         try:
             every = float(read_json(ft.SETTINGS_PATH, {}).get("angler_every", 2))
@@ -1851,17 +2126,39 @@ class Night(ft.Traveler):
         self.next_to_him()
         self.spot = self.angler_spots[self.WATER]   # the water is right behind him: no walking for a quest
         self.give = {"every": every * 60, "next": time.time(), "want": None, "ready": False, "look": 0,
-                     "place": 0, "skip": 0, "bad": 0, "given": 0, "fish": read_json(FISH, {}).get("fish", [])}
+                     "place": 0, "skip": 0, "bad": 0, "given": 0, "fish": read_json(FISH, {}).get("fish", []),
+                     "usual": usual, "bait": usual, "none": set(), "pace": 21.0}
 
     def give_batch(self, most):
         """Fewer fish in this round if the Angler is next."""
         g = self.give
         if not g or g["want"] and not g["ready"]:
             return most
-        return max(3, min(most, int(math.ceil((g["next"] - time.time()) / 21.0))))
+        return max(2, min(most, int(math.ceil((g["next"] - time.time()) / g["pace"]))))
+
+    def give_bait(self):
+        """While the Angler's fish is still missing, the bait it likes best, else the usual one."""
+        g = self.give
+        row = fish_named(g["want"], g["fish"]) if g["want"] and not g["ready"] else None
+        likes = [b.strip() for b in (row[3] if row else "").split(",")]
+        for bait in likes + [g["usual"]]:
+            if not bait or bait in g["none"]:
+                continue
+            if plain(bait) == plain(g["bait"]) or self.interrupted() == "stop":
+                return
+            there = self.put_bait(bait)
+            if there is None:
+                return                              # the bag didn't open: again at the next visit
+            if there:
+                note("   %s bait now%s" % (bait, ", for the %s" % row[0] if bait in likes else " again"))
+                g["bait"], self.bites = bait, []    # bites take longer or shorter with it
+                return
+            g["none"].add(bait)
 
     def give_off(self, why):
         note("   %s. Farming items goes on without him, on the harbour deck" % why)
+        self.give.update(want=None)
+        self.give_bait()
         problem({"rod": "Angler", "quest": "Angler quests"}, why)
         self.give = self.spot = self.at_angler = None
         self.on_deck = self.checked = False
@@ -1904,7 +2201,7 @@ class Night(ft.Traveler):
                     else:
                         note("   none in the inventory, fishing on until there is one")
                     break
-            said = self.angler_talk(holding)
+            said = self.angler_talk(holding, g["want"])
             heard, again = heard or bool(said), False
             if said and said[0] == "done":
                 g.update(want=None, ready=False, skip=0, given=g["given"] + 1,
@@ -1924,6 +2221,12 @@ class Night(ft.Traveler):
                     break
                 note("   the Angler wants: %s" % name)
                 g.update(want=name, ready=True, skip=0)
+                new = True
+                continue
+            row = fish_named(said[1], g["fish"]) if said else None
+            if row and row[0] != g["want"]:         # he says himself which one he is waiting for
+                note("   the Angler wants: %s, not %s" % (row[0], g["want"]))
+                g.update(want=row[0], ready=True, skip=0)
                 new = True
                 continue
             silent += 1                             # nothing heard, or it was the wrong fish
@@ -1952,10 +2255,19 @@ class Night(ft.Traveler):
         if off:
             self.give_off(off)
             return self.interrupted() != "stop" and self.home()
+        self.give_bait()
         if self.stand_by(self.WATER):
             return True
         self.on_deck = self.checked = False
         return self.interrupted() != "stop" and self.home()
+
+    def goes_to_him(self, step):
+        """Will this step fish next to the Angler? Then no walk to the railing first: it may stand there already."""
+        try:
+            every = float(read_json(ft.SETTINGS_PATH, {}).get("angler_every", 2))
+        except (TypeError, ValueError, AttributeError):
+            every = 2.0
+        return step["do"] == "items" and every > 0 and not self.stay and not self.spot and os.environ.get("FISCH_MODE") != "admin"
 
     def next_to_him(self):
         """At Sunstone: talk to him and fish from the same place, he stands at the water's edge."""
@@ -2055,7 +2367,7 @@ class Night(ft.Traveler):
                 return "stopped" if self.interrupted() == "stop" else "skipped"
         self.routed, self.learned, self.bites = True, None, []
         self.wait = float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries, self.no_charge, self.dry = 0, False, 0
+        self.surge_tries, self.charge_from, self.dry = 0, 0.0, 0
         want, bait, bad, given, tried, ready, place, skip = None, None, 0, 0, 0, False, 0, 0
         try:
             while not self.enough():
@@ -2068,7 +2380,7 @@ class Night(ft.Traveler):
                     bad += 1
                     continue
                 holding, ready = ready or bool(want) and bool(self.hand_out(want, skip)), False
-                said = self.angler_talk(holding)
+                said = self.angler_talk(holding, want)
                 self.hold_rod()
                 rest = 0
                 if said and said[0] == "done":
@@ -2207,15 +2519,19 @@ class Night(ft.Traveler):
     angler_spots, at_angler = {}, None
 
     def put_bait(self, bait):
-        """Another bait, with the same rod."""
+        """Another bait, with the same rod. True once it is on, False if there is none, None if the bag
+        didn't open."""
+        there = None
         if self.open_bag() and self.type_in(BAIT_SEARCH, bait):
-            go = self.find(EQUIP, BAIT_CARD) if plain(bait) in plain(self.text(BAIT_CARD)) else None
+            there = plain(bait) in plain(self.text(BAIT_CARD))
+            go = self.find(EQUIP, BAIT_CARD) if there else None
             if go:
                 self._click(go[1:])
                 time.sleep(1.0)
-            else:
+            elif not there:
                 note("   no %s bait to put on, keeping what is on" % bait)
         self.put_away()
+        return there
 
     def fish_freely(self, money, setup):
         """Fish without a quest, at a saved spot or on the deck. Returns "enough", "skipped" or "stopped"."""
@@ -2232,7 +2548,7 @@ class Night(ft.Traveler):
                 return "stopped" if self.interrupted() == "stop" else "skipped"
             if q["enchant"] and self.enchanting and not any(plain(e) in plain(card) for e in q["enchant"]):
                 self.enchant(q, card)
-        self.give_begin()
+        self.give_begin(q["bait"] or "")
         try:
             return self.fish_on(money, q)
         finally:
@@ -2244,10 +2560,11 @@ class Night(ft.Traveler):
         if self.interrupted() == "stop" or not self.to_water():
             return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries, self.no_charge, self.dry = 0, False, 0
+        self.surge_tries, self.charge_from, self.dry = 0, 0.0, 0
         since, idle = 0, 0
         self.counted_for = None                     # count the casts and the slips anew
         while not self.enough():
+            self.settle()
             if self.buffs_due():
                 self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due():
@@ -2263,8 +2580,11 @@ class Night(ft.Traveler):
             self.recharge()
             if self.interrupted() == "stop":
                 return "stopped"
+            began = time.time()
             caught, lost = self.fish(q, batch)
             self.cfg["_lines"], self.cfg["_want"] = False, None
+            if g and caught + lost > 1:             # how long one takes with this rod and bait
+                g["pace"] = (g["pace"] + min(60.0, max(6.0, (time.time() - began) / (caught + lost)))) / 2
             since += caught
             note("   " + self.tell_casts())
             if self.keys.stop.is_set() or self.halted:
@@ -2336,7 +2656,7 @@ class Night(ft.Traveler):
         return ok
 
     def buffs_due(self):
-        return not self.stay and super(Night, self).buffs_due()
+        return (not self.stay or self.mine is not None) and super(Night, self).buffs_due()
 
     viewed = None                                   # the view it set last
     tilted = True                                   # the slope may still be the one for fishing
@@ -2364,7 +2684,7 @@ class Night(ft.Traveler):
         words can end up off the screen."""
         self.viewed = None
         super(Night, self).set_zoom(*how)
-        if self.tilted and not self.stay and self.chosen_view():
+        if self.tilted and (not self.stay or self.mine) and self.chosen_view():
             self.tilted = False
             try:
                 self.tilt(self.WALKING)
@@ -2382,7 +2702,8 @@ class Night(ft.Traveler):
         self.fishing = not q.get("place")
         self.before_reel_view()
         # On the deck a fresh start from Merlin cures it when nothing bites, so don't wait long.
-        c["give_up_after_no_bites"] = 6 if self.fishing and not self.stay else 12
+        # Elsewhere it may have to look around for the water first, see look_for_water().
+        c["give_up_after_no_bites"] = 13 if self.stay or not self.fishing else 9 if self.spot and not self.give else 6
         self.run(countdown=0)
         self.fishing = False
         self.landed += self.caught
@@ -2445,12 +2766,13 @@ class Night(ft.Traveler):
             note("   couldn't get to %s, skipping it" % self.spot["name"])
             return "stopped" if self.interrupted() == "stop" else "skipped"
         self.learned, self.bites, self.wait = None, [], float(self.cfg["after_catch_wait_seconds"])
-        self.surge_tries, self.no_charge, self.dry = 0, False, 0
+        self.surge_tries, self.charge_from, self.dry = 0, 0.0, 0
         first, total, idle, gained = now[0], 0, 0, 0
         rounds, again = [], False                   # how the last rounds went, and if it has learned the bar anew
         while True:
             if self.enough():
                 return "enough"
+            self.settle()
             if self.buffs_due() and not q.get("place"):
                 self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due() and not q.get("place"):
@@ -2549,6 +2871,9 @@ class Night(ft.Traveler):
                 ok = self.whistle(*rest.split(":", 1))
             elif kind == "deck":
                 ok = ft.Traveler.home(self)
+            elif kind == "item":
+                self.leave_seat()
+                ok = self.by_item(rest)
             elif kind == "cove":
                 self.leave_seat()
                 ok = self.cove()
@@ -2745,7 +3070,7 @@ def test_trip(n, name):
         return note("Error: the test trip didn't get to %s" % name)
     note("   the test trip arrived after %s, trying to catch a fish" % took)
     n.learned, n.bites, n.wait = None, [], float(n.cfg["after_catch_wait_seconds"])
-    n.surge_tries, n.no_charge, n.dry = 0, False, 0
+    n.surge_tries, n.charge_from, n.dry = 0, 0.0, 0
     n.on_deck = n.checked = True
     caught, lost = n.fish({"rod": "The rod you hold", "quest": name}, 1)
     n.buffs_due = was
@@ -2789,7 +3114,7 @@ def try_rods(n, which):
         if n.buffs_due():
             n.home()
         n.learned, n.bites, n.wait, n.went = None, [], float(n.cfg["after_catch_wait_seconds"]), []
-        n.surge_tries, n.no_charge, n.dry = 0, False, 0
+        n.surge_tries, n.charge_from, n.dry = 0, 0.0, 0
         n.cfg["_most"] = fish
         n.fish(q, fish)
         n.cfg["_most"], went, n.went = 0, n.went, None
@@ -2911,7 +3236,7 @@ def main(argv):
             return
         note("   back in the game")
         n.new_game = True
-    if not fm.standard_window() or not n.refresh_window():
+    if not fm.standard_window(place=True) or not n.refresh_window():
         print("Error: no Roblox window of the right size")
         return
     if what == "here":
@@ -2955,13 +3280,25 @@ def main(argv):
         if what in ("run", "hotbar"):
             n.set_hotbar(quests[0].get("find", quests[0]["rod"]) if first["do"] == "quests" and quests else None)
             # quests read their counts from that list, so it stays open for them
-            n.clear_view(what == "run" and bool(plan) and all(s["do"] != "quests" for s in plan))
+            n.folds = what == "run" and bool(plan) and all(s["do"] != "quests" for s in plan)
+            n.clear_view(n.folds)
         n.spot = None if n.stay else first["spot"]
-        if what == "run" and n.stay:
-            note("   staying where you stand: no walking, no Merlin")
+        if what == "run" and n.stay and again:      # the game was opened anew, so it stands at the start of the map
+            n.mine, n.placed = read_json(STAND, None), True
+            if not n.mine:
+                n.give_up("Error: back in the game, but not at your spot. Stand at the water, then Start")
+                return
+            n.looks = n.mine["facing"]
+            n.check_buffs()
+            n.home()
+        elif what == "run" and n.stay:
+            n.settle()
+            note("   staying where you stand" + (", with trips to Merlin" if n.mine else ": no walking, no Merlin"))
+            if n.mine:
+                n.check_buffs()
         elif what == "run":
             n.check_buffs()
-        if what == "run" and first["do"] != "angler" and not n.to_water():
+        if what == "run" and first["do"] != "angler" and not n.goes_to_him(first) and not n.to_water():
             note("   couldn't get to the fishing spot, trying from here")
         if what == "check":
             for q in quests:

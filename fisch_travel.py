@@ -100,6 +100,9 @@ for _tab, _from, _names in (
         ("Others", ["drive:castaway cliffs"], ("Above The Clouds",))):
     for _name in _names:
         WHISTLE[_name] = (_tab, re.split("['\u2019]", _name)[0], _from)
+# Things that take you somewhere: {way: (what to search for in the inventory, its name, what to press in its menu)}
+ITEMS = {"Magical Snow Globe to Merrylight Meadow": ("snow globe", "snow globe", r"merry\s?light"),
+         "Conception Conch to your home point": ("conception", "conception conch", "")}
 FASTEST = 75                                        # studs per second: faster than this is a boat or a teleport
 WALKABLE = 260                                      # studs from the deck that it simply walks
 
@@ -292,6 +295,8 @@ def way_to(spot):
     way = spot.get("way") or ""
     if spot.get("cove"):
         return ["cove"]
+    if way in ITEMS:
+        return ["item:" + way]
     if spot.get("trail"):
         x, y, z = spot["trail"][0][:3]
         if not way and math.dist((x, y, z), MERLIN) < 45:
@@ -851,14 +856,14 @@ def read_compass(rows, middle, tops, least=10, ahead=10):
     return best if best and best[1] > least and best[2] > ahead else None
 
 
-def dot_layouts(sy=""):
+def dot_layouts(sy="", xs=(1, 2, 3, 4), ys=(2, 3), zs=(1, 2, 3, 4)):
     """{length: [layout, ...]} of all lines there can be, d for a digit. sy: the height's minus sign."""
     out = {}
     for sx in ("-", ""):
-        for nx in (1, 2, 3, 4):
-            for ny in (2, 3):
+        for nx in xs:
+            for ny in ys:
                 for sz in ("-", ""):
-                    for nz in (1, 2, 3, 4):
+                    for nz in zs:
                         s = sx + "d" * nx + ".d, " + sy + "d" * ny + ".d, " + sz + "d" * nz + ".d | dd.d"
                         out.setdefault(len(s), []).append(s)
     return out
@@ -867,6 +872,13 @@ def dot_layouts(sy=""):
 DOT_LAYOUTS = dot_layouts()
 DEEP_LAYOUTS = dot_layouts("-")             # below sea level: The Depths is at -700
 BOTH_LAYOUTS = {n: DOT_LAYOUTS.get(n, []) + DEEP_LAYOUTS.get(n, []) for n in sorted({*DOT_LAYOUTS, *DEEP_LAYOUTS})}
+# The islands of an event are far out, at five digits (Merrylight Meadow: 14562, -23, -11647).
+FAR_OUT = 9000
+FAR_LAYOUTS = {}
+for _sy in ("", "-"):
+    for _n, _all in dot_layouts(_sy, (4, 5), (1, 2, 3), (4, 5)).items():
+        FAR_LAYOUTS.setdefault(_n, []).extend(s for s in _all if "ddddd" in s)
+ALL_LAYOUTS = {n: BOTH_LAYOUTS.get(n, []) + FAR_LAYOUTS.get(n, []) for n in sorted({*BOTH_LAYOUTS, *FAR_LAYOUTS})}
 
 
 def read_dots(rows, middle, top=3, at=None, layouts=DOT_LAYOUTS):
@@ -1060,6 +1072,10 @@ class Traveler(fm.Macro):
         if down == (name in self.down) or (down and not self.gate()):
             return
         (self.down.add if down else self.down.discard)(name)
+        if name in ("left", "right", "a", "d", "w", "s"):
+            self.looking = None                     # the camera may turn
+        elif name in ("i", "o"):
+            self.zoomed = None
         # If macOS thinks a key is already down (left over from something else), pressing
         # it does nothing in the game. So let go of it first.
         for state in ((False, True) if down else (False,)):
@@ -1259,6 +1275,20 @@ class Traveler(fm.Macro):
         time.sleep(4)
         return self.find(r"calibrated", (0.3, 0.3, 0.4, 0.4)) is None
 
+    def mystic_up(self, again=0):
+        """mystic(). It doesn't work under water: out there it first swims up, longer each time, and
+        keeps swimming up while the mirror opens."""
+        if not (self.wet or again):
+            return self.mystic()
+        self.press("space", (1.5, 2.5, 4.0)[min(again, 2)])
+        if not self.wet:
+            return self.mystic()
+        self.key("space", True)
+        try:
+            return self.mystic()
+        finally:
+            self.key("space", False)
+
     def moosewood(self):
         if not self.take("magic mirror"):
             return False
@@ -1332,11 +1362,16 @@ class Traveler(fm.Macro):
                 got.append((abs(x - 0.5), (deg - compass_angle((x - 0.5) * 1000)) % 360))
         return got
 
+    looking = None                                  # the last sure heading, while nothing has turned it since
+    zoomed = None                                   # how far set_zoom() went out, while nothing has changed it since
+    turn_rate = 120.0                               # degrees per second, corrected as it turns
+
     def set_zoom(self, out=0.6):
         """Camera at the same distance every time: all the way in, then out a bit."""
         self.press("i", 1.6)
         self.press("o", out)
         time.sleep(0.3)
+        self.zoomed = out
 
     # How steeply the camera looks down while fishing: mouse points up from straight down, see tilt().
     # Looking up (420) it shows the sky, and the compass can't be read against that.
@@ -1358,6 +1393,7 @@ class Traveler(fm.Macro):
         out, up = view or self.VIEW
         self.set_zoom(out)
         self.tilt(up)
+        self.zoomed = None                          # it looks down more steeply than usual
 
     def tilt(self, up):
         """Look straight down (as far as the game goes), then this many mouse points up again: about
@@ -1420,18 +1456,35 @@ class Traveler(fm.Macro):
         got = [g for g in got if g]
         return max(got, key=lambda g: g[1])[0] if got else None
 
-    def face_(self, want):
-        rate = 120.0                                # degrees per second, corrected as it turns
-        dead = blind = 0
-        guess, since = None, 0.0                    # where it should look now; degrees turned since it was sure
-        for _ in range(24 if self.compass_at is not None else 12):
+    def sure_heading(self, looks=4):
+        """heading(), but one unreadable moment doesn't count: something flies past, or it is still turning.
+        Dot by dot a look takes no time. What it reads stays true until something turns the camera."""
+        for i in range(looks if self.soft and self.compass_at is not None else 1):
+            if i:
+                time.sleep(0.12)
             have = self.heading()
+            if have is not None or self.interrupted():
+                break
+        if have is not None:
+            self.looking = have
+        return have
+
+    def face_(self, want):
+        rate, checks = self.turn_rate, 0
+        dead = blind = 0
+        guess, since = self.looking, 0.0            # where it should look now; degrees turned since it was sure
+        for _ in range(24 if self.compass_at is not None else 12):
+            have = self.sure_heading()
             if have is None and guess is not None and since < 80:
                 # Something is behind the compass, like Merlin's hat: go on from the last sure reading.
                 weak = self.weak_heading()
                 if weak is not None and abs(turn_error(weak, guess)) < 12:
                     guess = weak
                 err = turn_error(want, guess)
+                if abs(err) < 8 and since and checks < 3:       # never settle for a guess before some more looks
+                    checks += 1
+                    time.sleep(0.3)
+                    continue
                 if abs(err) < 8:
                     print("   can't read the compass here, by the turning it should be %d degrees" % guess, flush=True)
                     return True
@@ -1466,7 +1519,7 @@ class Traveler(fm.Macro):
             since = hold * rate
             guess = (have + (since if err > 0 else -since)) % 360
             time.sleep(0.3)
-            now = self.heading()
+            now = self.sure_heading()
             if now is not None and hold >= 0.08:
                 dead = dead + 1 if abs(turn_error(now, have)) < 2 else 0
                 if dead == 3 and not self.free_keys():
@@ -1474,7 +1527,7 @@ class Traveler(fm.Macro):
             if now is not None and abs(err) > 25:
                 turned = abs(turn_error(now, have))
                 if turned > 5:
-                    rate = max(30.0, min(400.0, turned / hold))
+                    rate = self.turn_rate = max(30.0, min(400.0, turned / hold))
             if self.interrupted():
                 return False
         return False
@@ -1504,6 +1557,8 @@ class Traveler(fm.Macro):
         self.askew = 0
         return True
     askew = 0
+    wet = False                                     # it was in the sea when it last knew where it was
+    SWIM_MOST = 25                                  # seconds: it can't climb out next to the deck, and the air runs out
 
     def free_keys(self):
         """The keys do nothing: Roblox's UI navigation is on and moves its highlight instead.
@@ -1556,7 +1611,14 @@ class Traveler(fm.Macro):
             Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID, Quartz.kCGWindowImageNominalResolution)
         rows = dot_rows(img)
         layouts = DOT_LAYOUTS if low >= 0 else DEEP_LAYOUTS if high < 0 else BOTH_LAYOUTS
-        got = read_dots(rows, 200, 6, self.dots_at, layouts) if rows and len(rows[0]) == 400 else None
+        if not rows or len(rows[0]) != 400:
+            return None
+        near = last or (box and (box[0], 0, box[2]))
+        if near is None and low < -2000:            # it can be anywhere, also out there
+            layouts = ALL_LAYOUTS
+        elif near and max(abs(near[0]), abs(near[2])) > FAR_OUT:
+            layouts = FAR_LAYOUTS
+        got = read_dots(rows, 200, 6, self.dots_at, layouts)
         if not got:
             return None
         pos, fits, lead, at = got
@@ -1660,6 +1722,7 @@ class Traveler(fm.Macro):
             self.why = "it couldn't take the GPS out"
             return trail
         end = time.time() + limit * (1.5 if self.soft else 1)     # reading takes longer on an older Mac
+        wet = None                                  # since when it swims
         way, took = 0, 0.0                          # the last stretch it walked
         for n, (tx, tz) in enumerate(points):
             final, swims = n == len(points) - 1, 0
@@ -1709,7 +1772,9 @@ class Traveler(fm.Macro):
                 if dist < close and not (onto and pos[1] < self.sea + 2):
                     break
                 swims = swims + 1 if pos[1] < self.sea else 0
-                if dry and swims >= (6 if final and not onto else 12):              # it can't climb out next to the deck
+                self.wet = pos[1] < self.sea and self.sea == SWIM_BELOW
+                wet = (wet or time.time()) if swims else None
+                if dry and (swims >= (6 if final and not onto else 12) or wet and time.time() - wet > self.SWIM_MOST):
                     print("   fell into the water, going back", flush=True)
                     self.why = "it fell into the water"
                     return trail
@@ -1971,7 +2036,7 @@ class Traveler(fm.Macro):
                 if hits and abs(hits[-1][2] - hit[2]) >= 0.012:
                     hits = []                       # it moved
                 hits.append((now, hit[1], hit[2]))
-                if len(hits) >= 3 and now - hits[0][0] > 0.7:
+                if len(hits) >= 3 and now - hits[0][0] > 0.7 or len(hits) == 2 and now - hits[0][0] > 1.0:
                     return hit[1:]
             if now >= end + (5 if hits else 0):     # seen, but not often enough yet: a bit longer
                 return None
@@ -2102,6 +2167,7 @@ class Traveler(fm.Macro):
                     continue
                 dx, dz = x - pos[0], z - pos[2]
                 dist = math.hypot(dx, dz)
+                self.wet = pos[1] < SWIM_BELOW <= y
                 if pos[1] < min(SWIM_BELOW, y - 5) or dist > 40:
                     far += 1                        # in the water, somewhere else, or misread
                     if far > 2:
@@ -2210,13 +2276,12 @@ class Traveler(fm.Macro):
         harbour deck, facing the water, rod in hand."""
         tries, self.why = 6, ""
         for again in range(tries):
-            if again:
-                self.press("space", 1.5)            # the mirror doesn't work under water
             if again == 3 and not self.free_keys():     # something is odd: start clean
                 break
-            if not self.mystic():
+            if not self.mystic_up(again):
                 self.why = "the Mystic Mirror didn't work"
                 continue
+            self.wet = False
             if self.buffs_due():
                 self.check_buffs()                  # maybe you bought them yourself
             if self.buffs_due():
@@ -2227,7 +2292,7 @@ class Traveler(fm.Macro):
             if not self.walked and trail and self.dots_ok and trail[-1][1] < SWIM_BELOW \
                     and math.hypot(trail[-1][0] - FOOT[0], trail[-1][2] - FOOT[1]) < 90 and self.interrupted() != "stop":
                 print("   next to the deck, going back to where it can climb up", flush=True)
-                trail = self.walk([FOOT, HOME_TRAIL[-1]], near=6, limit=60, dry=True)
+                trail = self.walk([FOOT, HOME_TRAIL[-1]], near=6, limit=20, dry=True)
             if self.walked:
                 if trail and trail[-1][1] < SWIM_BELOW - (4 if self.soft else 0) and again < tries - 1 and self.interrupted() != "stop":
                     print("   landed in the water next to the deck, going again", flush=True)
